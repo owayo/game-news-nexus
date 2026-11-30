@@ -36,7 +36,6 @@ bytes.workspace = true
 flate2.workspace = true
 tar.workspace = true
 percent-encoding.workspace = true
-hasami.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true

@@ -168,4 +168,28 @@ mod tests {
         assert!(id.contains("hasami/v"), "{id}");
         assert!(id.contains("ipadic/"), "{id}");
     }
+
+    /// 埋め込む辞書 (`dict/bundled.json` の `hasami_tag`) は、組み込んだ hasami (Cargo.lock の git の tag) と
+    /// 同じリリースのものにする。抽出器の識別子の hasami の版は bundled.json から取るので、hasami だけを上げて
+    /// bundled.json を古いままにすると、解析器が変わっても保存済みの記事を読み直さない。
+    #[test]
+    fn bundled_dictionary_comes_from_the_pinned_hasami_release() {
+        const PREFIX: &str = "source = \"git+https://github.com/owayo/hasami?tag=";
+        let lock = include_str!("../../../Cargo.lock");
+        let tags: Vec<&str> = lock
+            .lines()
+            .filter_map(|line| line.strip_prefix(PREFIX))
+            .filter_map(|rest| rest.split('#').next())
+            .collect();
+        assert!(
+            !tags.is_empty(),
+            "Cargo.lock に hasami の git の依存がありません"
+        );
+        assert!(
+            tags.iter().all(|tag| *tag == env!("GNN_HASAMI_TAG")),
+            "Cargo.lock の hasami ({tags:?}) と dict/bundled.json の hasami_tag ({}) が違います。\
+             同じリリースの dictionaries.json の ipadic の項目で bundled.json を直し、`mise run dict` で辞書を取り直してください",
+            env!("GNN_HASAMI_TAG")
+        );
+    }
 }

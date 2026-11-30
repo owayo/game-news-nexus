@@ -16,7 +16,7 @@ Game News Nexus の実行ファイル (Windows 版と macOS 版) に組み込ん
 
 | ライセンス | SPDX | クレート |
 | --- | --- | ---: |
-| MIT License | MIT | 494 |
+| MIT License | MIT | 495 |
 | Apache License 2.0 | Apache-2.0 | 27 |
 | Unicode License v3 | Unicode-3.0 | 25 |
 | BSD 3-Clause "New" or "Revised" License | BSD-3-Clause | 21 |
@@ -245,7 +245,7 @@ PERFORMANCE OF THIS SOFTWARE.
    END OF TERMS AND CONDITIONS
 ````
 
-- [hasami 26.11.106](https://github.com/owayo/hasami)
+- [hasami 26.11.107](https://github.com/owayo/hasami)
 
 ````text
                                  Apache License
@@ -1137,22 +1137,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ````
 
-- [gpui-pre-apple 0.3.12](https://crates.io/crates/gpui-pre-apple/0.3.12)
-- [gpui-pre-collections 0.3.12](https://crates.io/crates/gpui-pre-collections/0.3.12)
-- [gpui-pre-derive-refineable 0.3.12](https://crates.io/crates/gpui-pre-derive-refineable/0.3.12)
-- [gpui-pre-http-client 0.3.12](https://crates.io/crates/gpui-pre-http-client/0.3.12)
-- [gpui-pre-macos 0.3.12](https://crates.io/crates/gpui-pre-macos/0.3.12)
-- [gpui-pre-macros 0.3.12](https://crates.io/crates/gpui-pre-macros/0.3.12)
-- [gpui-pre-platform 0.3.12](https://crates.io/crates/gpui-pre-platform/0.3.12)
-- [gpui-pre-refineable 0.3.12](https://crates.io/crates/gpui-pre-refineable/0.3.12)
-- [gpui-pre-scheduler 0.3.12](https://crates.io/crates/gpui-pre-scheduler/0.3.12)
-- [gpui-pre-shared-string 0.3.12](https://crates.io/crates/gpui-pre-shared-string/0.3.12)
-- [gpui-pre-sum-tree 0.3.12](https://crates.io/crates/gpui-pre-sum-tree/0.3.12)
-- [gpui-pre-util 0.3.12](https://crates.io/crates/gpui-pre-util/0.3.12)
-- [gpui-pre-windows 0.3.12](https://crates.io/crates/gpui-pre-windows/0.3.12)
-- [gpui-pre-ztracing-macro 0.3.12](https://crates.io/crates/gpui-pre-ztracing-macro/0.3.12)
-- [gpui-pre-ztracing 0.3.12](https://crates.io/crates/gpui-pre-ztracing/0.3.12)
-- [gpui-pre 0.3.12](https://crates.io/crates/gpui-pre/0.3.12)
+- [gpui-pre-apple 0.3.14](https://crates.io/crates/gpui-pre-apple/0.3.14)
+- [gpui-pre-collections 0.3.14](https://crates.io/crates/gpui-pre-collections/0.3.14)
+- [gpui-pre-derive-refineable 0.3.14](https://crates.io/crates/gpui-pre-derive-refineable/0.3.14)
+- [gpui-pre-http-client 0.3.14](https://crates.io/crates/gpui-pre-http-client/0.3.14)
+- [gpui-pre-macos 0.3.14](https://crates.io/crates/gpui-pre-macos/0.3.14)
+- [gpui-pre-macros 0.3.14](https://crates.io/crates/gpui-pre-macros/0.3.14)
+- [gpui-pre-platform 0.3.14](https://crates.io/crates/gpui-pre-platform/0.3.14)
+- [gpui-pre-refineable 0.3.14](https://crates.io/crates/gpui-pre-refineable/0.3.14)
+- [gpui-pre-scheduler 0.3.14](https://crates.io/crates/gpui-pre-scheduler/0.3.14)
+- [gpui-pre-shared-string 0.3.14](https://crates.io/crates/gpui-pre-shared-string/0.3.14)
+- [gpui-pre-sum-tree 0.3.14](https://crates.io/crates/gpui-pre-sum-tree/0.3.14)
+- [gpui-pre-util 0.3.14](https://crates.io/crates/gpui-pre-util/0.3.14)
+- [gpui-pre-windows 0.3.14](https://crates.io/crates/gpui-pre-windows/0.3.14)
+- [gpui-pre-ztracing-macro 0.3.14](https://crates.io/crates/gpui-pre-ztracing-macro/0.3.14)
+- [gpui-pre-ztracing 0.3.14](https://crates.io/crates/gpui-pre-ztracing/0.3.14)
+- [gpui-pre 0.3.14](https://crates.io/crates/gpui-pre/0.3.14)
 
 ````text
 Copyright 2022 - 2025 Zed Industries, Inc.
@@ -1379,11 +1379,11 @@ Apache License
    END OF TERMS AND CONDITIONS
 ````
 
-- [gpui-base 0.9.1](https://crates.io/crates/gpui-base/0.9.1)
-- [gpui-component-macros 0.9.1](https://crates.io/crates/gpui-component-macros/0.9.1)
-- [gpui-component 0.9.1](https://crates.io/crates/gpui-component/0.9.1)
-- [gpui-kit-assets 0.9.1](https://crates.io/crates/gpui-kit-assets/0.9.1)
-- [gpui-kit 0.9.1](https://crates.io/crates/gpui-kit/0.9.1)
+- [gpui-base 0.11.0](https://crates.io/crates/gpui-base/0.11.0)
+- [gpui-component-macros 0.11.0](https://crates.io/crates/gpui-component-macros/0.11.0)
+- [gpui-component 0.11.0](https://crates.io/crates/gpui-component/0.11.0)
+- [gpui-kit-assets 0.11.0](https://crates.io/crates/gpui-kit-assets/0.11.0)
+- [gpui-kit 0.11.0](https://crates.io/crates/gpui-kit/0.11.0)
 
 ````text
 Copyright 2024 - 2026 Longbridge <https://longbridge.com>
@@ -1828,7 +1828,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ````
 
-- [hasami 26.11.106](https://github.com/owayo/hasami)
+- [hasami 26.11.107](https://github.com/owayo/hasami)
 
 ````text
 Copyright (c) 2011-2013, The UniDic Consortium
@@ -2473,7 +2473,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 ````
 
-- [gpui-kit-assets 0.9.1](https://crates.io/crates/gpui-kit-assets/0.9.1)
+- [gpui-kit-assets 0.11.0](https://crates.io/crates/gpui-kit-assets/0.11.0)
 
 ````text
 ISC License
@@ -3251,7 +3251,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [form_urlencoded 1.2.2](https://crates.io/crates/form_urlencoded/1.2.2)
+- [form_urlencoded 1.2.3](https://crates.io/crates/form_urlencoded/1.2.3)
 
 ````text
 Copyright (c) 2013-2016 The rust-url developers
@@ -3284,7 +3284,7 @@ DEALINGS IN THE SOFTWARE.
 - [data-url 0.3.2](https://crates.io/crates/data-url/0.3.2)
 - [idna 1.1.0](https://crates.io/crates/idna/1.1.0)
 - [percent-encoding 2.3.2](https://crates.io/crates/percent-encoding/2.3.2)
-- [url 2.5.8](https://crates.io/crates/url/2.5.8)
+- [url 2.5.9](https://crates.io/crates/url/2.5.9)
 
 ````text
 Copyright (c) 2013-2025 The rust-url developers
@@ -3462,9 +3462,9 @@ THE SOFTWARE.
 - [glob 0.3.4](https://crates.io/crates/glob/0.3.4)
 - [log 0.4.35](https://crates.io/crates/log/0.4.35)
 - [num-traits 0.2.19](https://crates.io/crates/num-traits/0.2.19)
-- [regex-automata 0.4.18](https://crates.io/crates/regex-automata/0.4.18)
-- [regex-syntax 0.8.11](https://crates.io/crates/regex-syntax/0.8.11)
-- [regex 1.13.1](https://crates.io/crates/regex/1.13.1)
+- [regex-automata 0.4.19](https://crates.io/crates/regex-automata/0.4.19)
+- [regex-syntax 0.8.12](https://crates.io/crates/regex-syntax/0.8.12)
+- [regex 1.13.2](https://crates.io/crates/regex/1.13.2)
 
 ````text
 Copyright (c) 2014 The Rust Project Developers
@@ -3562,7 +3562,7 @@ DEALINGS IN THE SOFTWARE.
 ````
 
 - [libsqlite3-sys 0.40.0](https://crates.io/crates/libsqlite3-sys/0.40.0)
-- [rusqlite 0.42.0](https://crates.io/crates/rusqlite/0.42.0)
+- [rusqlite 0.43.0](https://crates.io/crates/rusqlite/0.43.0)
 
 ````text
 Copyright (c) 2014 The rusqlite developers
@@ -4878,7 +4878,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [bytes 1.12.1](https://crates.io/crates/bytes/1.12.1)
+- [bytes 1.12.2](https://crates.io/crates/bytes/1.12.2)
 
 ````text
 Copyright (c) 2018 Carl Lerche
@@ -5996,12 +5996,12 @@ DEALINGS IN THE SOFTWARE.
 - [serde_spanned 0.6.9](https://crates.io/crates/serde_spanned/0.6.9)
 - [serde_spanned 1.1.3](https://crates.io/crates/serde_spanned/1.1.3)
 - [toml 0.8.23](https://crates.io/crates/toml/0.8.23)
-- [toml 1.2.1+spec-1.1.0](https://crates.io/crates/toml/1.2.1+spec-1.1.0)
+- [toml 1.2.2+spec-1.1.0](https://crates.io/crates/toml/1.2.2+spec-1.1.0)
 - [toml_datetime 0.6.11](https://crates.io/crates/toml_datetime/0.6.11)
 - [toml_datetime 1.1.3+spec-1.1.0](https://crates.io/crates/toml_datetime/1.1.3+spec-1.1.0)
 - [toml_edit 0.22.27](https://crates.io/crates/toml_edit/0.22.27)
 - [toml_edit 0.25.19+spec-1.1.0](https://crates.io/crates/toml_edit/0.25.19+spec-1.1.0)
-- [toml_parser 1.1.5+spec-1.1.0](https://crates.io/crates/toml_parser/1.1.5+spec-1.1.0)
+- [toml_parser 1.1.6+spec-1.1.0](https://crates.io/crates/toml_parser/1.1.6+spec-1.1.0)
 - [toml_write 0.1.2](https://crates.io/crates/toml_write/0.1.2)
 - [toml_writer 1.2.0+spec-1.1.0](https://crates.io/crates/toml_writer/1.2.0+spec-1.1.0)
 
@@ -6412,7 +6412,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [gpui-kit-assets 0.9.1](https://crates.io/crates/gpui-kit-assets/0.9.1)
+- [gpui-kit-assets 0.11.0](https://crates.io/crates/gpui-kit-assets/0.11.0)
 
 ````text
 ISC License
@@ -6461,7 +6461,7 @@ SOFTWARE.
 ````
 
 - [granit-parser 1.3.0](https://crates.io/crates/granit-parser/1.3.0)
-- [granit-parser 2.1.0](https://crates.io/crates/granit-parser/2.1.0)
+- [granit-parser 2.2.0](https://crates.io/crates/granit-parser/2.2.0)
 
 ````text
 Inherited license notices:
@@ -6923,14 +6923,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [float_next_after 1.0.0](https://crates.io/crates/float_next_after/1.0.0)
+- [normpath 1.5.2](https://crates.io/crates/normpath/1.5.2)
 
 ````text
 MIT License
 
-Copyright (c) 2020 Scripta Qumranica Electronica
-
-Created by Bronson Brown-deVost
+Copyright (c) 2020 dylni (https://github.com/dylni)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -6951,12 +6949,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [normpath 1.5.2](https://crates.io/crates/normpath/1.5.2)
+- [sys-locale 0.3.2](https://crates.io/crates/sys-locale/0.3.2)
 
 ````text
 MIT License
 
-Copyright (c) 2020 dylni (https://github.com/dylni)
+Copyright (c) 2021 1Password
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7214,7 +7212,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [hasami 26.11.106](https://github.com/owayo/hasami)
+- [hasami 26.11.107](https://github.com/owayo/hasami)
 
 ````text
 MIT License
@@ -7681,7 +7679,7 @@ DEALINGS IN THE SOFTWARE.
 - [accesskit_macos 0.26.3](https://crates.io/crates/accesskit_macos/0.26.3)
 - [accesskit_windows 0.34.0](https://crates.io/crates/accesskit_windows/0.34.0)
 - [adler2 2.0.1](https://crates.io/crates/adler2/2.0.1)
-- [anyhow 1.0.104](https://crates.io/crates/anyhow/1.0.104)
+- [anyhow 1.0.105](https://crates.io/crates/anyhow/1.0.105)
 - [async-channel 2.5.0](https://crates.io/crates/async-channel/2.5.0)
 - [async-executor 1.14.1](https://crates.io/crates/async-executor/1.14.1)
 - [async-fs 2.2.0](https://crates.io/crates/async-fs/2.2.0)
@@ -7722,7 +7720,7 @@ DEALINGS IN THE SOFTWARE.
 - [rustversion 1.0.23](https://crates.io/crates/rustversion/1.0.23)
 - [semver 1.0.28](https://crates.io/crates/semver/1.0.28)
 - [serde-saphyr 1.3.0](https://crates.io/crates/serde-saphyr/1.3.0)
-- [serde-saphyr 2.1.1](https://crates.io/crates/serde-saphyr/2.1.1)
+- [serde-saphyr 2.2.0](https://crates.io/crates/serde-saphyr/2.2.0)
 - [serde 1.0.229](https://crates.io/crates/serde/1.0.229)
 - [serde_core 1.0.229](https://crates.io/crates/serde_core/1.0.229)
 - [serde_derive 1.0.229](https://crates.io/crates/serde_derive/1.0.229)
@@ -8080,11 +8078,8 @@ limitations under the License.
 ~~~~
 ````
 
-- [lyon 1.0.19](https://crates.io/crates/lyon/1.0.19)
-- [lyon_algorithms 1.0.22](https://crates.io/crates/lyon_algorithms/1.0.22)
 - [lyon_geom 1.0.20](https://crates.io/crates/lyon_geom/1.0.20)
 - [lyon_path 1.0.19](https://crates.io/crates/lyon_path/1.0.19)
-- [lyon_tessellation 1.0.23](https://crates.io/crates/lyon_tessellation/1.0.23)
 
 ````text
 The MIT License (MIT)
@@ -8252,6 +8247,10 @@ THE SOFTWARE.
 - [encoding_rs_io 0.1.8](https://crates.io/crates/encoding_rs_io/0.1.8)
 - [globset 0.4.21](https://crates.io/crates/globset/0.4.21)
 - [ignore 0.4.34](https://crates.io/crates/ignore/0.4.34)
+- [jiff-core 1.0.1](https://crates.io/crates/jiff-core/1.0.1)
+- [jiff-tzdb-platform 1.0.0](https://crates.io/crates/jiff-tzdb-platform/1.0.0)
+- [jiff-tzdb 1.0.0](https://crates.io/crates/jiff-tzdb/1.0.0)
+- [jiff 1.0.2](https://crates.io/crates/jiff/1.0.2)
 - [memchr 2.8.3](https://crates.io/crates/memchr/2.8.3)
 - [walkdir 2.5.0](https://crates.io/crates/walkdir/2.5.0)
 
@@ -8280,7 +8279,7 @@ THE SOFTWARE.
 ````
 
 - [granit-parser 1.3.0](https://crates.io/crates/granit-parser/1.3.0)
-- [granit-parser 2.1.0](https://crates.io/crates/granit-parser/2.1.0)
+- [granit-parser 2.2.0](https://crates.io/crates/granit-parser/2.2.0)
 
 ````text
 The MIT License (MIT)
@@ -8822,7 +8821,7 @@ SOFTWARE.
 ````
 
 - [granit-parser 1.3.0](https://crates.io/crates/granit-parser/1.3.0)
-- [granit-parser 2.1.0](https://crates.io/crates/granit-parser/2.1.0)
+- [granit-parser 2.2.0](https://crates.io/crates/granit-parser/2.2.0)
 
 ````text
 The MIT License (MIT)
@@ -10471,7 +10470,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## Nara Institute of Science and Technology License (2003) (NAIST-2003)
 
-- [hasami 26.11.106](https://github.com/owayo/hasami)
+- [hasami 26.11.107](https://github.com/owayo/hasami)
 
 ````text
 hasami: 文分割の組み込みの例外表の NOTICE
@@ -11014,7 +11013,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 
 ## Unicode License Agreement - Data Files and Software (2016) (Unicode-DFS-2016)
 
-- [regex-syntax 0.8.11](https://crates.io/crates/regex-syntax/0.8.11)
+- [regex-syntax 0.8.12](https://crates.io/crates/regex-syntax/0.8.12)
 
 ````text
 UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
