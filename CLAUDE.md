@@ -469,6 +469,10 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   embed_plist。.app の外で起動したときに通知の初期化で落ちる)。どちらも `mise run bundle` が断る。
 - リリースのワークフローは、タグを `refs/tags/<タグ>` で checkout する (名前だけで指すと、同じ名前の
   ブランチがあればブランチを選ぶ)。
+- リリースは `ci.yml` が通ったコミットからだけ出す (`prepare-release` の「Check CI on this commit」。この
+  ワークフローはテストも clippy も回さない)。コードではなく GitHub の都合で緑にならないとき (ランナーが
+  確保されない・Actions の障害) だけ `skip_ci_check` で関門を外し、同じ中身で `ci.yml` が通っていることを
+  人が確かめてから出す (外した回は実行の記録に警告が残る)。落ちている CI を外すために使わない。
 - `mise run bundle` の `--app` は `.app` で終わるパスだけを受け、既にあるものは `Contents/Info.plist` の
   CFBundleIdentifier がアプリの ID のときだけ消す (任意のフォルダを渡すと、署名の確認まで通ったあとで
   中身を消してしまう)。

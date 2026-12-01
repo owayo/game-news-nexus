@@ -1,8 +1,8 @@
 # リリース (Actions > Release > Run workflow): 版を JST の yy.m.counter で決めてタグを付け、Windows の
 # インストーラーと macOS の DMG を作って GitHub Release に添付する。dry_run では版の計算だけ。
 #
-# - prepare-release: ci.yml が通ったコミットかを確かめ、版を Cargo.toml と Cargo.lock に書いてコミットし、
-#   タグと一緒に push する
+# - prepare-release: ci.yml が通ったコミットかを確かめ (GitHub の都合で緑にならないときだけ skip_ci_check で
+#   外せる)、版を Cargo.toml と Cargo.lock に書いてコミットし、タグと一緒に push する
 # - build: タグのコミットをビルドして配布物を作る。Windows (x64) は Inno Setup のインストーラーを作り、実際に
 #   入れて・起動して・消して確かめる。macOS (Apple Silicon だけ。Intel の Mac 向けは作らない) は .app を
 #   ad-hoc 署名して DMG にする (コード署名と公証はしない)
@@ -16,6 +16,12 @@ on:
     inputs:
       dry_run:
         description: "Dry run (compute the next version only; no commit, tag or release)"
+        type: boolean
+        default: false
+      # ci.yml が、コードではなく GitHub の都合で緑にならないとき (ランナーが確保されない・Actions の障害) の
+      # 逃げ道。同じ中身で ci.yml が通っていることを人が確かめた回だけ使う (外した回は実行の記録に警告が残る)
+      skip_ci_check:
+        description: "Skip the ci.yml check (only when CI cannot go green for reasons outside the code)"
         type: boolean
         default: false
 
@@ -60,7 +66,7 @@ jobs:
       # コミットからでも配布物ができてしまう。push の CI が終わっていない・落ちた・まだ走っていない
       # (GITHUB_TOKEN で push した版のコミットなど) なら止める
       - name: Check CI on this commit
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.skip_ci_check }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -86,6 +92,11 @@ jobs:
               exit 1
               ;;
           esac
+
+      # 関門を外して出した回は、どのコミットで外したかを実行の記録に残す
+      - name: Warn about the skipped CI check
+        if: ${{ !inputs.dry_run && inputs.skip_ci_check }}
+        run: echo "::warning::Released without checking ci.yml on ${GITHUB_SHA} (skip_ci_check)"
 
       - uses: actions/checkout@v7
 
