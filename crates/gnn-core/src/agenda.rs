@@ -97,6 +97,17 @@ pub struct ResolvedMaintenance {
     /// 結果や変更を報告した別の記事。この記事の記述だけで決まったなら `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<i64>,
+    /// この件に取り込んだ別の記事の報告の件 (結果・変更・実施中・実際の時を変えた報告。古い報告から)。
+    /// 同じメンテナンスなので、「今日の予定」ではこの件にまとめて、報告の件は出さない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<ReportRef>,
+}
+
+/// 別の記事のメンテナンス 1 件を指す (記事の番号と、記事の `Schedule::maintenance` の位置)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReportRef {
+    pub entry_id: i64,
+    pub index: usize,
 }
 
 impl ResolvedMaintenance {
@@ -173,6 +184,8 @@ pub struct Resolution {
     /// 「実施中」の報告 (記事のものと、結び付けた別の記事のもののうち、いちばん新しいもの)。
     pub ongoing: Option<Ongoing>,
     pub resolved_by: Option<i64>,
+    /// 取り込んだ別の記事の報告の件 (古い報告から)。
+    pub reports: Vec<ReportRef>,
 }
 
 /// 読み取り結果と突き合わせの結果から、予定の表の行を作る。
@@ -216,6 +229,9 @@ pub fn build_items(
                         |resolution| resolution.ongoing.clone(),
                     ),
                     resolved_by: resolution.and_then(|resolution| resolution.resolved_by),
+                    reports: resolution
+                        .map(|resolution| resolution.reports.clone())
+                        .unwrap_or_default(),
                 }),
             });
         }
@@ -1353,15 +1369,6 @@ fn maintenance_day_group(
     }
 }
 
-/// 報告の対象が予告の対象を含むか (`gnn_schedule` の突き合わせと同じ決まり)。
-fn report_covers(report: &Scope, plan: &Scope) -> bool {
-    match (report, plan) {
-        (Scope::Unknown | Scope::All, _) => true,
-        (Scope::Named(_), Scope::Unknown | Scope::All) => false,
-        (Scope::Named(report), Scope::Named(plan)) => report == plan,
-    }
-}
-
 impl Agenda {
     /// 今日・明日の予定 (「今日の予定」の画面)。まとまりの順、まとまりの中は時刻の順 (時刻のないものは後)。
     ///
@@ -1369,9 +1376,10 @@ impl Agenda {
     /// (イベント・ガチャ・キャンペーン) の節目がその日にあるもの。終わった節目は数えない
     /// ([`live_milestones`])。同じ期間の節目がその日に 2 つあれば、始まりを出す。
     ///
-    /// 同じメンテナンスは記事をまたいで 1 件にする: 予告の記事に取り込まれた報告の記事の件 (予告の
-    /// `resolved_by` がその記事で、対象が合うもの) は出さず、同じゲーム・同じ対象・同じ開始の件 (予告と
-    /// 再告知、開始を書いた延長の報告) は、いちばん古い記事 (記事の番号の小さいもの) を代表にする。
+    /// 同じメンテナンスは記事をまたいで 1 件にする: 予告に取り込んだ報告の件 (予告の
+    /// [`ResolvedMaintenance::reports`]) は出さず、同じゲーム・同じ対象・同じ開始の件 (予告と再告知、
+    /// 開始を書いた延長の報告) は、いちばん古い記事 (記事の番号の小さいもの) を代表にする。報告の記事の
+    /// ほかの件 (完了の報告に書かれた次回のメンテナンス) は、取り込んでいないので出す。
     pub fn day_entries<Z: TimeZone>(
         &self,
         day: Day,
@@ -1381,22 +1389,26 @@ impl Agenda {
     ) -> Vec<DayEntry> {
         let clock = Clock::new(now, tz);
         let range = day.range(days);
-        // 報告を取り込んだ予告 (ソース・報告の記事・予告の対象)。
-        let folded: Vec<(&str, i64, &Scope)> = self
+        // 予告に取り込んだ報告の件 (ソース・記事・件の位置)。
+        let folded: HashSet<(&str, i64, usize)> = self
             .items
             .iter()
-            .filter_map(|item| match &item.detail {
-                AgendaDetail::Maintenance(maintenance) => maintenance
-                    .resolved_by
-                    .filter(|by| *by != item.entry_id)
-                    .map(|by| (item.source_id.as_str(), by, &maintenance.scope)),
-                AgendaDetail::Period(_) => None,
+            .flat_map(|item| {
+                let reports: &[ReportRef] = match &item.detail {
+                    AgendaDetail::Maintenance(maintenance) => &maintenance.reports,
+                    AgendaDetail::Period(_) => &[],
+                };
+                reports
+                    .iter()
+                    .filter(|report| report.entry_id != item.entry_id)
+                    .map(|report| (item.source_id.as_str(), report.entry_id, report.index))
             })
             .collect();
-        let is_folded = |item: &AgendaItem, scope: &Scope| {
-            folded.iter().any(|(source, by, plan)| {
-                *source == item.source_id && *by == item.entry_id && report_covers(scope, plan)
-            })
+        let is_folded = |item: &AgendaItem| match &item.detail {
+            AgendaDetail::Maintenance(maintenance) => {
+                folded.contains(&(item.source_id.as_str(), item.entry_id, maintenance.index))
+            }
+            AgendaDetail::Period(_) => false,
         };
         let mut maintenance_entries = Vec::new();
         let mut visited = HashSet::new();
@@ -1404,10 +1416,8 @@ impl Agenda {
             if !visited.insert(item.entry_id) {
                 continue;
             }
-            for group in maintenance_groups(self.of_entry(item.entry_id), now, tz) {
-                if is_folded(group.item, &group.maintenance.scope) {
-                    continue;
-                }
+            let items = self.of_entry(item.entry_id).filter(|item| !is_folded(item));
+            for group in maintenance_groups(items, now, tz) {
                 let Some(day_group) =
                     maintenance_day_group(group.maintenance, group.parts.state, day, days)
                 else {
@@ -2056,6 +2066,7 @@ mod tests {
             changes: Vec::new(),
             ongoing: None,
             resolved_by: None,
+            reports: Vec::new(),
         }
     }
 
@@ -2815,6 +2826,10 @@ mod tests {
             changes: vec![extended.clone()],
             ongoing: None,
             resolved_by: Some(8),
+            reports: vec![ReportRef {
+                entry_id: 8,
+                index: 0,
+            }],
         }];
         let items = build_items("game", &articles, &resolutions);
         assert_eq!(items.len(), 2);
@@ -2823,6 +2838,13 @@ mod tests {
         };
         assert_eq!(resolved.disposition, Disposition::Completed);
         assert_eq!(resolved.resolved_by, Some(8));
+        assert_eq!(
+            resolved.reports,
+            vec![ReportRef {
+                entry_id: 8,
+                index: 0
+            }]
+        );
         assert_eq!(resolved.scope, Scope::All);
         // 別の記事で報告された延長も、予告の記事のメンテナンスに付く。
         assert_eq!(resolved.changes, vec![extended]);
@@ -2834,7 +2856,14 @@ mod tests {
         };
         assert_eq!(resolved.disposition, Disposition::Scheduled);
         assert_eq!(resolved.resolved_by, None);
+        assert!(resolved.reports.is_empty());
         assert!(resolved.changes.is_empty());
+        // 結び付けた報告の件を持たない前の形の行 (JSON) も読める。
+        let old: ResolvedMaintenance =
+            serde_json::from_str(r#"{"index":0,"disposition":"completed","resolved_by":8}"#)
+                .unwrap();
+        assert_eq!(old.resolved_by, Some(8));
+        assert!(old.reports.is_empty());
 
         // 別の記事で報告された延長 (18:00 まで) も、表を引く範囲に入る。
         assert_eq!(
@@ -3409,6 +3438,10 @@ mod tests {
                 Disposition::Completed,
             );
             m.resolved_by = Some(3);
+            m.reports = vec![ReportRef {
+                entry_id: 3,
+                index: 0,
+            }];
             item(entry_id, "a", AgendaDetail::from(m))
         };
         // 完了の報告そのもの (開始は書かれていない)。
@@ -3441,27 +3474,81 @@ mod tests {
             vec![(4, "b", DayGroup::Now), (1, "a", DayGroup::Finished)]
         );
         assert_eq!(agenda.today_count(now, &days, &tokyo()), 1);
-        // 対象の名前のある報告は、同じ名前の予告にだけ取り込まれる。
+        // 出さないのは予告に結び付けた報告の件だけ。同じ記事の、結び付けていない件 (PC版の予告に
+        // 取り込まれた PC版の完了の横の、iOS版の完了) は出す。
         let mut named_plan = maintenance(
             window(at(11, 13, 13, 0), at(11, 13, 15, 0)),
             Disposition::Completed,
         );
         named_plan.scope = Scope::Named("PC版".into());
         named_plan.resolved_by = Some(6);
-        let mut named_report = maintenance(
-            window(at(11, 13, 13, 0), at(11, 13, 15, 0)),
-            Disposition::Completed,
-        );
-        named_report.scope = Scope::Named("iOS版".into());
+        named_plan.reports = vec![ReportRef {
+            entry_id: 6,
+            index: 0,
+        }];
+        let named_report = |index: usize, name: &str| {
+            let mut report = maintenance(
+                window(at(11, 13, 13, 0), at(11, 13, 15, 0)),
+                Disposition::Completed,
+            );
+            report.index = index;
+            report.scope = Scope::Named(name.into());
+            item(6, "a", AgendaDetail::from(report))
+        };
         let agenda = Agenda::new(vec![
             item(5, "a", AgendaDetail::from(named_plan)),
-            item(6, "a", AgendaDetail::from(named_report)),
+            named_report(0, "PC版"),
+            named_report(1, "iOS版"),
         ]);
-        let ids: Vec<i64> = agenda
+        let entries: Vec<(i64, String)> = agenda
+            .day_entries(Day::Today, now, &days, &tokyo())
+            .into_iter()
+            .map(|entry| (entry.entry_id, entry.title))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (5, "メンテナンス (PC版)".to_string()),
+                (6, "メンテナンス (iOS版)".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn day_entries_keep_other_maintenance_of_a_report_article() {
+        // 予告 (記事 1、11/12) は記事 2 の完了の報告 (記事 2 の 1 件目) を取り込んだ。記事 2 に書かれた
+        // 次回のメンテナンス (11/19、記事 2 の 2 件目) は予告とは別のメンテナンスなので、11/19 の予定に出す。
+        let now = jst(11, 19, 9, 0);
+        let days = Days::at(now, &tokyo());
+        let mut plan = maintenance(
+            window(at(11, 12, 14, 0), at(11, 12, 17, 0)),
+            Disposition::Completed,
+        );
+        plan.resolved_by = Some(2);
+        plan.reports = vec![ReportRef {
+            entry_id: 2,
+            index: 0,
+        }];
+        let done = ResolvedMaintenance {
+            actual: window(Slot::Unspecified, at(11, 12, 17, 0)),
+            ..maintenance(Window::default(), Disposition::Completed)
+        };
+        let mut next = maintenance(
+            window(at(11, 19, 14, 0), at(11, 19, 17, 0)),
+            Disposition::Scheduled,
+        );
+        next.index = 1;
+        let agenda = Agenda::new(vec![
+            item(1, "a", AgendaDetail::from(plan)),
+            item(2, "a", AgendaDetail::from(done)),
+            item(2, "a", AgendaDetail::from(next)),
+        ]);
+        let entries: Vec<(i64, DayGroup)> = agenda
             .day_entries(Day::Today, now, &days, &tokyo())
             .iter()
-            .map(|entry| entry.entry_id)
+            .map(|entry| (entry.entry_id, entry.group))
             .collect();
-        assert_eq!(ids, vec![5, 6]);
+        assert_eq!(entries, vec![(2, DayGroup::Timed)]);
+        assert_eq!(agenda.today_count(now, &days, &tokyo()), 1);
     }
 }

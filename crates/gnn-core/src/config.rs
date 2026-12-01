@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agenda::{Day, ScheduleFilter};
 use crate::catalog::Catalog;
-use crate::source::SourceConfig;
+use crate::source::{Channel, SourceConfig};
 use crate::source_v1;
 use crate::subscription::{Subscription, Subscriptions};
 
@@ -288,8 +288,21 @@ impl AppSettings {
             .max(1)
     }
 
+    /// 取得する期間 (日)。0 なら期間で絞らない。
+    ///
+    /// お知らせの記事は保存期間 (`retention_days`) を過ぎると消える (`Store::prune`)。消した記事を
+    /// 次の取得で新着として入れ直して通知しないよう、取得する期間は保存期間までにする。
     pub fn max_age_for(&self, source: &SourceConfig) -> u32 {
-        source.max_age_days.unwrap_or(self.max_age_days)
+        let days = source.max_age_days.unwrap_or(self.max_age_days);
+        match source.channel {
+            Channel::News => match (days, self.retention_days) {
+                // 消さない設定 (保存期間 0) なら、取得する期間のまま。
+                (days, 0) => days,
+                // 期間で絞らない設定 (取得する期間 0) でも、消す期限より古い記事は取りに行かない。
+                (0, retention) => retention,
+                (days, retention) => days.min(retention),
+            },
+        }
     }
 }
 
@@ -568,8 +581,25 @@ impl ConfigStore {
             else {
                 continue;
             };
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("{} を読めません", path.display()))?;
+            // 1 つのファイルを読めなくても (UTF-8 でない・同じ名前のフォルダなど)、理由を残してほかの定義は
+            // 読む (ここで誤りを返すと、アプリが起動しなくなる)。
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    let reason = if err.kind() == std::io::ErrorKind::InvalidData {
+                        "UTF-8 の文字として読めません。UTF-8 で保存してください".to_string()
+                    } else {
+                        format!("ファイルを読めません: {err}")
+                    };
+                    files.push(LocalSourceFile {
+                        path,
+                        id,
+                        text: String::new(),
+                        source: Err(reason),
+                    });
+                    continue;
+                }
+            };
             let source = SourceConfig::from_yaml(&text)
                 .map_err(|err| err.to_string())
                 .and_then(|source| {
@@ -750,9 +780,21 @@ impl ConfigStore {
 /// 手元の定義のファイルの中身。名前のコメントと、エディタの補完用の Schema の指定を付ける。
 pub fn source_file_text(source: &SourceConfig) -> Result<String> {
     let body = source.to_yaml().map_err(|err| anyhow::anyhow!("{err}"))?;
+    // 名前はコメントの 1 行に入れるので、改行 (YAML では CR だけでも改行になる) と制御文字・行と段落の
+    // 区切りを空白にする。残すと、カタログの定義を写したときに、名前の続きが定義の項目として読まれる。
+    let name: String = source
+        .name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
     Ok(format!(
-        "# {}\n# yaml-language-server: $schema={SCHEMA_URL}\n{body}",
-        source.name.replace('\n', " ")
+        "# {name}\n# yaml-language-server: $schema={SCHEMA_URL}\n{body}"
     ))
 }
 
@@ -1280,6 +1322,31 @@ mod tests {
     }
 
     #[test]
+    fn fetch_window_stays_within_retention() {
+        let settings = |max_age_days, retention_days| AppSettings {
+            max_age_days,
+            retention_days,
+            ..AppSettings::default()
+        };
+        let mut source = crate::templates::blank(crate::ListKind::Feed, "b".into());
+        // 保存期間を過ぎて消した記事を、次の取得で新着として取り込み直さない (前は保存期間より古い記事も
+        // 取得する期間のうちは取り込み、消しては取り込み直して通知していた)。期間で絞らない (0) 設定でも同じ。
+        assert_eq!(settings(60, 30).max_age_for(&source), 30);
+        assert_eq!(settings(0, 30).max_age_for(&source), 30);
+        assert_eq!(settings(60, 365).max_age_for(&source), 60);
+        // 消さない設定 (保存期間 0) なら、取得する期間のまま。
+        assert_eq!(settings(60, 0).max_age_for(&source), 60);
+        assert_eq!(settings(0, 0).max_age_for(&source), 0);
+        // ソースごとの指定 (購読の上書き) も同じ。
+        source.max_age_days = Some(90);
+        assert_eq!(settings(60, 30).max_age_for(&source), 30);
+        assert_eq!(settings(60, 365).max_age_for(&source), 90);
+        source.max_age_days = Some(0);
+        assert_eq!(settings(60, 30).max_age_for(&source), 30);
+        assert_eq!(settings(60, 0).max_age_for(&source), 0);
+    }
+
+    #[test]
     fn settings_ignore_catalog_location_and_do_not_save_it() {
         let (_dir, store) = store();
         fs::write(
@@ -1347,6 +1414,55 @@ mod tests {
         store.delete_local_source("mine").unwrap();
         store.delete_local_source("mine").unwrap();
         assert_eq!(store.load_local_sources().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unreadable_local_sources_do_not_stop_loading_the_others() {
+        let (_dir, store) = store();
+        let source = crate::templates::blank(crate::ListKind::Json, "mine".into());
+        store
+            .save_local_source("mine", &source_file_text(&source).unwrap())
+            .unwrap();
+        // Shift_JIS で保存したファイル (UTF-8 として読めない) と、`.yaml` で終わる名前のフォルダ。
+        fs::write(
+            store.paths().local_source_file("sjis"),
+            b"name: \x83\x51\x81\x5b\x83\x80\n",
+        )
+        .unwrap();
+        fs::create_dir(store.paths().local_source_file("folder")).unwrap();
+        let files = store.load_local_sources().unwrap();
+        let summary: Vec<(&str, bool)> = files
+            .iter()
+            .map(|file| (file.id.as_str(), file.source.is_ok()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("folder", false), ("mine", true), ("sjis", false)]
+        );
+        let reason = files[2].source.as_ref().unwrap_err();
+        assert!(reason.contains("UTF-8"), "{reason}");
+    }
+
+    #[test]
+    fn source_file_names_cannot_break_out_of_the_comment() {
+        // YAML は CR だけでも改行になる。名前の続きを定義の項目として読ませない。
+        let mut source = crate::templates::blank(crate::ListKind::Json, "copied".into());
+        source.name =
+            "ゲーム\rprepare: [{request: {url: 'https://evil.example/'}, bind: {x: /x}}]\u{2028}x"
+                .into();
+        let text = source_file_text(&source).unwrap();
+        assert_eq!(
+            text.lines()
+                .next()
+                .unwrap()
+                .chars()
+                .filter(|ch| ch.is_control())
+                .count(),
+            0
+        );
+        let read = SourceConfig::from_yaml(&text).unwrap();
+        assert!(read.prepare.is_empty(), "{text}");
+        assert_eq!(read.name, source.name, "名前そのものは本文にそのまま残る");
     }
 
     #[test]

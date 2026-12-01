@@ -346,8 +346,14 @@ impl Engine {
         let ctx = DateContext { tz, now: input.now };
         let body = CompiledBody::compile(&source.body)?;
         let signing = Signing::of(source);
-        let cutoff =
-            (input.max_age_days > 0).then(|| input.now - Duration::days(input.max_age_days.into()));
+        // 日時の範囲を超えるほど長い期間 (検査で断るが、手元の購読の上書きでも書ける) は、期間で絞らない。
+        let cutoff = (input.max_age_days > 0)
+            .then(|| {
+                input
+                    .now
+                    .checked_sub_signed(Duration::days(input.max_age_days.into()))
+            })
+            .flatten();
 
         // 1. 事前の取得で変数を作る。どれかが失敗すれば続けられない。
         let mut vars: BTreeMap<String, String> = BTreeMap::new();
@@ -707,7 +713,13 @@ impl Engine {
                 None,
             ),
             Some(PagesSpec::Page(numbers)) => {
-                let number = (numbers.start + page_index * numbers.step).to_string();
+                let number = page_index
+                    .checked_mul(numbers.step)
+                    .and_then(|offset| offset.checked_add(numbers.start))
+                    .context(
+                        "ページ番号が大きすぎます (pages の start と step を小さくしてください)",
+                    )?
+                    .to_string();
                 let scope = Scope {
                     vars: Some(vars),
                     page: Some(&number),
@@ -3214,6 +3226,54 @@ detail:
         assert_eq!(
             body.finish(Some("お知らせ<告知>\nbanner.jpg\n本文".into()), None, &base),
             r#"お知らせ&lt;告知&gt;<br><img src="https://example.com/news/banner.jpg">本文"#
+        );
+    }
+
+    #[tokio::test]
+    async fn huge_periods_and_page_numbers_do_not_panic() {
+        let list =
+            serde_json::json!({"items": [{"id": "1", "title": "記事", "url": "/n/1"}]}).to_string();
+        let (base, _) = serve(vec![("/list?p=4294967295", "application/json", list)]).await;
+        // 検査では断る値 (手元の購読の上書きや、検査の前の定義でも渡りうる)。日時やページ番号の計算で
+        // 桁があふれても、panic せずに期間で絞らない・そのページで止める。
+        let text = format!(
+            r#"schema: 2
+id: test
+name: テスト
+lists:
+  - kind: json
+    request:
+      url: '{base}/list'
+    items: /items
+    fields:
+      id: /id
+      title: /title
+      url: /url
+    pages:
+      kind: page
+      param: p
+      start: 4294967295
+      step: 4294967295
+      max_pages: 2
+"#
+        );
+        let config = SourceConfig::from_yaml(&text).unwrap();
+        let known = HashMap::new();
+        let output = engine()
+            .run(RunInput {
+                max_age_days: u32::MAX,
+                ..input(&config, &known)
+            })
+            .await;
+        assert_eq!(output.drafts.len(), 1, "{:?}", output.message);
+        assert_eq!(output.status, RunStatus::Partial);
+        assert!(
+            output
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ページ番号")),
+            "{:?}",
+            output.warnings
         );
     }
 

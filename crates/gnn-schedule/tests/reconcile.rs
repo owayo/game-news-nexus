@@ -5,6 +5,9 @@ mod common;
 use chrono::{DateTime, Utc};
 use common::*;
 use gnn_core::Published;
+use gnn_core::agenda::{
+    Agenda, Day, DayGroup, Days, ReportRef, Resolution, SourceSchedule, build_items,
+};
 use gnn_core::schedule::{Change, Disposition, Schedule};
 use gnn_schedule::{SourceArticle, reconcile};
 
@@ -142,6 +145,124 @@ fn ambiguous_reports_are_not_linked() {
     ]);
     assert_eq!(resolved[0].resolved_by, None);
     assert_eq!(resolved[1].resolved_by, None);
+}
+
+#[test]
+fn report_article_with_the_next_maintenance_keeps_it_in_the_agenda() {
+    // 完了の報告の記事に次回のメンテナンスの予定も書かれている。予告 (11/12) は完了の報告を取り込むが、
+    // 次回 (11/19) は別のメンテナンスなので、「今日の予定」(11/19) から消さない。
+    let notice = read_with(
+        "メンテナンスのお知らせ",
+        "■メンテナンス日時\n11月12日(木) 14:00～17:00",
+        context("2026-11-10 15:00"),
+    );
+    let report = read_with(
+        "メンテナンス終了のお知らせ",
+        "本日14:00より実施しておりましたメンテナンスは、17:00に終了いたしました。\nなお、次回のメンテナンスは11月19日(木)14:00～17:00を予定しております。",
+        context("2026-11-12 17:10"),
+    );
+    assert_eq!(report.maintenance.len(), 2, "{}", describe(&report));
+    let sources = [
+        SourceSchedule {
+            entry_id: 1,
+            published: Some(Published::datetime(jst("2026-11-10 15:00"))),
+            first_seen_at: jst("2026-11-10 15:00"),
+            schedule: notice.clone(),
+        },
+        SourceSchedule {
+            entry_id: 2,
+            published: Some(Published::datetime(jst("2026-11-12 17:10"))),
+            first_seen_at: jst("2026-11-12 17:10"),
+            schedule: report.clone(),
+        },
+    ];
+    let resolved = reconcile(&[
+        article(1, "2026-11-10 15:00", &notice),
+        article(2, "2026-11-12 17:10", &report),
+    ]);
+    assert_eq!(resolved[0].disposition, Disposition::Completed);
+    assert_eq!(resolved[0].resolved_by, Some(2));
+    // 取り込んだのは完了の報告の件だけ (次回のメンテナンスの件は結び付けない)。
+    let completion = report
+        .maintenance
+        .iter()
+        .position(|maintenance| maintenance.disposition == Disposition::Completed)
+        .expect("完了の報告");
+    assert_eq!(
+        resolved[0].reports,
+        vec![ReportRef {
+            entry_id: 2,
+            index: completion
+        }]
+    );
+    let resolutions: Vec<Resolution> = resolved
+        .into_iter()
+        .map(|resolved| Resolution {
+            entry_id: resolved.entry_id,
+            index: resolved.index,
+            disposition: resolved.disposition,
+            planned: resolved.planned,
+            actual: resolved.actual,
+            changes: resolved.changes,
+            ongoing: resolved.ongoing,
+            resolved_by: resolved.resolved_by,
+            reports: resolved.reports,
+        })
+        .collect();
+    let agenda = Agenda::new(build_items("game", &sources, &resolutions));
+    let entries_on = |now| {
+        let days = Days::at(now, &TOKYO);
+        agenda
+            .day_entries(Day::Today, now, &days, &TOKYO)
+            .iter()
+            .map(|entry| (entry.entry_id, entry.group))
+            .collect::<Vec<_>>()
+    };
+    // 11/12 は予告が完了の報告を取り込んだ 1 件だけ。
+    assert_eq!(
+        entries_on(jst("2026-11-12 18:00")),
+        vec![(1, DayGroup::Finished)]
+    );
+    // 11/19 は報告の記事の次回のメンテナンス。
+    assert_eq!(
+        entries_on(jst("2026-11-19 09:00")),
+        vec![(2, DayGroup::Timed)]
+    );
+}
+
+#[test]
+fn only_reports_that_changed_the_notice_are_absorbed() {
+    // 2 つ目の完了の報告は、予告に何も足さない (結果も実際の時もすでに分かっている)。取り込んだ報告の件に
+    // 入れない (同じ開始の別のメンテナンスを結び付けたときに、画面から消さないため)。
+    let notice = read_with(
+        "11/12(木) 14:00～17:00 メンテナンスのお知らせ",
+        "メンテナンスを実施いたします。",
+        context("2026-11-10 15:00"),
+    );
+    let report = read_with(
+        "メンテナンス完了のお知らせ",
+        "11月12日(木)14:00より行っておりましたメンテナンスが17:30に完了いたしました。",
+        context("2026-11-12 17:30"),
+    );
+    let again = read_with(
+        "メンテナンス完了のお知らせ",
+        "11月12日(木)14:00より行っておりましたメンテナンスは完了いたしました。",
+        context("2026-11-12 18:00"),
+    );
+    let resolved = reconcile(&[
+        article(1, "2026-11-10 15:00", &notice),
+        article(2, "2026-11-12 17:30", &report),
+        article(3, "2026-11-12 18:00", &again),
+    ]);
+    assert_eq!(resolved[0].disposition, Disposition::Completed);
+    assert_eq!(resolved[0].resolved_by, Some(2));
+    assert_eq!(
+        resolved[0].reports,
+        vec![ReportRef {
+            entry_id: 2,
+            index: 0
+        }]
+    );
 }
 
 #[test]

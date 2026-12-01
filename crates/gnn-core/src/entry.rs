@@ -1,6 +1,6 @@
 //! 記事 (お知らせ・リリース情報の 1 件) のモデル。
 
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,7 @@ impl TimePrecision {
     }
 }
 
-/// 投稿日時。日付だけのときは、その日の 0 時 (ソースのタイムゾーン) を持つ。
+/// 投稿日時。日付だけのときは、その日の始まり (ソースのタイムゾーンの 0 時。[`start_of_day`]) を持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Published {
     pub at: DateTime<Utc>,
@@ -48,19 +48,45 @@ impl Published {
         }
     }
 
-    /// 日付だけの投稿日。`tz` のその日の 0 時を持つ。
+    /// 日付だけの投稿日。`tz` のその日の始まり ([`start_of_day`]) を持つ。
     pub fn date(date: NaiveDate, tz: Tz) -> Self {
-        let midnight = date.and_hms_opt(0, 0, 0).expect("midnight");
-        let at = tz
-            .from_local_datetime(&midnight)
-            .earliest()
-            .unwrap_or_else(|| tz.from_utc_datetime(&midnight))
-            .with_timezone(&Utc);
         Self {
-            at,
+            at: start_of_day(&tz, date),
             precision: TimePrecision::Date,
         }
     }
+}
+
+/// `tz` で `date` の日が始まる時刻 (その日のうちでいちばん早い時刻)。
+///
+/// ふつうは 0 時 (秋の切り替えで 0 時が 2 回ある日は早いほう)。春の切り替えで 0 時が欠落する日
+/// (America/Santiago・America/Havana など) は、欠落のあとの最初の時刻にする (UTC の 0 時などで代えると、
+/// 西経の地域では前の日の夜になって日付がずれる)。その日がまるごと欠落しているときは、欠落のあとの
+/// 最初の時刻 (次の日) になる。
+pub fn start_of_day<Z: TimeZone>(tz: &Z, date: NaiveDate) -> DateTime<Utc> {
+    const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+    let midnight = date.and_time(NaiveTime::MIN);
+    if let Some(at) = tz.from_local_datetime(&midnight).earliest() {
+        return at.with_timezone(&Utc);
+    }
+    // 0 時が欠落の中にある。地方時が 0 時に達する最初の時刻 (欠落を作った切り替えの時刻) を、秒の単位で
+    // 二分探索する (切り替えは秒の単位で起きる)。時差は 1 日より小さいので、0 時を UTC として読んだ時刻の
+    // 1 日前 (地方時は 0 時より前) と 1 日後 (0 時より後) で挟める。
+    let reaches_midnight = |seconds: i64| {
+        DateTime::from_timestamp(seconds, 0)
+            .is_some_and(|at| at.with_timezone(tz).naive_local() >= midnight)
+    };
+    let base = midnight.and_utc().timestamp();
+    let (mut before, mut after) = (base - SECONDS_PER_DAY, base + SECONDS_PER_DAY);
+    while after - before > 1 {
+        let middle = before + (after - before) / 2;
+        if reaches_midnight(middle) {
+            after = middle;
+        } else {
+            before = middle;
+        }
+    }
+    DateTime::from_timestamp(after, 0).unwrap_or_else(|| midnight.and_utc())
 }
 
 /// 一覧に並べる時刻を決める。
@@ -160,6 +186,60 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 11, 5, 15, 0, 0).unwrap()
         );
         assert_eq!(published.precision, TimePrecision::Date);
+    }
+
+    /// 春の切り替えで 0 時が欠落する日 (0 時が 1 時になる) は、欠落のあとの最初の時刻 (その日の 1 時) を
+    /// 持つ (前は UTC の 0 時を使い、西経の地域では前の日の夜になって日付がずれた)。
+    #[test]
+    fn date_precision_starts_after_a_midnight_gap() {
+        // チリは 2026-09-06 の 0 時 (UTC-4) が 1 時 (UTC-3) に、キューバは 2026-03-08 の 0 時 (UTC-5) が
+        // 1 時 (UTC-4) になる。
+        for (tz, (year, month, day), expected) in [
+            (chrono_tz::America::Santiago, (2026, 9, 6), (9, 6, 4)),
+            (chrono_tz::America::Havana, (2026, 3, 8), (3, 8, 5)),
+        ] {
+            let date = NaiveDate::from_ymd_opt(year, month, day).unwrap();
+            let published = Published::date(date, tz);
+            let (month, day, hour) = expected;
+            assert_eq!(
+                published.at,
+                Utc.with_ymd_and_hms(year, month, day, hour, 0, 0).unwrap(),
+                "{tz}"
+            );
+            assert_eq!(published.at.with_timezone(&tz).date_naive(), date, "{tz}");
+        }
+    }
+
+    /// どの地域のどの日でも、日付だけの投稿日はその日のうちでいちばん早い時刻 (1 秒前は前の日)。
+    #[test]
+    fn date_precision_is_the_first_moment_of_the_day() {
+        use chrono::Datelike as _;
+        use chrono_tz::{Africa, America, Asia, Australia, Europe, Pacific};
+        // 0 時が欠落する日がある地域 (サンティアゴ・ハバナ・アスンシオン・ベイルート・カイロ) と、
+        // 0 時以外で切り替わる地域、30 分・45 分ずれる地域。
+        let zones = [
+            Asia::Tokyo,
+            America::Santiago,
+            America::Havana,
+            America::Asuncion,
+            Asia::Beirut,
+            Africa::Cairo,
+            America::New_York,
+            America::St_Johns,
+            Europe::London,
+            Australia::Lord_Howe,
+            Pacific::Chatham,
+        ];
+        for tz in zones {
+            let mut date = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+            while date.year() <= 2030 {
+                let at = Published::date(date, tz).at;
+                assert_eq!(at.with_timezone(&tz).date_naive(), date, "{tz} {date}");
+                let before = (at - Duration::seconds(1)).with_timezone(&tz).date_naive();
+                assert!(before < date, "{tz} {date}: {at}");
+                date = date.succ_opt().unwrap();
+            }
+        }
     }
 
     #[test]

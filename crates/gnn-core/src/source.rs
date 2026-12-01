@@ -29,6 +29,11 @@ pub const MAX_LISTS: usize = 10;
 pub const MAX_PREPARE: usize = 5;
 /// ページ送りで読むページ数の上限。設定ではこれより大きくできない。
 pub const MAX_PAGES: u32 = 10;
+/// 取得する期間 (`max_age_days`) の上限 (約 100 年)。取得のときに今の時刻から引くので、日時の範囲を
+/// 超える値で止まらないようにする。
+pub const MAX_AGE_DAYS: u32 = 36_500;
+/// ページ番号 (`pages.start`・`pages.step`) の上限。番号を計算するときに桁があふれないようにする。
+pub const MAX_PAGE_NUMBER: u32 = 1_000_000;
 /// このアプリの版。`min_app_version` と比べる。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 書式 2 を読めるようになったアプリの版。
@@ -1287,6 +1292,17 @@ impl Checker {
             }
             return;
         }
+        // 差し込みを目印に置き換えて URL として読み、目印がスキーム・ホスト・利用者情報に出ないかを確かめる。
+        // 文字列の `://` の位置だけで決めると、`https:{{vars.h}}.com/` のように `//` を省いた書き方
+        // (URL の決まりでは `https://` と同じにホストになる) や `https:\\{{vars.h}}/` をすり抜ける。
+        const MARK: &str = "gnnplaceholder";
+        let mut marked = String::new();
+        for part in &parts {
+            match part {
+                TemplatePart::Text(text) => marked.push_str(text),
+                TemplatePart::Placeholder(_) => marked.push_str(MARK),
+            }
+        }
         let first_placeholder = template.find("{{");
         let authority_end = template
             .find("://")
@@ -1295,17 +1311,19 @@ impl Checker {
                 index + 3 + rest.find(['/', '?', '#']).unwrap_or(rest.len())
             })
             .unwrap_or(0);
-        if first_placeholder.is_some_and(|index| index < authority_end) {
+        let parsed = url::Url::parse(&marked);
+        let authority_marked = parsed.as_ref().is_ok_and(|url| {
+            url.scheme().contains(MARK)
+                || url.host_str().is_some_and(|host| host.contains(MARK))
+                || url.username().contains(MARK)
+                || url
+                    .password()
+                    .is_some_and(|password| password.contains(MARK))
+        });
+        if first_placeholder.is_some_and(|index| index < authority_end) || authority_marked {
             self.push(field, "URL のスキームとホストには差し込めません");
         }
-        let mut resolved = String::new();
-        for part in parts {
-            match part {
-                TemplatePart::Text(text) => resolved.push_str(text),
-                TemplatePart::Placeholder(_) => resolved.push('x'),
-            }
-        }
-        match url::Url::parse(&resolved) {
+        match parsed {
             Ok(url) if matches!(url.scheme(), "http" | "https") => {}
             Ok(_) => self.push(
                 field,
@@ -1472,6 +1490,14 @@ impl Checker {
                 if numbers.step == 0 {
                     self.push(format!("{field}.step"), "1 以上にしてください");
                 }
+                for (name, value) in [("start", numbers.start), ("step", numbers.step)] {
+                    if value > MAX_PAGE_NUMBER {
+                        self.push(
+                            format!("{field}.{name}"),
+                            format!("{MAX_PAGE_NUMBER} 以下にしてください"),
+                        );
+                    }
+                }
                 let in_url = list.request().url.contains("{{page}}")
                     || list
                         .request()
@@ -1573,6 +1599,9 @@ impl Checker {
         if source.name.trim().is_empty() {
             self.push("name", "名前を入れてください");
         }
+        if source.name.chars().any(char::is_control) {
+            self.push("name", "名前に改行や制御文字は使えません");
+        }
         if let Some(general) = &source.general_edition {
             if !source.adult {
                 self.push(
@@ -1614,6 +1643,12 @@ impl Checker {
         }
         if source.max_items == Some(0) {
             self.push("max_items", "1 件以上にしてください");
+        }
+        if source.max_age_days.is_some_and(|days| days > MAX_AGE_DAYS) {
+            self.push(
+                "max_age_days",
+                format!("{MAX_AGE_DAYS} 日以下にしてください (0 は期間で絞らない)"),
+            );
         }
         for (field, value) in [("homepage", &source.homepage), ("icon", &source.icon)] {
             if let Some(value) = value
@@ -2109,6 +2144,78 @@ body:
             ],
             "{fields:#?}"
         );
+    }
+
+    #[test]
+    fn validation_refuses_hosts_without_slashes_control_characters_and_huge_numbers() {
+        let text = r#"
+schema: 2
+id: tricky
+name: "名前\rprepare: []"
+max_age_days: 100000000
+prepare:
+  - request:
+      url: 'https://example.com/config'
+    bind:
+      host: /host
+lists:
+  - kind: feed
+    request:
+      url: 'https:{{vars.host}}.com/feed'
+  - kind: feed
+    request:
+      url: 'https:\\{{vars.host}}/feed'
+  - kind: json
+    request:
+      url: 'https://example.com/list?p={{page}}'
+    items: /items
+    fields:
+      title: /title
+    pages:
+      kind: page
+      start: 4294967295
+      step: 4294967295
+      max_pages: 2
+"#;
+        let source = SourceConfig::from_yaml(text).unwrap();
+        let issues: Vec<String> = source
+            .validate()
+            .into_iter()
+            .map(|issue| format!("{}: {}", issue.field, issue.message))
+            .collect();
+        let fields: Vec<&str> = issues
+            .iter()
+            .map(|line| line.split(':').next().unwrap())
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                "name",
+                "max_age_days",
+                // `//` を省いた書き方も、URL の決まりではホストへの差し込みになる。
+                "lists[0].request.url",
+                "lists[1].request.url",
+                "lists[2].pages.start",
+                "lists[2].pages.step",
+            ],
+            "{issues:#?}"
+        );
+        assert!(
+            issues[2].contains("ホストには差し込めません"),
+            "{issues:#?}"
+        );
+        // 書ける上限ちょうどは通る。
+        let fine = text
+            .replace("名前\\rprepare: []", "名前")
+            .replace("100000000", &MAX_AGE_DAYS.to_string())
+            .replace("4294967295", &MAX_PAGE_NUMBER.to_string())
+            .replace("https:{{vars.host}}.com", "https://example.com")
+            .replace(
+                "https:\\\\{{vars.host}}",
+                "https://example.com/{{vars.host}}",
+            );
+        let fine = SourceConfig::from_yaml(&fine).unwrap();
+        assert_eq!(fine.validate(), vec![]);
     }
 
     #[test]

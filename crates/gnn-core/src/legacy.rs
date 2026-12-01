@@ -44,13 +44,19 @@ pub struct LegacyImport {
     pub skipped: Vec<usize>,
 }
 
-/// 旧形式を読む。読めない行は飛ばし、その行番号を残す。
+/// 旧形式を読む。読めない行 (UTF-8 でない行・JSON として読めない行など) は飛ばし、その行番号を残す。
 pub fn read_jsonl(path: &Path) -> Result<LegacyImport> {
     let file = File::open(path).with_context(|| format!("{} を開けません", path.display()))?;
     let mut rows = Vec::new();
     let mut skipped = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line?;
+    // 行はバイト列で読んでから UTF-8 として読む (`lines()` は UTF-8 でない行で誤りを返し、取り込み全体が
+    // 止まる)。行の終わりの CR は、前後の空白と一緒に外す。
+    for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+        let line = line.with_context(|| format!("{} を読めません", path.display()))?;
+        let Ok(line) = std::str::from_utf8(&line) else {
+            skipped.push(index + 1);
+            continue;
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -171,5 +177,35 @@ mod tests {
         assert!(lines[0].contains("\"game\":\"edens\""));
         assert!(lines[0].contains("\"time_range\":[]"), "{}", lines[0]);
         assert!(lines[1].contains("[[2026,2,13]]"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn skips_lines_that_are_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game_info.jsonl");
+        // 題名のほかは正しい行。
+        let row = |title: &[u8]| {
+            let mut line = br#"{"game": "edens", "time": 1770908400, "title": ""#.to_vec();
+            line.extend_from_slice(title);
+            line.extend_from_slice(br#"", "body": ""}"#);
+            line
+        };
+        let mut bytes = Vec::new();
+        bytes.extend(row("最初のお知らせ".as_bytes()));
+        bytes.extend_from_slice(b"\r\n");
+        // 別の文字コード (Shift_JIS の「お知らせ」) で書かれた行。
+        bytes.extend(row(b"\x82\xa8\x92\x6d\x82\xe7\x82\xb9"));
+        bytes.push(b'\n');
+        // 文字の途中 (「壊」の 3 バイトのうち 2 バイト) で切れた行。
+        bytes.extend(row(&[b"\xe5\xa3".as_slice(), "れた行".as_bytes()].concat()));
+        bytes.push(b'\n');
+        bytes.extend(row("最後のお知らせ".as_bytes()));
+        std::fs::write(&input, bytes).unwrap();
+
+        // 読めない行は飛ばして、その行の番号を残し、ほかの行は取り込む (前は取り込み全体が失敗した)。
+        let LegacyImport { rows, skipped } = read_jsonl(&input).unwrap();
+        assert_eq!(skipped, vec![2, 3]);
+        let titles: Vec<&str> = rows.iter().map(|(_, draft)| draft.title.as_str()).collect();
+        assert_eq!(titles, ["最初のお知らせ", "最後のお知らせ"]);
     }
 }

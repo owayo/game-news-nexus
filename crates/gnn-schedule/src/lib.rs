@@ -25,6 +25,7 @@
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use gnn_core::Published;
+use gnn_core::agenda::ReportRef;
 use gnn_core::schedule::{Change, Disposition, Ongoing, Schedule, Window};
 
 mod clause;
@@ -147,6 +148,10 @@ pub struct Resolved {
     pub ongoing: Option<Ongoing>,
     /// 結果や変更を報告した別の記事 (この記事の記述だけで決まったなら `None`)。
     pub resolved_by: Option<i64>,
+    /// 取り込んだ別の記事の報告の件 (結果・変更・実施中・実際の時を変えた報告。報告の記事の古い順)。
+    /// 画面はこの件にまとめて報告の件を出さない。報告の記事のほかの件 (完了の報告に書かれた次回の
+    /// メンテナンス) と、結び付けても何も変えなかった報告は入らない。
+    pub reports: Vec<ReportRef>,
 }
 
 /// 同じソースの記事の読み取り結果を突き合わせる。

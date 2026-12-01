@@ -1643,8 +1643,11 @@ impl Services {
     /// 止める合図のあとにロックを取った片付けは行わない (`blocking`)。
     async fn maintain(&self, settings: &AppSettings) -> usize {
         let mut pruned = 0;
-        if settings.retention_days > 0 {
-            let cutoff = Utc::now() - Duration::days(settings.retention_days.into());
+        // 日時の範囲を超えるほど長い保存期間 (設定ファイルを手で書いたときなど) は、消さない。
+        if settings.retention_days > 0
+            && let Some(cutoff) =
+                Utc::now().checked_sub_signed(Duration::days(settings.retention_days.into()))
+        {
             match self.blocking(move |store| store.prune(cutoff)).await {
                 Ok(count) => pruned = count,
                 Err(err) if is_stopped(&err) => {}
@@ -2385,6 +2388,7 @@ fn reconcile_source(articles: &[SourceSchedule]) -> Vec<Resolution> {
                 changes: resolved.changes,
                 ongoing: resolved.ongoing,
                 resolved_by: resolved.resolved_by,
+                reports: resolved.reports,
             })
             .collect(),
         Err(panic) => {
@@ -3997,6 +4001,7 @@ mod tests {
                 changes: Vec::new(),
                 ongoing: None,
                 resolved_by: None,
+                reports: Vec::new(),
             }),
         };
         let dates = legacy_dates(&[

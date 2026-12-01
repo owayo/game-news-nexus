@@ -12,12 +12,17 @@
 //!
 //! 実施中の報告は、予告自身と結び付けた報告のうち時点のいちばん新しいもの (結果が予定どおりのときだけ)。
 //! 別の記事の延長で前の終わりが書かれていないものは、予告のそれまでの予定の終わりを推定の値として入れる。
+//! 予告に取り込んだ報告の件 (結果・変更・実施中・実際の時を変えた報告の、記事と件の位置) は、予告の件ごとに
+//! 残す (`Resolved::reports`)。画面は取り込んだ報告の件を予告にまとめる。報告の記事のほかの件 (完了の報告に
+//! 書かれた次回のメンテナンス) と、結び付けても何も変えなかった報告 (同じ開始の別のメンテナンスを結び付けた
+//! ことがある) はまとめない。
 //!
 //! 記事の数が数百でも 2 乗で遅くならないよう、開始・終わりの日付で引く索引から候補を探す。
 
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, Utc};
+use gnn_core::agenda::ReportRef;
 use gnn_core::schedule::{
     Certainty, Change, Disposition, Maintenance, Ongoing, Scope, Slot, TimeValue, When, Window,
 };
@@ -277,6 +282,8 @@ fn fold(item: &Item<'_>, reports: &[&Item<'_>]) -> Resolved {
     let mut changes = own.changes.clone();
     let mut ongoing = own.ongoing.clone();
     let mut resolved_by = None;
+    // 取り込んだ報告の件 (何かを変えた報告だけ)。
+    let mut absorbed: Vec<ReportRef> = Vec::new();
     for report in reports {
         let other = report.maintenance;
         let mut changed = false;
@@ -331,6 +338,10 @@ fn fold(item: &Item<'_>, reports: &[&Item<'_>]) -> Resolved {
         changed |= fill(&mut actual, &other.actual);
         if changed {
             resolved_by = Some(report.entry_id);
+            absorbed.push(ReportRef {
+                entry_id: report.entry_id,
+                index: report.index,
+            });
         }
     }
     if disposition != Disposition::Scheduled {
@@ -345,6 +356,7 @@ fn fold(item: &Item<'_>, reports: &[&Item<'_>]) -> Resolved {
         changes,
         ongoing,
         resolved_by,
+        reports: absorbed,
     }
 }
 

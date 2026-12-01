@@ -5,7 +5,10 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params, params_from_iter};
+use rusqlite::{
+    Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
+};
 use sha2::{Digest, Sha256};
 
 use crate::agenda::{self, AgendaDetail, AgendaItem, Bound, Resolution, SourceSchedule};
@@ -386,21 +389,22 @@ impl Store {
             .map_err(|(_, err)| anyhow::Error::new(err).context("データベースを閉じられません"))
     }
 
+    /// 版を確かめ、前の版なら今の版の形にする。同じ版なら書かない (読むだけなら、ほかのプロセスが
+    /// 書き込みの途中でも待たずに開ける)。そのため表や索引を変えたら、足すだけでも版を上げる。
     fn init(mut conn: Connection) -> Result<Self> {
         // 予定の表は、記事を消すと一緒に消える (ON DELETE CASCADE)。接続ごとに有効にする。
         conn.pragma_update(None, "foreign_keys", true)?;
-        let tx = conn.transaction()?;
-        let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > DATABASE_VERSION {
-            anyhow::bail!("データベースの版 ({version}) がこのアプリより新しいため開けません");
+        if database_version(&conn)? < DATABASE_VERSION {
+            let tx = begin_write(&mut conn)?;
+            // ロックを待つあいだに、ほかのプロセスが移したかもしれない (新しい版のアプリなら、版を戻さない)。
+            if database_version(&tx)? < DATABASE_VERSION {
+                migrate(&tx).context("データベースを新しい版に移せません")?;
+                tx.execute_batch(SCHEMA)
+                    .context("データベースの初期化に失敗しました")?;
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+            }
+            tx.commit()?;
         }
-        if version < DATABASE_VERSION {
-            migrate(&tx).context("データベースを新しい版に移せません")?;
-        }
-        tx.execute_batch(SCHEMA)
-            .context("データベースの初期化に失敗しました")?;
-        tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
-        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -447,7 +451,7 @@ impl Store {
         keep: Option<&[String]>,
         now: DateTime<Utc>,
     ) -> Result<ApplyReport> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let mut report = ApplyReport::default();
         let mut seen = HashSet::new();
 
@@ -499,7 +503,7 @@ impl Store {
         rows: &[(String, EntryDraft)],
         now: DateTime<Utc>,
     ) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let mut added = 0;
         // 旧形式の記事には画像の同一性の決まりを当てない。取り込んだ記事は書き換えず、取得した記事の
         // ように取得 URL を差し替えることもないため。
@@ -523,7 +527,7 @@ impl Store {
 
     /// 取得ログを記録し、ソースの状態を更新する。
     pub fn record_run(&mut self, run: &FetchRun) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         tx.execute(
             "INSERT INTO fetch_log (source_id, started_at, finished_at, status, listed, added, updated, message)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -634,7 +638,7 @@ impl Store {
         let Some((filter, values)) = entry_filter(query) else {
             return Ok(Vec::new());
         };
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let ids: Vec<i64> = {
             let mut statement = tx.prepare(&format!(
                 "SELECT id FROM entries WHERE {filter} AND read_at IS NULL"
@@ -654,7 +658,7 @@ impl Store {
 
     /// 指定した既読の記事を未読に戻す (一括の既読を取り消すとき)。
     pub fn mark_unread_ids(&mut self, ids: &[i64]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let mut changed = 0;
         {
             let mut statement = tx.prepare(
@@ -698,7 +702,7 @@ impl Store {
 
     /// 指定した記事を既読にする。画面に出ている記事だけを既読にするときに使う。
     pub fn mark_read_ids(&mut self, ids: &[i64], now: DateTime<Utc>) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let mut changed = 0;
         {
             let mut statement =
@@ -784,7 +788,7 @@ impl Store {
 
     /// 保存期間を過ぎたお知らせを消す。
     pub fn prune(&mut self, older_than: DateTime<Utc>) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let ids: Vec<i64> = {
             let mut statement =
                 tx.prepare("SELECT id FROM entries WHERE channel = 'news' AND sort_at < ?1")?;
@@ -806,7 +810,7 @@ impl Store {
     /// 本文と画像の参照 (`https://source-image.invalid/<ソース ID>/...`) と画像の取得 URL の記録も移し、
     /// 予定の表は両方のソースで作り直す。成人向けの版に同じ外部 ID の記事があれば、そちらを残す。
     pub fn inherit_articles(&mut self, general_id: &str, adult_id: &str) -> Result<Option<usize>> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let done: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM edition_migrations WHERE adult_id = ?1)",
             [adult_id],
@@ -882,7 +886,7 @@ impl Store {
         &mut self,
         source_ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let mut removed = 0;
         for source_id in source_ids {
             tx.execute(
@@ -1030,7 +1034,7 @@ impl Store {
         results: &[AnalysisResult],
         reconcile: &mut dyn FnMut(&[SourceSchedule]) -> Vec<Resolution>,
     ) -> Result<SavedAnalyses> {
-        let tx = self.conn.transaction()?;
+        let tx = begin_write(&mut self.conn)?;
         let mut report = SavedAnalyses::default();
         let mut sources: BTreeSet<String> = BTreeSet::new();
         for result in results {
@@ -1223,6 +1227,26 @@ impl Store {
             resolvers,
         }))
     }
+}
+
+/// 書き込むトランザクションを始める。ストアの書き込むトランザクションはすべてこれで始める。
+///
+/// 書き込みのロックを始めに取る (IMMEDIATE)。DEFERRED (`Connection::transaction`) のまま読んでから書くと、
+/// WAL では書き込みへの切り替えが待たずに失敗する: 読み始めたあとにほかのプロセス (同時に動く
+/// `--fetch-once`) がコミットしていれば `SQLITE_BUSY_SNAPSHOT`、書き込みの途中なら `SQLITE_BUSY` になり、
+/// どちらも busy_timeout が効かない (読んだ内容が古いかもしれず、待っても書けないため)。始めに取れば、
+/// ロックが空くまで busy_timeout まで待ち、取ったあとはほかのプロセスに割り込まれない。
+fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
+/// データベースの版 (`user_version`)。このアプリより新しい版なら誤り。
+fn database_version(conn: &Connection) -> Result<i32> {
+    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > DATABASE_VERSION {
+        anyhow::bail!("データベースの版 ({version}) がこのアプリより新しいため開けません");
+    }
+    Ok(version)
 }
 
 /// 前の版のデータベースを今の版の形にする。表と索引を作る (`SCHEMA`) 前に、同じトランザクションで行う。
@@ -2033,6 +2057,8 @@ mod tests {
     use crate::schedule::{Certainty, Change, Maintenance, Ongoing, Period, When, Window, Zone};
     use chrono::{Duration, TimeZone};
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 6, 3, 0, 0).unwrap()
@@ -3184,6 +3210,14 @@ mod tests {
                             changes: m.changes.clone(),
                             ongoing: m.ongoing.clone(),
                             resolved_by: reporter.map(|r| r.entry_id),
+                            reports: reporter
+                                .map(|r| {
+                                    vec![agenda::ReportRef {
+                                        entry_id: r.entry_id,
+                                        index: 0,
+                                    }]
+                                })
+                                .unwrap_or_default(),
                         })
                 })
                 .collect()
@@ -3207,6 +3241,14 @@ mod tests {
         };
         assert_eq!(resolved(&items, notice).disposition, Disposition::Completed);
         assert_eq!(resolved(&items, notice).resolved_by, Some(done));
+        // 結び付けた報告の件も、行の値 (JSON) に残る。
+        assert_eq!(
+            resolved(&items, notice).reports,
+            vec![agenda::ReportRef {
+                entry_id: done,
+                index: 0
+            }]
+        );
         let schedule = store.entry_schedule(notice).unwrap().unwrap();
         assert_eq!(
             schedule.resolvers.get(&done).map(String::as_str),
@@ -4055,28 +4097,32 @@ CREATE TABLE fetch_log (
         assert_eq!(entries[0].title, "お知らせ");
     }
 
+    /// 版 4 のデータベースを作る。記事を移した組の表 (`edition_migrations`) がない。アプリが作ったものと
+    /// 同じく WAL にする。
+    fn version_4_database(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let v4 = SCHEMA
+            .split("-- 一般向けの版のソースの記事を")
+            .next()
+            .unwrap();
+        assert!(!v4.contains("edition_migrations"));
+        conn.execute_batch(v4).unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, source_id, channel, external_id, title, first_seen_at, updated_at, sort_at,
+                read_at)
+             VALUES (1, 'game', 'news', 'n1', 'お知らせ', ?1, ?1, ?1, ?1)",
+            [now().timestamp()],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+    }
+
     #[test]
     fn migrates_version_4_databases_to_record_edition_moves() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gnn.db");
-        {
-            // 版 4: 記事を移した組の表 (`edition_migrations`) がない。
-            let conn = Connection::open(&path).unwrap();
-            let v4 = SCHEMA
-                .split("-- 一般向けの版のソースの記事を")
-                .next()
-                .unwrap();
-            assert!(!v4.contains("edition_migrations"));
-            conn.execute_batch(v4).unwrap();
-            conn.execute(
-                "INSERT INTO entries (id, source_id, channel, external_id, title, first_seen_at, updated_at, sort_at,
-                    read_at)
-                 VALUES (1, 'game', 'news', 'n1', 'お知らせ', ?1, ?1, ?1, ?1)",
-                [now().timestamp()],
-            )
-            .unwrap();
-            conn.pragma_update(None, "user_version", 4).unwrap();
-        }
+        version_4_database(&path);
         let mut store = Store::open(&path).unwrap();
         let version: i32 = store
             .conn
@@ -4186,5 +4232,245 @@ CREATE TABLE fetch_log (
         assert_eq!(runs.len(), 2);
         assert_eq!(runs["a"].added, 3);
         assert_eq!(runs["b"].added, 2);
+    }
+
+    /// 同じファイルを開いた別の接続。同時に動くほかのプロセス (`--fetch-once`) の代わり。ロックを待たない。
+    fn other_process(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        conn
+    }
+
+    /// ほかのプロセスが取得ログを 1 行書く。書けたか (書き込みのロックを取れなければ待たずに断られる)。
+    fn write_from(other: &Connection) -> bool {
+        other
+            .execute(
+                "INSERT INTO fetch_log (source_id, started_at, finished_at, status, listed, added, updated)
+                 VALUES ('other', 0, 0, 'ok', 0, 0, 0)",
+                [],
+            )
+            .is_ok()
+    }
+
+    /// ほかのプロセスが書いた取得ログの行数。
+    fn writes_from_other(store: &Store) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM fetch_log WHERE source_id = 'other'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// 書き込みのトランザクションの途中のほかのプロセス (書き込みのロックを持ったまま、コミットしていない)。
+    fn writing_process(path: &Path) -> Connection {
+        let other = other_process(path);
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(write_from(&other));
+        other
+    }
+
+    /// `conn` が書き込みのロックを待ったら (busy handler が呼ばれたら)、書き込みの途中の `other` を
+    /// コミットさせる。待ったかを返す。待たずに失敗する処理 (読んでから書く DEFERRED のトランザクション)
+    /// では呼ばれず、`other` はコミットしないまま残る。
+    fn commit_when_waited(conn: &mut Connection, other: Connection) -> Arc<AtomicBool> {
+        let waited = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&waited);
+        let mut other = Some(other);
+        conn.busy_handler(Some(move |_: i32| {
+            if let Some(other) = other.take() {
+                other.execute_batch("COMMIT").unwrap();
+                flag.store(true, Ordering::SeqCst);
+            }
+            true
+        }))
+        .unwrap();
+        waited
+    }
+
+    #[test]
+    fn opens_while_another_process_is_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnn.db");
+        Store::open(&path).unwrap().close().unwrap();
+        let other = writing_process(&path);
+        // 版が同じなら書かないので、ほかのプロセスの書き込みの途中でも待たずに開ける (前は版を読んでから
+        // 毎回書いていて、書き込みへの切り替えが待たずに失敗し、アプリが起動できなかった)。
+        let store = Store::open(&path).unwrap();
+        assert!(
+            store
+                .query(&EntryQuery::channel(Channel::News))
+                .unwrap()
+                .is_empty()
+        );
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(writes_from_other(&store), 1);
+    }
+
+    #[test]
+    fn migrates_after_waiting_for_another_process() {
+        for newer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gnn.db");
+            version_4_database(&path);
+            // 前の版を移すには書き込みのロックが要る。ほかのプロセスの書き込みが済むのを待ってから移す。
+            let other = writing_process(&path);
+            if newer {
+                // 待っているあいだに、新しい版のアプリが先に移した。
+                other
+                    .pragma_update(None, "user_version", DATABASE_VERSION + 1)
+                    .unwrap();
+            }
+            let mut conn = Connection::open(&path).unwrap();
+            let waited = commit_when_waited(&mut conn, other);
+            let opened = Store::init(conn);
+            assert!(waited.load(Ordering::SeqCst), "{newer}");
+            if newer {
+                // ロックを取ってから版を読み直し、版を戻さずに断る。
+                let err = opened.err().unwrap();
+                assert!(err.to_string().contains("新しい"), "{err:#}");
+                let version: i32 = Connection::open(&path)
+                    .unwrap()
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .unwrap();
+                assert_eq!(version, DATABASE_VERSION + 1);
+                continue;
+            }
+            let mut store = opened.unwrap();
+            let version: i32 = store
+                .conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, DATABASE_VERSION);
+            assert_eq!(writes_from_other(&store), 1);
+            assert_eq!(store.inherit_articles("game", "game_r18").unwrap(), Some(1));
+        }
+    }
+
+    #[test]
+    fn writes_wait_for_another_process_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnn.db");
+        let mut store = Store::open(&path).unwrap();
+        let mut old = draft("old", "古いお知らせ", "<p>本文</p>");
+        old.published = Some(Published::datetime(now() - Duration::days(400)));
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[
+                    draft("1", "メンテナンスのお知らせ", "<p>11/12 メンテ</p>"),
+                    old,
+                ],
+                None,
+                now(),
+            )
+            .unwrap();
+        let pending = store
+            .pending_analyses("ext/1", &contexts(&["game"]), 10)
+            .unwrap();
+        assert_eq!(pending[0].title, "メンテナンスのお知らせ");
+
+        // 読んでから書く処理を、ほかのプロセスが書き込みのロックを持っているあいだに始める。どれもロックが
+        // 空くのを待ってから書く (前は書き込みへの切り替えが待たずに失敗し、database is locked になった)。
+        let wait = |store: &mut Store| commit_when_waited(&mut store.conn, writing_process(&path));
+
+        let waited = wait(&mut store);
+        let saved = store
+            .save_analyses(
+                &[result(
+                    &pending[0],
+                    Ok(maintenance_on(12, 14, 17, Disposition::Scheduled)),
+                )],
+                &mut as_written,
+            )
+            .unwrap();
+        assert_eq!(saved.saved, 1);
+        assert!(waited.load(Ordering::SeqCst), "save_analyses");
+
+        let waited = wait(&mut store);
+        let marked = store
+            .mark_read_matching(&EntryQuery::channel(Channel::News), now())
+            .unwrap();
+        assert_eq!(marked.len(), 2);
+        assert!(waited.load(Ordering::SeqCst), "mark_read_matching");
+
+        let waited = wait(&mut store);
+        assert_eq!(store.prune(now() - Duration::days(365)).unwrap(), 1);
+        assert!(waited.load(Ordering::SeqCst), "prune");
+
+        let waited = wait(&mut store);
+        assert_eq!(store.inherit_articles("game", "game_r18").unwrap(), Some(1));
+        assert!(waited.load(Ordering::SeqCst), "inherit_articles");
+
+        let waited = wait(&mut store);
+        let rows = vec![(
+            "game".to_string(),
+            draft("legacy:1", "旧形式のお知らせ", "<p>本文</p>"),
+        )];
+        assert_eq!(store.import_legacy(&rows, now()).unwrap(), 1);
+        assert!(waited.load(Ordering::SeqCst), "import_legacy");
+
+        // ほかのプロセスの書き込みも、すべて残っている。
+        assert_eq!(writes_from_other(&store), 5);
+    }
+
+    #[test]
+    fn another_process_cannot_commit_between_reading_and_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnn.db");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[draft("1", "メンテナンスのお知らせ", "<p>11/12 メンテ</p>")],
+                None,
+                now(),
+            )
+            .unwrap();
+        let pending = store
+            .pending_analyses("ext/1", &contexts(&["game"]), 10)
+            .unwrap();
+        store
+            .save_analyses(
+                &[result(
+                    &pending[0],
+                    Ok(maintenance_on(12, 14, 17, Disposition::Scheduled)),
+                )],
+                &mut as_written,
+            )
+            .unwrap();
+        // 予定の表の作り直し待ち (同じソースの記事を消したときなど)。作り直しは、読み取り結果を読んで
+        // 突き合わせてから書く。
+        store
+            .conn
+            .execute(
+                "INSERT INTO schedule_stale_sources (source_id) VALUES ('game')",
+                [],
+            )
+            .unwrap();
+
+        // 読み始めたあと、書く前 (突き合わせの最中) に、ほかのプロセスがコミットしようとする。
+        let other = other_process(&path);
+        let mut committed_inside = None;
+        let saved = store
+            .save_analyses(&[], &mut |articles| {
+                committed_inside = Some(write_from(&other));
+                as_written(articles)
+            })
+            .unwrap();
+        // 書き込みのロックを始めに取るので、ほかのプロセスは割り込めない (前は割り込まれ、書き込みへの
+        // 切り替えが SQLITE_BUSY_SNAPSHOT で待たずに失敗した)。
+        assert_eq!(committed_inside, Some(false));
+        assert_eq!(saved.rebuilt, vec!["game".to_string()]);
+        assert_eq!(wide(&store, None).len(), 1);
+        // 済んだあとは書ける。
+        assert!(write_from(&other));
+        assert_eq!(writes_from_other(&store), 1);
     }
 }

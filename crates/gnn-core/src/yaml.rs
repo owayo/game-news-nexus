@@ -5,6 +5,7 @@
 //! 1 ファイルに複数の文書は受け付けない。`yes` / `no` / `on` / `off` は真偽値にしない。
 
 use std::fmt;
+use std::fmt::Write as _;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -75,7 +76,11 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, YamlError> {
 /// - 英字で始まる語だけの文字列 (`json` や ID、名前) は引用符を付けない。
 /// - それ以外の文字列は単一引用符で囲む。CSS セレクタの `#` やテンプレートの `{{` を
 ///   YAML の記号と取り違えず、正規表現の `\` もそのまま書ける。
-/// - 改行を含む文字列は `|` のブロックにする。
+/// - 改行を含む文字列は `|` のブロックにする。ブロックでは読み直したときに同じ文字列に
+///   ならないもの (改行だけ・字下げがずれるものなど) と、そのまま書けない文字を含む文字列は、
+///   二重引用符で囲んでエスケープする。
+///
+/// 文字列は、書いたものを [`from_str`] で読むと元の文字列に戻る。
 pub fn to_string<T: Serialize>(value: &T) -> Result<String, YamlError> {
     let value = serde_json::to_value(value).map_err(|err| YamlError::new(err.to_string()))?;
     let mut out = String::new();
@@ -126,9 +131,7 @@ fn write_flow(out: &mut String, value: &serde_json::Value) {
             }
             out.push(']');
         }
-        serde_json::Value::String(text) if text.contains('\n') => {
-            out.push_str(&serde_json::Value::String(text.clone()).to_string());
-        }
+        serde_json::Value::String(text) if text.contains('\n') => write_double_quoted(out, text),
         scalar => write_scalar(out, scalar, 0),
     }
 }
@@ -207,31 +210,14 @@ fn write_scalar(out: &mut String, value: &serde_json::Value, level: usize) {
     }
 }
 
+/// 文字列を書く。`level` はブロックの中身の字下げ (文書の直下の値なら 0)。
 fn write_string(out: &mut String, text: &str, level: usize) {
-    // `|` のブロックで正しく書けるのは、先頭の行が空白で始まらず (字下げの推定がずれる)、
-    // 末尾の改行が 1 つ以下 (`|` と `|-` で表せる) で、改行のほかに制御文字がないもの。
-    // それ以外の複数行は二重引用符で書く。
-    let block = text.contains('\n')
-        && !text.starts_with([' ', '\t'])
-        && !text.ends_with("\n\n")
-        && !text.chars().any(|ch| ch.is_control() && ch != '\n');
-    if block {
-        // ブロックの中身は字下げして書く。末尾の改行の有無で chomping を選ぶ。
-        let keep = if text.ends_with('\n') { "" } else { "-" };
-        out.push('|');
-        out.push_str(keep);
-        let body = text.strip_suffix('\n').unwrap_or(text);
-        for line in body.split('\n') {
-            out.push('\n');
-            if !line.is_empty() {
-                indent(out, level);
-                out.push_str(line);
-            }
-        }
-        return;
-    }
     if text.contains('\n') {
-        out.push_str(&serde_json::Value::String(text.to_string()).to_string());
+        if fits_block(text, level) {
+            write_block(out, text, level);
+        } else {
+            write_double_quoted(out, text);
+        }
     } else if is_plain_word(text) {
         out.push_str(text);
     } else {
@@ -239,15 +225,82 @@ fn write_string(out: &mut String, text: &str, level: usize) {
     }
 }
 
-/// 単一引用符で囲む。制御文字があれば二重引用符 (JSON と同じ書き方) にする。
+/// 改行を含む文字列を `|` のブロックで書いて、読み直すと同じ文字列になるか。
+///
+/// - 中身の字下げは、空でない最初の行の先頭の空白の数から推定される。その行が空白で始まると
+///   空白まで字下げとみなされる (`"\n  x"` が `"\nx"` になる)。空白だけの行が先にあっても同じ。
+/// - 改行だけの文字列は、中身が空行だけになり、`|` では空の文字列になる (YAML 仕様の例 8.6)。
+/// - 末尾の改行は 1 つまで (`|` と `|-` で表す。2 つ以上は `|+` が要る)。
+/// - 文書の直下 (字下げなし) では、`---`・`...` で始まる行が文書の区切りになる。
+/// - 改行のほかに、そのまま書けない文字 (タブなどの制御文字) がない。
+fn fits_block(text: &str, level: usize) -> bool {
+    level > 0
+        && text
+            .split('\n')
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| !line.starts_with([' ', '\t']))
+        && !text.ends_with("\n\n")
+        && !text.chars().any(|ch| ch != '\n' && needs_escape(ch))
+}
+
+/// `|` のブロックで書く ([`fits_block`] を満たす文字列)。中身は `level` だけ字下げし、末尾の改行の
+/// 有無で chomping を選ぶ。
+fn write_block(out: &mut String, text: &str, level: usize) {
+    out.push('|');
+    if !text.ends_with('\n') {
+        out.push('-');
+    }
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line in body.split('\n') {
+        out.push('\n');
+        if !line.is_empty() {
+            indent(out, level);
+            out.push_str(line);
+        }
+    }
+}
+
+/// 単一引用符で囲む。そのまま書けない文字があれば、二重引用符で囲んでエスケープする。
 fn write_quoted(out: &mut String, text: &str) {
-    if text.chars().any(char::is_control) {
-        out.push_str(&serde_json::Value::String(text.to_string()).to_string());
+    if text.chars().any(needs_escape) {
+        write_double_quoted(out, text);
         return;
     }
     out.push('\'');
     out.push_str(&text.replace('\'', "''"));
     out.push('\'');
+}
+
+/// 二重引用符で囲む。`"`・`\` と、そのまま書けない文字 ([`needs_escape`]) をエスケープする。
+/// JSON の書き方は U+001F までしかエスケープせず、DEL などがそのまま残って読めないので使わない。
+fn write_double_quoted(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            ch if needs_escape(ch) => {
+                let code = u32::from(ch);
+                let _ = if code <= 0xFF {
+                    write!(out, "\\x{code:02X}")
+                } else {
+                    write!(out, "\\u{code:04X}")
+                };
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+/// 引用符なし・単一引用符・ブロックにそのまま書けない文字。制御文字 (改行・タブを含む)、BOM と、
+/// YAML の印字できる文字 (`c-printable`) でないもの。印字できない文字は、読むときに引用符の中でも
+/// 断られる。
+fn needs_escape(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}')
 }
 
 /// 引用符なしで書いてよい語か。英字で始まり、文字・数字・`_`・`-`・`.`・語の間の空白だけで
@@ -354,6 +407,15 @@ mod tests {
             "a\n\n\nb\n\n",
             "\tindented\nline",
             "# 見出し\n- 項目",
+            // `|` で書くと、空行だけのブロックになって空の文字列に戻る (YAML 仕様の例 8.6)。
+            "\n",
+            // `|` で書くと、空でない最初の行の空白まで字下げとみなされて消える。
+            "\n  x",
+            "\n\n  - 項目\n",
+            "\n  \nx",
+            // 空でない最初の行のあとの空白は中身。
+            "a\n  b\n   ",
+            "\nx\n  y",
         ] {
             let note = Note {
                 text: text.to_string(),
@@ -362,6 +424,118 @@ mod tests {
             let yaml = to_string(&note).unwrap();
             assert_eq!(from_str::<Note>(&yaml).unwrap(), note, "{yaml}");
         }
+        // 読み直して同じになるものは、これまでどおり `|` のブロックで書く。
+        assert_eq!(
+            to_string(&Note {
+                text: "\nx\n  y".into(),
+                list: Vec::new()
+            })
+            .unwrap(),
+            "text: |-\n\n  x\n    y\nlist: []\n"
+        );
+        assert_eq!(
+            to_string(&Note {
+                text: "\n  x".into(),
+                list: Vec::new()
+            })
+            .unwrap(),
+            "text: \"\\n  x\"\nlist: []\n"
+        );
+    }
+
+    /// 書いた YAML を読み直すと、どんな文字列も元の文字列に戻る。
+    #[test]
+    fn written_strings_read_back_unchanged() {
+        #[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
+        struct Item {
+            value: String,
+        }
+        #[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
+        struct Doc {
+            text: String,
+            list: Vec<String>,
+            nested: Vec<Item>,
+        }
+        let parts: Vec<&str> = [
+            // 空白・改行・制御文字。
+            &["", " ", "  ", "\t", "\n", "\r", "\r\n", "\0"][..],
+            // YAML で意味を持つ記号と語、複数バイトの文字。
+            &[
+                "a", "b c", "#", "'", "\"", "\\", ":", "- ", "? ", "a: b", "|", ">", "{", "[", "&",
+                "*", "!", "%", "@", "`", "~", "---", "...", "null", "true", "no", "1", "0x1",
+                ".inf", "日本", "😀",
+            ],
+            // 読むときに断られる文字 (DEL・C1 制御文字・U+FFFE・U+FFFF)、BOM、行の区切りに見える文字
+            // (NEL・U+2028)、改行しない空白。
+            &[
+                "\u{7f}", "\u{9f}", "\u{fffe}", "\u{ffff}", "\u{feff}", "\u{85}", "\u{2028}",
+                "\u{a0}",
+            ],
+        ]
+        .concat();
+        let mut texts: Vec<String> = Vec::new();
+        for a in &parts {
+            for b in &parts {
+                texts.push(format!("{a}{b}"));
+                for c in ["\n", " ", "a", "\n\n"] {
+                    texts.push(format!("{a}{b}{c}"));
+                    texts.push(format!("{c}{a}{b}"));
+                }
+            }
+        }
+        let mut failures = Vec::new();
+        for text in &texts {
+            let doc = Doc {
+                text: text.clone(),
+                list: vec![text.clone()],
+                nested: vec![Item {
+                    value: text.clone(),
+                }],
+            };
+            let yaml = to_string(&doc).unwrap();
+            if from_str::<Doc>(&yaml).ok().as_ref() != Some(&doc) {
+                failures.push(format!("{text:?}: {yaml:?}"));
+            }
+            // 文書の直下の値。
+            let top = to_string(text).unwrap();
+            if from_str::<String>(&top).ok().as_ref() != Some(text) {
+                failures.push(format!("{text:?}: {top:?}"));
+            }
+            // 1 行の書き方 (フォームの入力欄)。
+            let flow = to_flow_string(&serde_json::json!({ "with": [text] }));
+            if from_str::<serde_json::Value>(&flow).ok()
+                != Some(serde_json::json!({ "with": [text] }))
+            {
+                failures.push(format!("{text:?}: {flow:?}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} / {}\n{}",
+            failures.len(),
+            texts.len(),
+            failures[..failures.len().min(20)].join("\n")
+        );
+    }
+
+    /// フォームから作り直して保存する取得の定義も、読み直すと置換の文字列が変わらない
+    /// (前は `with: "\n"` が黙って空になった)。
+    #[test]
+    fn source_definitions_keep_replacements() {
+        let mut source = crate::templates::blank(crate::source::ListKind::Html, "sample".into());
+        source.body.replace = ["\n", "\n  ", "\n  - ", "\u{7f}"]
+            .iter()
+            .map(|with| crate::source::ReplaceRule {
+                pattern: r"<br\s*/?>".into(),
+                with: with.to_string(),
+            })
+            .collect();
+        let yaml = source.to_yaml().unwrap();
+        assert_eq!(
+            crate::source::SourceConfig::from_yaml(&yaml).unwrap(),
+            source,
+            "{yaml}"
+        );
     }
 
     #[test]
