@@ -47,9 +47,12 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   - 画像の同一性 (`image_ref.rs`: `url_identity.images` に合う画像の参照の作り方、本文の書き換えと戻し方)
   - 予定の型 (`schedule.rs`、gnn-schedule と共有)、予定の表と表示の状態 (`agenda.rs`: 突き合わせた
     あとの行、今の時刻でのバッジ・今日明日の並び・サイドバーの印・本文の取り直しの判断・旧形式の日付)
-- `crates/gnn-fetch`: 取得エンジン (`engine.rs`: prepare → lists (ページ送り) → まとめ → detail → body)、
+- `crates/gnn-fetch`: 取得エンジン (`engine.rs`: prepare → lists (ページ送り) → まとめ → detail → body。まとめは
+  通信しない `merge_candidates` (見分けと重複の除去・一覧にない取り直す記事の追加) と `select_candidates` (期間と
+  上限の絞り込み) で、単体テストで確かめる)、
   テンプレート (`template.rs`)、HTTP と取得先の制限 (`http.rs`)、カタログの取り込み (`catalog.rs`)、
-  本文整形 (`clean.rs`)、日時 (`dates.rs`)、画像キャッシュ (`image_cache.rs`: 画像と横の `.meta` (検証子と、書いた
+  本文整形 (`clean.rs`。出力の入れ子は 128 段 (`MAX_DEPTH`) までで、それより深い要素は文字だけにする (再帰でスタックを
+  使い切ってプロセスが落ちないため))、日時 (`dates.rs`)、画像キャッシュ (`image_cache.rs`: 画像と横の `.meta` (検証子と、書いた
   長さと SHA-256)、照らして読む `read_checked`、条件付きの取得 `fetch_image`)。保存と UI に依存させない。取得結果と
   診断を返すだけで、保存は呼び出し側が行う。
 - `crates/gnn-schedule`: 予定の読み取り。hasami の形態素解析と、埋め込んだ IPAdic (`dict/ipadic.hsd` を
@@ -121,11 +124,43 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   `AppEvent::ReadChanged` ですべての画面 (一覧・本文・今日の予定) に知らせる。記事は本文を出せてから既読にする
   (`ArticleEvent::Opened`)。
 - 一覧を読み直しても見ている行を動かさない (`news.rs` は先頭に見えていた記事で位置を保ち、上に入った記事を数える)。
+  絞っているゲームを使わなくなったら (off にした・成人向けの同意を切って隠した・カタログから消えた。サイドバーに
+  出ない)、絞り込みを外す (`NewsPage::drop_unavailable_filter`。隠すソースの記事は絞り込みが残っていても読まない)。
 - 日時はタイムゾーンを捨てない。タイムゾーンのない日時はソースの `timezone` (既定 Asia/Tokyo) で読み、
-  0 時 0 分 0 秒は日付だけの投稿 (`TimePrecision::Date`) とする。
+  0 時 0 分 0 秒は日付だけの投稿 (`TimePrecision::Date`) とする。日付だけの投稿の日付は、端末の地域時刻ではなく
+  ソースの投稿日時の地域時刻 (`SourceConfig::post_timezone`) で出す (`format::list_time`・`full_time`。端末に直すと
+  ソースより西の端末で前の日になる)。
+- 投稿日時の時差は書かれたとおりに読む (`dates::parse`)。時刻のすぐ後ろの時差 (`+09:00`・`Z`・`UTC`・
+  `GMT+9`・`JST`・括弧の注記) はその時差で読み、地域によって違う名前 (`IST`・`BST`・`PST` など) は推測せずに
+  読まない (RFC 2822 の北米の名前は、メールの書き方の日時でだけ読む)。数字だけの日時は桁の数で決める
+  (8・12・14 桁は年月日と時刻、10 桁は UNIX 時刻の秒、13 桁はミリ秒、ほかの桁は読まない)。JSON の数値も
+  同じ読み方にする (`dates::from_number`)。夏時間の切り替えで欠落・重複する地域時刻は、時刻を決めずに
+  日付だけの投稿にする。
+- 日付だけの投稿日時は、ソースの地域時刻でその日のうちのいちばん早い時刻 (`entry::start_of_day`) で持つ。
+  0 時が欠落する日 (春の切り替えで 0 時が 1 時になる地域) は切り替えのあとの最初の時刻、0 時が 2 回ある日は
+  早いほう。0 時を UTC として読むと、西経の地域では日付まで前の日になる。
+- フィード (RSS・Atom・RDF・JSON Feed) の日時も `dates::parse` で読む (feed-rs の `Builder::timestamp_parser`
+  に渡す)。feed-rs の解釈のままだと、日付だけの値が UTC の 0 時の日時になり、時差のない日時は捨てられる。
+  読んだ元の文字列は `published_raw` に残す (一覧の署名に使う)。
+- フィードは、取得の定義の文字コード (`lists[].request.encoding`) と応答の charset を効かせるため、先に
+  文字列に直してから feed-rs に渡す (`feed_bytes`。XML 宣言の文字コードも `UTF-8` に書き換える。生の
+  バイト列を渡すと宣言だけが効き、宣言のない Shift_JIS のフィードは一覧ごと失敗する)。応答の文字コードは
+  「定義の指定 → 応答の charset → XML 宣言の `encoding` → BOM → UTF-8 → 推定」の順で決める (`http::decode`)。
+- 取得する期間 (`AppSettings::max_age_for`) は、記事を消す保存期間 (`retention_days`) までにする。保存期間より
+  古い記事を取りに行くと、消しては新着として取り込み直し、そのたびに通知してしまう。
+- サービスがストアを読めないとき (取得の状況・保存済みの記事)、空とみなさない。取得の状況を読めない回は取得を
+  見送り、保存済みの記事を読めないソースは通信せずに取得の失敗にする (空とみなすと、毎回すべてのソースを全件
+  取り直す)。
 - 記事の同一性は `(source_id, external_id)`。`external_id` は `id` → `url` → `title` の順に決まる。
   本文の差分で新着扱いにしない。一覧の署名 (`list_signature`。詳細を取り直すかの判断に使う) だけが
   変わったときは、署名を残すだけで更新に数えない。
+- フィードの記事の ID に、feed-rs が作る値を使わない (`id_generator` を空にする)。feed-rs は `guid` の
+  ない記事に「リンク + 題名」のハッシュを、リンクもない記事には取得のたびに変わる UUID を入れるので、
+  そのまま使うと題名が直された記事が重複し、リンクのない記事は毎回増える。
+- 記事を見分ける値 (`external_id`) の決め方を変えるときは、保存済みの記事を引き継ぐ移行を入れる
+  (`store::find_existing`)。URL に落ちる決め方への移行は、取り込む値が URL そのもので、その値の行がなく、
+  同じソースに同じ URL の取得した記事が 1 件だけあるときに `external_id` を書き換える (複数あるときは
+  決められないので引き継がない)。既読・初めて見た時刻・記事の版は変えない。
 - 画像の URL の問い合わせは推測で外さない (署名付きの URL は外すと取れず、`?v=` や日付の `?t=` は中身が
   変わったときの版)。取得のたびに変わる問い合わせ (署名・期限・取得した時刻のキャッシュ破り) は、取得の
   定義の `url_identity.images` (`origin`・`path_prefix`・`ignore_query`) で宣言する。宣言に合う画像は、
@@ -184,14 +219,39 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   見つからなければ保存済みの値 (`KnownItem`) から詳細を取る (一覧を置き換えるソースを除く。その詳細の失敗はソースの
   失敗にしない)。取り直せなかった記事は `RunOutput::recheck_misses` (`NotFound`・`Gone`・`Failed`) で返す。HTTP の
   状態コードは `gnn_fetch::http::http_status` で誤りから取り出す。
+- 詳細の本文のセレクタ (`detail.fields.body`) を書いたのに合わないときは、空文字で保存済みの本文を
+  上書きせず、その記事の誤りにする (題名が見つからないときと同じ)。メンテナンス中の配信元が、状態 200 の
+  まま本文のないページを返すことがある。
+- `next_link` の次のページは、一覧のページの URL を基準に http(s) に解決できなければ次のページなしとして
+  止める (`javascript:void(0)` を生の値で取りに行くと、毎回「一部失敗」になる)。
+- 詳細のリクエスト (URL・問い合わせ・ヘッダ・本文) に一覧の JSON の差し込み (`{{/pointer}}`) があるソースでは、
+  一覧にない記事を保存済みの値から取り直さない (組み立てが必ず失敗するため。`RecheckMiss::NotFound` で返し、
+  画像の取り直しを繰り返させない)。
 - **カタログの定義は第三者が書く前提で扱う。** 秘密の値 (`{{secret:...}}`) は使わせず
   (`RunInput::allow_secrets`)、取得は `NetworkPolicy::PublicOnly` で行う。手元の定義も既定は
   `PublicOnly` で、利用者が許したときだけ `Any`。本文の画像は常に `PublicOnly`。
+  - 秘密の値を入れたヘッダは、取得の定義に書かれた取得先のホスト (`SourceConfig::request_hosts`) にだけ
+    送る。詳細の `{{item.url}}` と次のページの URL は取得先の応答が決めるので、別のホストを指していれば
+    送らずに誤りにする (`Engine::send`)。ホストの変わるリダイレクトでも止める (reqwest が落とすのは
+    `Authorization`・`Cookie` などの既知のヘッダだけで、独自のヘッダは持ち出される)。そのための
+    クライアントは別に持ち、Cookie は 4 つのクライアントで共有する (認証して受け取った Cookie が
+    ほかの取得にも届くように)。
+  - 秘密の値は、テンプレートの展開 (`template::render`) で、ヘッダに書いた `{{secret:名前}}` の部分だけを置き換える
+    (`Scope::secrets`。URL・問い合わせ・本文には渡さない)。展開し終えた文字列から `{{secret:` を探して置き換えない
+    (取得先の応答から差し込んだ値の中の参照まで秘密の値になり、取得先へ送ってしまう)。`HttpFetcher` はヘッダを
+    そのまま送る。
+  - 検査 (`SourceConfig::validate`) は、URL の差し込みを目印に置き換えて読み、スキーム・ホスト・利用者情報への
+    差し込みを断る (`https:{{vars.h}}.com` のように `//` を省いても URL の決まりではホストになる)。名前の制御文字
+    (手元の定義のファイルの先頭のコメントに入るため。YAML は CR だけでも改行)、`max_age_days` の 36,500 日
+    (`MAX_AGE_DAYS`) 超え、`pages.start`・`pages.step` の 1,000,000 (`MAX_PAGE_NUMBER`) 超えも断る。取得のときの
+    日時とページ番号の計算も、桁があふれたら panic せずに期間で絞らない・そのページで止める。
 - 処理の流れは段 (`prepare → lists → detail → body`) で固定する。任意の処理を並べるステップ列や
   スクリプトは入れない。柔軟さは段の中の機能で足す。
 - 書式 2 に機能を足したら、`source.rs` の `LATER_FEATURES` に「使っているかの判定」と「入れたアプリの版」を
   加え、`mise run schema` で JSON Schema を作り直す。カタログの `min_app_version` はこの版以上が要る。
   未知の項目は読まない (`deny_unknown_fields`) ので、古いアプリはそのソースの前の版を使い続ける。
+- `gnn try` は、渡された ID のうちカタログにないものを取得の前に誤り (終了コード 1) にする。実在する ID だけを
+  試して 0 で終わらせない (打ち間違えに気づけない)。
 - 取得定義は game-news-nexus-config で管理する。定義を変えたら、隣にクローンした配信用リポジトリを
   `mise run catalog-check` と `mise run catalog-try` (実サイト) で確かめる。
   公開したソースの `id` は変えない (記事と購読が引き継がれなくなる)。
@@ -232,6 +292,15 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   見つからない (`NotFound`) ことがあるのを実験で見ている (置き換えが戻った直後に同じスレッドで開く実験では起きな
   かった)。書き込みと重なりうる読み手は、見つからないことを「ない」と決めつけない (今の読み手は、同じプロセスの
   中では書き込みと重ならない)。
+- ストアの、読んでから書くトランザクションは `TransactionBehavior::Immediate` で始める (`init`・
+  `import_legacy`・`mark_read_matching`・`prune`・`inherit_articles`・`save_analyses` など)。WAL では、
+  読み始めたあとに別のプロセス (同時に動く `--fetch-once`) がコミットすると、DEFERRED のままでは
+  書き込みへの切り替えが `SQLITE_BUSY_SNAPSHOT` で即座に失敗し、`busy_timeout` が効かない。
+  `init` は版が違うときだけ書く。
+- YAML を書き出すときは、読み直して同じ値になる形で書く (`yaml::to_string`)。改行だけの文字列・空でない
+  最初の行が空白で始まる文字列などは、ブロックで書くと読み直したときに変わるので二重引用符で書く。
+- 旧形式 (`game_info.jsonl`) の取り込みは、UTF-8 として読めない行を飛ばして続ける (行をバイト列で読み、
+  飛ばした行の番号を残す)。1 行の誤りで取り込み全体を失敗させない。
 - 画面の文言とコメントは日本語。README とこのファイルは変更に合わせて更新する。
   カタログの書き方を変えたら game-news-nexus-config の CONTRIBUTING.md も直す。
 - コミットは Conventional Commits 形式で、説明 (body) も詳しく書く。
@@ -259,6 +328,24 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - `--fetch-once` は取得のあと予定の読み取りもすべて済ませる。
 - gnn-schedule の規則 (語の一覧・構文の形・統合の決まり) を変えたら `RULES_VERSION` を上げる (保存済みの結果を
   起動時に読み直す)。
+- 本文の日時の読み取りの決まり (規則の版 4):
+  - 時刻だけの値は、同じ見出しの値・同じ段落の直前の単位で決まった日付を引き継ぐ (`▼メンテナンス日時` の
+    次の行の `14:00~17:00`)。引き継ぐ日付がなければ投稿日を入れず、決めないままにする。日付だけの値は、
+    同じ件の同じ日の時刻のある値で詳しくする。
+  - 助詞でつないだ範囲 (`終了時間を17:00から19:00に延長`・`実施日を11月10日から11月12日に変更`) は、
+    1 つの時間帯にせず、前を変更の前・後を変更の後として読む (`Change::Extended`・`Rescheduled`)。
+  - 対象の名詞を修飾する時刻 (`17:00終了予定のメンテナンスを19:00まで延長`) は述語の時ではなく、延長する
+    前の終わりとして読む。新しい終わりが書かれていなければ、延長する前の終わりだけを持つ。
+  - 延期は、延期を述べた記述そのものか、それより後に書かれた記述に時間帯があるときだけ「予定どおり」に
+    戻す。延期を述べる前に書かれた時間帯・助詞のない時間帯・題名の日時は、延期したもとの予定。
+  - 「実施の可能性のある日程」の下の日時は、実施が決まっていないので予定にしない (予備日と同じ。
+    記録 `possible_schedule` に残す)。確定した日程は別の見出しの下にあるので、そちらを予定にする。
+  - 時の書かれていない名詞句の言及からは予定を作らない (`…14:00頃 ~ 次回メンテナンス開始まで` のように、
+    ほかの予定の境目として参照しているだけのことがある)。題名の言及と、時のある言及は今までどおり。
+  - 時の項目名 (`日時` `期間` `期限`) は、見た目をそろえるために中に空白を入れることがある (`日 時：`)。
+    空白を取り除いて項目名として読み、末尾の `時` を「メンテナンス時」のような前後の参照と
+    取り違えない (`開始時` `終了時` は項目名ではないので参照のまま)。項目名に対象の語がなくても、
+    題名がメンテナンスなら時間帯として読む。
 - gnn-schedule のテストは埋め込んだ実際の辞書で行う。作文の例は実際の記事の文を写さず、書き方をまねて作る。
 - 予定の型の意味 (`gnn_core::schedule`):
   - `Maintenance::planned`・`Period::window` は、すべての延長・日程変更を反映した最後の時間帯。変更の前と後は
@@ -273,11 +360,17 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
     `Unspecified` の順に決める。延長は区画ごとに 1 つ。`Rescheduled` は変更の前を古い順に並べ、`to` は次の変更の前
     (最後は今の予定)。
   - 突き合わせ (`reconcile`) は、名前のない報告をどの対象の件にも、名前のある報告を同じ名前の件にだけ当てる。
+    開始が同じ候補は、同じメンテナンスを対象ごとに分けた件なのでまとめて写す。候補の開始がばらけて同じ
+    メンテナンスと決められないときだけ、対象の名前があるかが揃う候補に絞る。
     `Resolved::ongoing` は、予告と結び付けた報告のうち `as_of` がいちばん新しいもの。
 - 実施中の報告からは、結果が予定どおりで開始の時刻がないときだけ、時刻まで分かる `as_of` から「メンテ中」にする
   (終わりが未定・記載なしなら `OPEN_FOR` まで)。日付だけの `as_of` からは「メンテ中」にしない。表を引く範囲 (`span`)・
   本文の取り直し (`needs_recheck`)・今日明日の並び・サイドバーの印・旧形式の日付も `as_of` を使う。
 - 延長は `from → end`、日程変更は変更ごとの `from → to` を並べて出す。今日・明日は変更の後の時間帯で決める。
+- 予告に取り込んだ報告の件は、記事の番号と件の位置 (`agenda::ReportRef`) で `ResolvedMaintenance::reports`
+  に残し (`reconcile::fold` が、予告の件に何かを写した報告だけを入れる)、「今日の予定」はその件だけを
+  出さない。報告した記事の番号だけで決めると、報告の記事のほかの件 (完了の報告に書かれた次回の
+  メンテナンス) まで消える。前の形の行 (`reports` のない JSON) も serde の既定値で読む。
 - 「今日の予定」の画面の並べ方は `Agenda::day_entries` (規則を変えたら agenda.rs のテストを足す): メンテナンスは
   その日に時間帯が重なるもの (今日は、予定の時間内・実施中の報告・終了未定・終了予定を過ぎた・決められないものを
   「今確かめたい」(`DayGroup::Now`) に)、期間は数える種類の節目がその日にあるもの。日付だけは `DateOnly`、
@@ -294,6 +387,11 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   `schedule_items.payload` は中身の構造体の JSON そのままで、足した項目は serde の既定値で前の形も読む。
 - 日時は決められないときに推測しない (`Disposition::Unresolved`・`Note`)。曜日で年を動かさない、24:59 は翌日 0:59、
   終わりが始まりより前なら終わりを決めない、夏時間の重複・欠落は決めない、日付だけは `When::Date`。
+  年の書かれていない終わりは、年を推測すると始まりから半年 (`MAX_INFERRED_END_SPAN`) より先になるときは
+  決めない (`11月12日(木)14:00 ~ 11月1日(日)17:00` のような書き誤りで、約 1 年のメンテナンスにしない)。
+  違う記述から集めた始まりと終わりが明らかに前後するときも、終わりを決めない (`merge::drop_reversed_end`。
+  追記が積み上がった記事で、別の追記の日時を組み合わせてしまうことがある。1 日の差は地域時刻の境目のことも
+  あるので前後とみなさない)。
 - 抽出の評価は `cargo run -p gnn-schedule --release --example evaluate -- <nexus.db> --gold <正解.json>`。
   DB と正解はリポジトリに入れない。正解の `scope` は対象 1 つの名前 (複数の対象は対象ごとに 1 件)、`ongoing` は
   実施中の時点。
@@ -302,8 +400,11 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   `crates/gnn-app/assets/licenses/` の `LICENSE-IPADIC`・`THIRD_PARTY_LICENSES-HASAMI.md` も同じリリースのものにして、
   `mise run licenses` で一覧を作り直す (hasami の `LICENSE`・`LICENSE-APACHE-2.0`・文分割の例外表の NOTICE は一覧に
   入る。変わっていれば `packaging/licenses/about.toml` の hasami の SHA-256 を直す)。hasami の API は、Cargo.lock の
-  commit の checkout (`~/.cargo/git/checkouts/hasami-*/<短い ID>`) で確かめる。
-- gnn-cli を gnn-schedule に依存させない (カタログのリポジトリの CI が、辞書なしで `cargo install` する)。
+  commit の checkout (`~/.cargo/git/checkouts/hasami-*/<短い ID>`) で確かめる。抽出器の識別子の hasami の版は
+  bundled.json の `hasami_tag` から取るので、gnn-schedule のテスト (`bundled_dictionary_comes_from_the_pinned_hasami_release`)
+  が bundled.json と Cargo.lock の tag が同じかを照らす。
+- gnn-cli を gnn-schedule に依存させない (カタログのリポジトリの CI が、辞書なしで `cargo install` する)。gnn-core・
+  gnn-fetch にも hasami を入れない (形態素解析を使わない。入れると gnn-cli の `cargo install` が git の依存を取ってビルドする)。
 
 ### OS ごとの処理
 
@@ -311,8 +412,8 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   OS で違う文言は定数にして各モジュールに置く (`autostart::SETTING_LABEL`、`tray::CLOSE_TO_TRAY_LABEL`・
   `tray::START_IN_TRAY_LABEL`、常駐する場所の呼び名の `tray::resident_place!()`、`shortcut::NOTIFY_SETTING_LABEL`、
   `ui::actions::REFRESH_TOOLTIP`)。
-- Ctrl (macOS は ⌘) のキーは `ui/mod.rs` の `secondary!("r")` で書く。gpui-pre 0.3.11 の `KeyBinding::new` に
-  `"secondary-r"` を渡すと起動時に panic する。
+- Ctrl (macOS は ⌘) のキーは `ui/mod.rs` の `secondary!("r")` で書く。gpui-pre の `KeyBinding::new` に
+  `"secondary-r"` を渡すと起動時に panic する (0.3.11 で見つけ、0.3.14 でも OS を渡さないと読めないことを確かめた)。
 - ウィンドウを閉じる操作 (閉じるボタン・Ctrl+W・メニューの「閉じる」) は、`app::close_main_window` と
   `on_window_should_close` で同じ規則にする (「ウィンドウを閉じても残る」を切っていれば終了する)。
 - `--hidden` の 2 つ目の起動は、起動中のアプリにウィンドウを出させずに終わる (`instance::ask_primary_to_show` を
@@ -330,9 +431,13 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   起動する)。
 - 2 つ目の起動との約束 (`instance.rs`): 最初の起動はポートのファイルに連絡先 (版・ポート・PID・実行ファイル・起動ごとの
   合言葉) を書き、依頼は「<種類> <合言葉>」、応答は「ok <PID>」。合言葉の合わない依頼には答えず、1 行の読み書きには
-  期限を付ける。書き方を変えたら `PORT_FILE_VERSION` を上げる。`quit` を受けた後は `show` に答えず、答えをもらえ
-  なかった 2 つ目の起動は、ロックを取り直して最初の起動になる (main.rs)。最初の起動はロックを離さずに終わり (OS が
-  外す)、`--quit` はロックが外れたらプロセスが終わったとみなす。
+  期限を付ける。書き方を変えたら `PORT_FILE_VERSION` を上げる。終わり始めた後 (`quit` を受けたときだけでなく、
+  トレイの「終了」・Ctrl+Q・残さない設定でウィンドウを閉じる・macOS の Dock の「終了」など、どの経路でも。
+  `instance::Quitting`。app.rs の `quit` と `Cleanup` が立てる) は `show` に答えない (答えると、終わる途中のこちらは
+  ウィンドウを出せず、2 つ目の起動も終わって、どちらも残らない)。答えをもらえなかった 2 つ目の起動は、最初の起動が
+  終わってロックが外れるのを最大 10 秒 (`instance::TAKEOVER_TIMEOUT`) 待って最初の起動になる
+  (`instance::acquire_when_released`。main.rs)。終了の操作は `cx.quit()` を直接呼ばずに app.rs の `quit` を通す。
+  最初の起動はロックを離さずに終わり (OS が外す)、`--quit` はロックが外れたらプロセスが終わったとみなす。
 - macOS は終了が `application().run(..)` から戻らずに exit() する。終わるときの後始末は app.rs の `Cleanup` に
   足す (macOS は `on_app_quit` から呼ぶ)。`on_app_quit` が返す future は gpui が 200ms しか待たないので、待つのは
   同期の部分で行う (`applicationWillTerminate` の中なので、`SHUTDOWN_TIMEOUT` より長く止めない)。待つ相手に
@@ -362,6 +467,11 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - macOS の Info.plist に `LSUIElement`・`LSBackgroundOnly`・`NSSupportsAutomaticTermination` を入れない (Dock の表示は
   macos.rs が切り替える)。Info.plist を実行ファイルに埋め込まない (リンカの `-sectcreate __TEXT __info_plist` や
   embed_plist。.app の外で起動したときに通知の初期化で落ちる)。どちらも `mise run bundle` が断る。
+- リリースのワークフローは、タグを `refs/tags/<タグ>` で checkout する (名前だけで指すと、同じ名前の
+  ブランチがあればブランチを選ぶ)。
+- `mise run bundle` の `--app` は `.app` で終わるパスだけを受け、既にあるものは `Contents/Info.plist` の
+  CFBundleIdentifier がアプリの ID のときだけ消す (任意のフォルダを渡すと、署名の確認まで通ったあとで
+  中身を消してしまう)。
 - 版は Release のワークフローが決めて `Cargo.toml` と `Cargo.lock` に書く (日本時間の `yy.m.連番`、連番は月ごとに
   100 から)。手で上げない。
 - Windows の配布物は C ランタイムを静的にリンクする (`.cargo/config.toml` の `+crt-static`)。既定の MSVC のビルドは
@@ -375,6 +485,35 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   自分のクレートは `publish = false` で一覧から外す (ワークスペースにクレートを足したら付ける)。
 - 使ってよいライセンスは `packaging/licenses/about.toml` の `accepted` (先に書いたものを選ぶ。MIT が先頭)。足すときは
   配布物で守る条件を確かめる。特定のクレートにだけ許すものは、そのクレートの `accepted` に書く (hasami の NAIST-2003 など)。
+- 一覧の「ライセンスごとのクレートの数」は、異なるクレートの数で数える (`render::recount_overview`)。
+  cargo-about の `overview` の数は本文ごとの使用元の数で、1 つのクレートが同じライセンスの本文を 2 つ持つ
+  (選ばなかったライセンスの本文を `clarify` で足したときなど) と 2 回数える。
+- cargo-about は、判別できないファイルや選んだライセンスに合わないファイルも黙って落とす。gnn-licenses は、
+  クレートの**直下と下の階層の**ライセンスらしいファイル (名前の語が `LICEN`・`UNLICEN`・`COPYING`・`COPYRIGHT`・
+  `NOTICE` で始まるもの、`THIRD…PARTY` を含むもの、`LICENSES` などのフォルダの中のもの。直下の tests・benches・
+  examples は実行ファイルに入らないので見ない) を全部数え、1 つずつ次のどれかに決める。
+  - 実行ファイルに入るコードやデータの表示 → `about.toml` の `clarify` の `files` (または `git`) に SHA-256 付きで
+    書いて一覧に入れる (normpath・parking の `LICENSE-THIRD-PARTY`、Rust 標準ライブラリから写したコードの表示が
+    ある utf8_iter の `COPYRIGHT` など)。実行ファイルに入るかは、そのクレートのソースと README で確かめる。
+  - 選ばなかったライセンスの本文 → `alternatives` が機械的に見分ける (次の項)。
+  - どちらでもない → `allowlist.toml` の `unlisted-file` に、確かめた理由と中身を縛るものを書く。推測で
+    「入らない」と書かず、そのファイルの中身とクレートのソースで確かめる。
+- `unlisted-file` は、`checksums` (改行を LF にそろえた本文の SHA-256) か `copy` (同じ中身を入れている配布物の
+  ファイルの、リポジトリからの相対パス) のどちらか 1 つで中身を縛る。ふだんは `checksums` で、中身が変わったら
+  理由を確かめ直す。配布物に写しを入れているもの (hasami の `THIRD_PARTY_LICENSES.md` と
+  `crates/gnn-app/assets/licenses/THIRD_PARTY_LICENSES-HASAMI.md`) だけ `copy` にして、写しとずれたら止める。
+- 選ばなかったライセンス (MIT を選んだときの Apache-2.0 など) の本文は `tools/licenses/src/alternatives.rs` が
+  見分ける。似ているだけでは見分けない (Apache-2.0 の本文の後ろに「Portions Copyright …」を足しても、語の 2-gram の
+  Dice 係数は 0.99 を超える)。SPDX の標準の文面と語の並びで比べ、標準の文面に足された語句が、どれも「そのクレートの
+  一覧に載る本文」か「その標準の文面そのもの」にあるときだけ、選ばなかったライセンスの本文とみなす (標準の文面から
+  消した部分は問わない)。標準の文面そのものを認めるのは、ライセンス自身の言い回しの繰り返し (題名に添えた
+  `ISC License (ISC)` の識別子、`http://www.apache.org/licenses/` と書くところの
+  `https://www.apache.org/licenses/LICENSE-2.0`) を通すためで、名前と年を伴う著作権表示は通らない。
+  通らなかったものは `clarify` か `unlisted-file` で決める。
+- 選んだライセンスの本文に著作権表示がなく、式のほかのライセンスの本文にだけあるときは、著作権表示が載るほうを
+  選ぶ (adler2 は `LICENSE-0BSD` の 0BSD、tinyvec は `LICENSE-ZLIB.md` の Zlib。どちらも MIT より条件が軽い)。
+  選べるものがなければ、著作権表示のファイルを選んだライセンスの本文として `clarify` に足す (rustix の
+  `COPYRIGHT`、siphasher の `COPYING`、unicode-bidi の `COPYRIGHT`・`AUTHORS`)。
 - cargo-about は本文のファイルを拾えないと、黙って SPDX の標準の文面に置き換える。原文があれば `about.toml` の `clarify`
   (パッケージの中は `files`、公開時のコミットのリポジトリは `git`。SHA-256 は `cargo about clarify` で計算する) で
   指定し、どこにもないことを確かめたときだけ `allowlist.toml` の `standard-text` に理由を書く。Cargo.toml の authors を
