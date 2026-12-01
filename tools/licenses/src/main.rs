@@ -10,11 +10,13 @@
 //! - 本文が SPDX の標準の文面に置き換わったクレートが `allowlist.toml` の standard-text にあるか
 //! - 一覧に載せるライセンスが、各クレートの Cargo.toml の式を満たすか (clarify が古い式を隠していないか)
 //! - publish = false (一覧から外れる) が自分のクレートだけか
-//! - 直下の NOTICE と下の階層のライセンスのファイルが、一覧に入るか、入れない理由が allowlist.toml にあるか
+//! - クレートの中のライセンスのファイル (直下も下の階層も。cargo-about は判別できないものを黙って落とす) が、
+//!   一覧に入るか、選ばなかったライセンスの本文か、入れない理由が allowlist.toml にあるか
 //! - 各クレートのソースの入手先 (crates.io のページか repository) を示せるか
 
 mod about;
 mod allowlist;
+mod alternatives;
 mod checks;
 mod render;
 
@@ -134,7 +136,12 @@ fn run() -> Result<ExitCode> {
     problems.extend(checks::unpublished(&metadata));
     problems.extend(checks::links(&report));
     problems.extend(checks::fences(&report));
-    problems.extend(checks::unlisted_files(&report, &clarified, &allowlist)?);
+    problems.extend(checks::unlisted_files(
+        &report,
+        &clarified,
+        &allowlist,
+        &paths.root,
+    )?);
     if !problems.is_empty() {
         for problem in &problems {
             eprintln!("- {problem}");

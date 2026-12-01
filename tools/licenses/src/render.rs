@@ -1,5 +1,7 @@
 //! ひな形 (about.hbs) から一覧を書き出す。
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, Result};
 use handlebars::Handlebars;
 use serde_json::Value;
@@ -17,6 +19,7 @@ pub fn render(template: &str, mut data: Value, standard_texts: &[StandardText]) 
             }
         }
     }
+    recount_overview(&mut data);
     data["standard_texts"] = serde_json::to_value(standard_texts)?;
     let mut handlebars = Handlebars::new();
     // ひな形が持たない値を参照したら止める (書き誤りを見つける)
@@ -27,6 +30,58 @@ pub fn render(template: &str, mut data: Value, standard_texts: &[StandardText]) 
     let mut out = normalize_newlines(&rendered).trim_end().to_owned();
     out.push('\n');
     Ok(out)
+}
+
+/// 「ライセンスごとのクレートの数」を、異なるクレートの数に数え直す。
+///
+/// cargo-about の `overview` の数は本文ごとの使用元の数なので、1 つのクレートが同じライセンスの本文を
+/// 2 つ持つ (選ばなかったライセンスの本文を `clarify` で足したときなど) と 2 回数える。
+fn recount_overview(data: &mut Value) {
+    let per_license: Vec<BTreeSet<String>> = data
+        .get("licenses")
+        .and_then(Value::as_array)
+        .map(|licenses| {
+            licenses
+                .iter()
+                .map(|license| {
+                    license
+                        .get("used_by")
+                        .and_then(Value::as_array)
+                        .map(|used| {
+                            used.iter()
+                                .filter_map(|entry| {
+                                    Some(entry.get("crate")?.get("id")?.as_str()?.to_owned())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(overview) = data.get_mut("overview").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for entry in overview {
+        let indices: Vec<usize> = entry
+            .get("indices")
+            .and_then(Value::as_array)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|index| usize::try_from(index.as_u64()?).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let crates: BTreeSet<&String> = indices
+            .iter()
+            .filter_map(|index| per_license.get(*index))
+            .flatten()
+            .collect();
+        if !crates.is_empty() {
+            entry["count"] = Value::from(crates.len());
+        }
+    }
 }
 
 /// 本文の改行を LF にし、先頭の空行と末尾の空白を除く (囲みのすぐ内側に空行を作らない)。中身は変えない。
@@ -59,6 +114,40 @@ mod tests {
         );
         assert_eq!(tidy_text("MIT\n"), "MIT");
         assert_eq!(tidy_text(""), "");
+    }
+
+    /// 1 つのクレートが同じライセンスの本文を 2 つ持っても、表のクレートの数は 1 件で数える。
+    #[test]
+    fn the_overview_counts_crates_not_texts() {
+        let package = |name: &str| {
+            json!({
+                "name": name, "version": "1.0.0",
+                "id": format!("{}#{name}@1.0.0", crate::checks::CRATES_IO),
+                "source": crate::checks::CRATES_IO, "repository": null, "license": "MIT",
+            })
+        };
+        let text = |used: Vec<&str>| {
+            json!({
+                "name": "MIT License", "id": "MIT", "first_of_kind": true,
+                "text": "MIT License\n", "source_path": null,
+                "used_by": used.into_iter().map(|name| json!({ "crate": package(name), "path": null })).collect::<Vec<_>>(),
+            })
+        };
+        let data = json!({
+            // cargo-about の数は本文ごとの使用元の数 (a を 2 回数えている)
+            "overview": [
+                { "count": 3, "name": "MIT License", "id": "MIT", "indices": [0, 1], "text": "x" },
+            ],
+            "licenses": [text(vec!["a", "b"]), text(vec!["a"])],
+            "crates": [],
+        });
+        let out = render(
+            include_str!("../../../packaging/licenses/about.hbs"),
+            data,
+            &[],
+        )
+        .unwrap();
+        assert!(out.contains("| MIT License | MIT | 2 |"), "{out}");
     }
 
     /// 実際のひな形が、cargo-about の JSON の形で当てはめられるか。

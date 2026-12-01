@@ -76,6 +76,14 @@ git = [
     { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" },
 ]
 
+# LICENSE-MIT と LICENSE-APACHE に著作権表示がなく、著作権者 (Jonas Schievink) は LICENSE-0BSD にだけ書いて
+# ある。0BSD も式にあり、MIT より条件が軽い (表示も求めない) ので、著作権表示が載るほうを選ぶ
+[adler2.clarify]
+license = "0BSD"
+files = [
+    { path = "LICENSE-0BSD", license = "0BSD", checksum = "861399f8c21c042b110517e76dc6b63a2b334276c8cf17412fc3c8908ca8dc17" },
+]
+
 # パッケージに本文がない
 [alloc-stdlib.clarify]
 license = "BSD-3-Clause"
@@ -206,6 +214,17 @@ git = [
     { path = "LICENSE-MIT", license = "MIT", checksum = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e" },
 ]
 
+# 第三者のコードを写していて (src/cmp.rs は Rust 標準ライブラリ、
+# src/common/localize/macos/fruity.rs は fruity クレート。README の Third-party content)、その表示を
+# LICENSE-THIRD-PARTY にまとめている。cargo-about は選んだライセンスに合わないこのファイルを落とすので、
+# 本文として入れる
+[normpath.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "e021c8dfcb52f12bc62d0405c14b5273fab253ae593852a23efc5a66b6bfc0f8" },
+    { path = "LICENSE-THIRD-PARTY", license = "MIT", checksum = "6caa651183dd30c01d321ad676a7505ec533db132c8c0b081764621f77dfc6a0" },
+]
+
 # objc2 から分かれたクレート。パッケージに本文がなく、リポジトリの LICENSE.txt にある
 [objc-sys.clarify]
 license = "MIT"
@@ -218,6 +237,15 @@ git = [
 license = "MPL-2.0"
 files = [
     { path = "LICENSE.txt", license = "MPL-2.0", checksum = "66a3107d5ad6a058aab753eaac2047ccb2ed0e39465dd0fe5844da3e300d5172" },
+]
+
+# Rust Project Developers (2014-2020) の著作権表示を LICENSE-THIRD-PARTY に置いている (標準ライブラリ
+# 由来のコードの表示)。cargo-about はこの表示のファイルを落とすので、本文として入れる
+[parking.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE-THIRD-PARTY", license = "MIT", checksum = "9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f975db136b55419" },
 ]
 
 # パッケージに本文がない。0.5.1 の公開時のコミット (a5e98fac00f4) が servo/pathfinder にないので、
@@ -274,12 +302,30 @@ git = [
     { path = "LICENSE", license = "MIT", checksum = "d6fde6c28ecbccfc7f6d97c0badbb14bbea2cc8f5e81a8c1537204bdfed9a6d5" },
 ]
 
+# LICENSE-MIT に著作権表示がなく、COPYRIGHT にある (著作権は寄稿者が持つ・一部のファイルは Rust の libstd に
+# 由来する)。cargo-about は選んだライセンスに合わないこの表示を落とすので、本文として入れる
+[rustix.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "COPYRIGHT", license = "MIT", checksum = "377c2e7c53250cc5905c0b0532d35973392af16ffb9596a41d99d202cf3617c9" },
+]
+
 # 本文の著作権者が「AUTHORS のとおり」で、その AUTHORS も添える
 [sha1_smol.clarify]
 license = "BSD-3-Clause"
 files = [
     { path = "LICENSE", license = "BSD-3-Clause", checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51" },
     { path = "AUTHORS", license = "BSD-3-Clause", checksum = "613ce6df827bdbab4f498700a141548396b6ff26488f263654159ada4b04f78e" },
+]
+
+# LICENSE-MIT に著作権表示がなく、COPYING にある (Rust Project Developers と Frank Denis)。cargo-about は
+# ライセンスの選び方を書いたこのファイルを落とすので、本文として入れる
+[siphasher.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "f9c4c77baa3828004ee54b8a4f2db2e88ed44a6237a493965bf551fac0fcb62d" },
+    { path = "COPYING", license = "MIT", checksum = "c962ee4d1d05ddc138b202b2540219ebc57893fcf97b364852094a9a94ce1365" },
 ]
 
 # パッケージに本文がない
@@ -303,12 +349,40 @@ git = [
     { path = "LICENSE", license = "MIT", checksum = "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a" },
 ]
 
+# LICENSE-MIT.md と LICENSE-APACHE.md に著作権表示がなく、著作権者 (Daniel "Lokathor" Gee) は
+# LICENSE-ZLIB.md にだけ書いてある。Zlib も式にあるので、著作権表示が載るほうを選ぶ
+[tinyvec.clarify]
+license = "Zlib"
+files = [
+    { path = "LICENSE-ZLIB.md", license = "Zlib", checksum = "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151" },
+]
+
 # 内包した spin のコード (src/spin) の MIT の本文が下の階層にある
 [tracing-core.clarify]
 license = "MIT"
 files = [
     { path = "LICENSE", license = "MIT", checksum = "898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1" },
     { path = "src/spin/LICENSE", license = "MIT", checksum = "58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79" },
+]
+
+# LICENSE-MIT は Rust の本文の写しで Rust Project Developers の表示になっており、このクレートの著作権者
+# (Servo Project Developers。名前は AUTHORS にある) は COPYRIGHT にだけ書いてある。cargo-about はどちらの
+# 表示も落とすので、本文として入れる
+[unicode-bidi.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0" },
+    { path = "COPYRIGHT", license = "MIT", checksum = "edb20b474f6cbd4f4db066b54a9e0f687d0009d309412a63431189b59b8e2a07" },
+    { path = "AUTHORS", license = "MIT", checksum = "1ff3a7c8519b29544bb28ba9b1e7502df0cb764051fb9a1172e60006aa2b8dcc" },
+]
+
+# Rust 標準ライブラリの CharIndices から写したコード (Utf8CharIndices) を含み、その表示が COPYRIGHT にある
+# (LICENSE-MIT には Mozilla Foundation の表示だけ)。cargo-about はこの表示を落とすので、本文として入れる
+[utf8_iter.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "3fa4ca83dcc9237839b1bdeb2e6d16bdfb5ec0c5ce42b24694d8bbf0dcbef72c" },
+    { path = "COPYRIGHT", license = "MIT", checksum = "c30152c94a6d75e021adbc52b3a52470366a46edb917e17deae3259251af244c" },
 ]
 
 # windows-rs のクレートは本文のファイル名が小文字 (license-mit) で、cargo-about の走査の対象にならない

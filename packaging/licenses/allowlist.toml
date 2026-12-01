@@ -54,35 +54,215 @@ license = "MPL-2.0"
 reason = "上流のリポジトリにもライセンスのファイルがない。MPL-2.0 の本文に著作権表示はなく、標準の文面と同じ"
 
 # ---- unlisted-file ----------------------------------------------------------------------------
-# 一覧に入れない、クレートの中のライセンスのファイル (直下の NOTICE と、cargo-about が見ない下の階層の
+# 一覧に入れない、クレートの中のライセンスのファイル (直下のものと、cargo-about が見ない下の階層の
 # もの。直下の tests・benches・examples は依存先の実行ファイルに入らないので見ない)。実行ファイルに入る
 # コードやデータのものは、ここではなく about.toml の clarify の files に足す。パスはクレートのフォルダから。
+# crates は版を問わないクレートの名前、paths はそのどれかにあるパス。理由を確かめたときの中身を
+# checksums (改行を LF にそろえた本文の SHA-256) で縛り、中身が変わったら確かめ直す。同じ中身を配布物に
+# 入れている写しがあるものは、checksums の代わりに copy (リポジトリからの相対パス) を書く。
+# 使われなくなった項と、どのファイルの中身でもない checksums があると gnn-licenses が止まる。
 
 [[unlisted-file]]
-crate = "aws-lc-sys"
+crates = [
+    "aho-corasick",
+    "bstr",
+    "byteorder",
+    "encoding_rs_io",
+    "globset",
+    "ignore",
+    "jiff",
+    "jiff-core",
+    "jiff-tzdb",
+    "jiff-tzdb-platform",
+    "memchr",
+    "same-file",
+    "walkdir",
+    "winapi-util",
+]
+paths = ["COPYING"]
+checksums = [
+    # aho-corasick・byteorder・globset・ignore・jiff・jiff-core・jiff-tzdb・jiff-tzdb-platform・memchr・
+    # same-file・walkdir・winapi-util
+    "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f",
+    "13361f93b3db60ddb43f8fdc97ba469461019bbf7589f6bde833eb3d995d2497", # encoding_rs_io
+    "68653aaa727a2bfa31b7a751e31701ce33c49d695c12dd291a07d1c54da4c14b", # bstr
+]
+reason = "ライセンスの選び方 (どれかを選べる) を書いただけで、著作権表示はない。選んだ MIT の本文が一覧に載る"
+
+[[unlisted-file]]
+crates = ["aws-lc-sys"]
 paths = ["aws-lc/LICENSE", "aws-lc/third_party/fiat/LICENSE"]
+checksums = [
+    "977c541bd25ffe36975dde25c028c0cd15ddf3d08243983b58e8a6a3d9447523",
+    "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061",
+]
 reason = "直下の LICENSE (一覧に入れる) が、AWS-LC と fiat-crypto の著作権表示と本文をまとめている"
 
 [[unlisted-file]]
-crate = "chrono-tz"
+crates = ["aws-lc-sys"]
+paths = ["LICENSE"]
+checksums = ["728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"]
+reason = "about.toml の clarify が、実行ファイルに入る部分の表示 (先頭から「Keccak / AES Reference Implementations」まで) と、Apache-2.0・ISC・MIT・BSD-3-Clause の本文を区間で載せている。残りは「Third-Party Libraries (NOT compiled into libcrypto/libssl)」の節 (Google Test・Go 標準ライブラリ・Wycheproof のテストベクタ。上流が、リンクしたものを配っても条件はかからないと書いている) と、MIT-0 (MIT No Attribution。表示を求めない) の本文"
+
+[[unlisted-file]]
+crates = [
+    "chardetng",
+    "multiversion_no_op",
+    "normpath",
+    "rand",
+    "rand_chacha",
+    "rand_core",
+    "symlink",
+    "utf_types",
+]
+paths = ["COPYRIGHT"]
+checksums = [
+    "01a5b47e1a8a9a4d4f9d1790ee83aee8e66292ed936ad82fe9efbc808d790b92", # chardetng
+    "3210be7332b5bdf48eb24a945258b9f38616a2cceb0dfc06e3c3c7e9740475a0", # utf_types
+    "5efa35ce336ac08bd7a1b54fca03b07b303167d85c209cdbeb8aac4016dfd538", # normpath
+    "90eb64f0279b0d9432accfa6023ff803bc4965212383697eee27a0f426d5f8d5", # rand・rand_chacha・rand_core
+    "d2a809eafabba137f508bea16a1b93d8ff24df7da6f38129d830db9bc118bdfe", # multiversion_no_op
+    "edb9885b41e4851740dcdcde4d2419c60104e1f3473f7bea6293a82729a32068", # symlink
+]
+reason = "ライセンスの選び方と著作権者を書いたファイルで、その著作権者は選んだ MIT の本文にも載っている (chardetng・multiversion_no_op・utf_types は Mozilla Foundation、normpath は dylni、rand・rand_chacha・rand_core は Rand プロジェクトの寄稿者と Rust Project Developers、symlink は Chris Morgan and the Teepee project developers)。utf_types の、テストのコードをパブリックドメインにする注記はテストだけのもの"
+
+[[unlisted-file]]
+crates = ["chrono-tz"]
 paths = ["tz/LICENSE"]
+checksums = ["0613408568889f5739e5ae252b722a2659c02002839ad970a63dc5e9174b27cf"]
 reason = "IANA の tz データベースはパブリックドメイン。BSD のコード (date.c など) はパッケージに入っていない"
 
 [[unlisted-file]]
-crate = "hasami"
+crates = ["cookie", "iana-time-zone", "reqwest", "unicode-script"]
+paths = ["LICENSE-APACHE"]
+checksums = [
+    "2773e20df8f4c52a026b5b578c7f2457341f5aa3fb6612fd87e1d2e1bd8f48ad", # cookie
+    "512a9e571c08a0fc9093dfffb56c27e960f216b7d7660d54c34dc87c596b993f", # unicode-script
+    "696759d65dfe558ff7d9f031c76db19ec5c0767470fb67c4e8d990820d1e99c9", # iana-time-zone
+    "751963a8b88c0e3a9f27e98933079fbcf09b9998b2c13ac49c2e4d58444520d6", # reqwest
+]
+reason = "選ばなかった Apache-2.0 の本文。付録 (Apache-2.0 を適用するときのひな形) に入れた著作権表示が、選んだ MIT の本文と年や書き方だけ違う (cookie は Alex Chricton = Alex Crichton の綴り違い、iana-time-zone は Andrew Straw = Andrew D. Straw、reqwest は 2016 = 2016-2026、unicode-script は The Unicode-rs Developers = リポジトリ unicode-rs/unicode-script の開発者で、作者は Cargo.toml の authors と MIT の本文のとおり Manish Goregaokar 1 人)"
+
+[[unlisted-file]]
+crates = [
+    "core-graphics",
+    "core-text",
+    "euclid",
+    "unicode-id",
+    "unicode-normalization",
+    "unicode-properties",
+    "unicode-segmentation",
+    "unicode-width",
+]
+paths = ["COPYRIGHT"]
+checksums = [
+    # unicode-id・unicode-normalization・unicode-properties・unicode-segmentation・unicode-width
+    "23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d",
+    "ec82b96487e9e778ee610c7ab245162464782cfa1f555c2299333f8dbe5c036a", # core-graphics・core-text・euclid
+]
+reason = "ライセンスの選び方 (どれかを選べる) を書いただけで、著作権表示はない。選んだ MIT の本文が一覧に載る"
+
+[[unlisted-file]]
+crates = ["crossbeam-channel"]
+paths = ["LICENSE-THIRD-PARTY"]
+checksums = ["b16db96b93b1d7cf7bea533f572091ec6bca3234fbe0a83038be772ff391a44c"]
+reason = "テストと例に写したコード (tests/mpsc.rs は Rust 標準ライブラリ、tests/golang.rs は Go、examples/matching.rs は CC-BY-3.0 の matching.go) の表示。src/ には由来するコードがなく、実行ファイルに入らない"
+
+[[unlisted-file]]
+crates = ["encoding_rs"]
+paths = ["COPYRIGHT"]
+checksums = ["11789f45bb180841cd362a5eee6789c68ddb573a11105e30768c308a6add0190"]
+reason = "ライセンスの選び方と著作権者 (Mozilla Foundation。選んだ MIT の本文にも載っている) を書いたファイル。WHATWG Encoding Standard のデータに由来する表の表示は、一覧に入る LICENSE-WHATWG (BSD-3-Clause) にある"
+
+[[unlisted-file]]
+crates = ["etagere"]
+paths = ["LICENSE-APACHE"]
+checksums = ["2d56a37f3d1e461f6b1539ab94e0e6bcc55443e376098aee85ac3b2890860290"]
+reason = "Apache-2.0 の本文ではなく、Apache-2.0 を適用するときの表示だけ。著作権者 (Nicolas Silva) は選んだ MIT の本文に載っている"
+
+[[unlisted-file]]
+crates = ["hasami"]
 paths = ["eval/mecab-ipadic-2.7.0-20070801/COPYING"]
+checksums = ["fc5f9f07854bf6903648c171446fcaa3856f23fa7cd109843a1b53a36bdf2779"]
 reason = "評価用のデータで、ライブラリに入らない (IPAdic の表示は、一覧の hasami の NOTICE と LICENSE-IPADIC にある)"
 
 [[unlisted-file]]
-crate = "markup5ever_rcdom"
+crates = ["hasami"]
+paths = ["THIRD_PARTY_LICENSES.md"]
+copy = "crates/gnn-app/assets/licenses/THIRD_PARTY_LICENSES-HASAMI.md"
+reason = "辞書データと文分割の例外表の、第三者のものの一覧。固定した版のものをそのまま配布物に写して入れている (同じフォルダの README.md を見る)"
+
+[[unlisted-file]]
+crates = ["hasami"]
+paths = [
+    "docs/measurements/analyzer-comparison-20261004-main/corpus-NOTICE.txt",
+    "docs/measurements/analyzer-comparison-20261004/corpus-NOTICE.txt",
+    "docs/measurements/analyzer-comparison-20261005-windows/corpus-NOTICE.txt",
+]
+checksums = ["64e22f091b5cde16a906a30935dcd52d4fe5d2649752ed877febcf10f7bcb430"]
+reason = "速さを測るのに使った青空文庫のファイル (夏目漱石「坊っちゃん」) の表示。測定の記録の文書で、ライブラリに入らない"
+
+[[unlisted-file]]
+crates = ["mach2", "zerocopy", "zerocopy-derive"]
+paths = ["LICENSE-BSD"]
+checksums = [
+    "044983df14c97f2f9570766aaf977b3cdfc4a06cf1f36b776331c5ff89b4fb89", # mach2
+    "83c1763356e822adde0a2cae748d938a73fdc263849ccff6b27776dff213bd32", # zerocopy・zerocopy-derive
+]
+reason = "選ばなかった BSD-2-Clause の本文。頭の著作権表示の著作権者が、選んだ MIT の本文にも載っている (mach2 は Nick Fitzgerald と Yuki Okushi、zerocopy・zerocopy-derive は The Fuchsia Authors で年だけ違う)"
+
+[[unlisted-file]]
+crates = ["markup5ever_rcdom"]
 paths = [
     "html5lib-tests/LICENSE",
     "html5lib-tests/lint_lib/_vendor/funcparserlib/LICENSE",
     "xml5lib-tests/LICENSE",
 ]
+checksums = [
+    "ff512aac9ef231d504be5afaf4429005024e4b2aaf257be39524f37b8402aaf2",
+    "2b38372de6b025165cae5a526cb83aa99fba2d851e0f01e69b8ce43add9e6139",
+    "6b46f42002544043dfa132ae2dfd7165e74a6587ec078a07c52c04c41b3b2a0f",
+]
 reason = "テストのデータで、ライブラリに入らない"
 
 [[unlisted-file]]
-crate = "rustybuzz"
+crates = ["miniz_oxide", "raw-window-handle"]
+paths = ["LICENSE-ZLIB.md"]
+checksums = [
+    "0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39", # miniz_oxide
+    "ae895c8576e682f310fb70d93d9f99b1dd82872094c54a8f6cdfe2ca5c2d6ecb", # raw-window-handle
+]
+reason = "選ばなかった Zlib の本文。頭の著作権表示の著作権者が、選んだ MIT の本文にも載っている (miniz_oxide は RAD Game Tools and Valve Software・Rich Geldreich and Tenacious Software LLC・Frommi・oyvindln の 4 つで、Frommi の年だけ違う。raw-window-handle は Osspial で年だけ違う)"
+
+[[unlisted-file]]
+crates = ["moxcms", "pxfm"]
+paths = ["LICENSE-APACHE.md"]
+checksums = ["90bf2d659c43045111b65c733ab2a6d4cbcb422a098368c8c58a9ba3db4ed0c5"]
+reason = "選ばなかった Apache-2.0 の本文。付録 (Apache-2.0 を適用するときのひな形) に入れた著作権表示 (Copyright 2024 Radzivon Bartoshyk) の著作権者は、選んだ BSD-3-Clause の本文にも載っている"
+
+[[unlisted-file]]
+crates = ["muda", "tray-icon"]
+paths = ["LICENSE.spdx"]
+checksums = [
+    "6c1e5d0ccf5e8951401cb964036ae664d52fc8d1148173b53bc54fc534f5d404", # tray-icon
+    "b99f9d43803f2ac979c50949df630bd8eeaf2fcd1b9fdb9093710d70f5dfb63d", # muda
+]
+reason = "ライセンスの本文ではなく、パッケージを説明する SPDX の記述子。著作権者 (The Tauri Programme in the Commons Conservancy) は選んだ MIT の本文に載っている"
+
+[[unlisted-file]]
+crates = ["rustybuzz"]
 paths = ["scripts/ms-use/COPYING"]
+checksums = ["c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"]
 reason = "表を作るスクリプトのデータで、ライブラリに入らない"
+
+[[unlisted-file]]
+crates = ["security-framework"]
+paths = ["THIRD_PARTY"]
+checksums = ["522fccc56dcbadbe90ab5524a17b8127cde3f951c30c17002641caf44959c22a"]
+reason = "doc コメントに転用した Apple の Security Framework のドキュメントの表示 (APSL 2.0)。文書だけで、コードは由来しないので実行ファイルに入らない (macOS のときだけの依存)"
+
+[[unlisted-file]]
+crates = ["typenum"]
+paths = ["LICENSE"]
+checksums = ["db11fec9946737df39ca3898d9cd8c10ec6f6c3a884a6802b0ad0b81b4e8f23a"]
+reason = "中身がライセンスの式 (MIT OR Apache-2.0) の 1 行だけ。選んだ MIT の本文 (LICENSE-MIT) が一覧に載る"
