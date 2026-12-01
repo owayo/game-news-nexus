@@ -1511,98 +1511,118 @@ fn reqwest_header_name_is_invalid(name: &str) -> bool {
 
 impl SourceConfig {
     /// CSS セレクタ以外の設定を検査する。CSS セレクタは `gnn-fetch` が検査する。
+    ///
+    /// ソースそのものの項目のあと、取得の段の順 (事前の取得 → 一覧 → 詳細 → 本文 → 同じとみなす URL) に
+    /// 検査する。事前の取得で取り出した変数は、後の段のテンプレートで使える。
     pub fn validate(&self) -> Vec<ConfigIssue> {
         let mut check = Checker { issues: Vec::new() };
+        check.metadata(self);
+        let vars = check.prepare(&self.prepare);
+        check.lists(&self.lists, &vars);
+        if let Some(detail) = &self.detail {
+            check.detail(detail, &self.lists, &vars);
+        }
+        check.body(&self.body);
+        check.url_identity("url_identity.images", &self.url_identity.images);
+        check.issues
+    }
+}
 
-        if self.schema != SCHEMA_VERSION {
-            check.push(
+impl Checker {
+    /// ソースそのものの項目 (書式の版・ID・名前・版の組・タイムゾーン・間隔・上限・URL)。
+    fn metadata(&mut self, source: &SourceConfig) {
+        if source.schema != SCHEMA_VERSION {
+            self.push(
                 "schema",
                 format!(
                     "このアプリが読める書式の版は {SCHEMA_VERSION} です (今は {})",
-                    self.schema
+                    source.schema
                 ),
             );
         }
-        if let Some(version) = &self.min_app_version
+        if let Some(version) = &source.min_app_version
             && !version
                 .split('.')
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
         {
-            check.push(
+            self.push(
                 "min_app_version",
                 "`26.12.0` のように数字と `.` で書いてください",
             );
         }
-        if !is_valid_id(&self.id) {
-            check.push(
+        if !is_valid_id(&source.id) {
+            self.push(
                 "id",
                 "英小文字・数字・`_`・`-` だけで 1〜64 文字にしてください",
             );
         }
-        if self.name.trim().is_empty() {
-            check.push("name", "名前を入れてください");
+        if source.name.trim().is_empty() {
+            self.push("name", "名前を入れてください");
         }
-        if let Some(general) = &self.general_edition {
-            if !self.adult {
-                check.push(
+        if let Some(general) = &source.general_edition {
+            if !source.adult {
+                self.push(
                     "general_edition",
                     "一般向けの版を書けるのは、成人向けのソース (`adult: true`) だけです",
                 );
             }
             if !is_valid_id(general) {
-                check.push(
+                self.push(
                     "general_edition",
                     "一般向けの版のソースの ID (英小文字・数字・`_`・`-`) を書いてください",
                 );
-            } else if *general == self.id {
-                check.push(
+            } else if *general == source.id {
+                self.push(
                     "general_edition",
                     "自分とは別の、一般向けの版のソースの ID を書いてください",
                 );
             }
         }
-        if self.inherit_articles && self.general_edition.is_none() {
-            check.push(
+        if source.inherit_articles && source.general_edition.is_none() {
+            self.push(
                 "inherit_articles",
                 "記事を引き継げるのは、一般向けの版 (general_edition) を書いた成人向けのソースだけです",
             );
         }
         for (field, tz) in [
-            ("timezone", &self.timezone),
-            ("schedule.timezone", &self.schedule.timezone),
-            ("schedule.server_timezone", &self.schedule.server_timezone),
+            ("timezone", &source.timezone),
+            ("schedule.timezone", &source.schedule.timezone),
+            ("schedule.server_timezone", &source.schedule.server_timezone),
         ] {
             if let Some(tz) = tz
                 && tz.parse::<chrono_tz::Tz>().is_err()
             {
-                check.push(field, format!("タイムゾーン `{tz}` を解釈できません"));
+                self.push(field, format!("タイムゾーン `{tz}` を解釈できません"));
             }
         }
-        if self.interval_minutes == Some(0) {
-            check.push("interval_minutes", "1 分以上にしてください");
+        if source.interval_minutes == Some(0) {
+            self.push("interval_minutes", "1 分以上にしてください");
         }
-        if self.max_items == Some(0) {
-            check.push("max_items", "1 件以上にしてください");
+        if source.max_items == Some(0) {
+            self.push("max_items", "1 件以上にしてください");
         }
-        for (field, value) in [("homepage", &self.homepage), ("icon", &self.icon)] {
+        for (field, value) in [("homepage", &source.homepage), ("icon", &source.icon)] {
             if let Some(value) = value
                 && !url::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
             {
-                check.push(
+                self.push(
                     field,
                     format!("http か https の URL にしてください: {value}"),
                 );
             }
         }
+    }
 
-        // 1. 事前の取得。先に取り出した変数だけを使える。
-        if self.prepare.len() > MAX_PREPARE {
-            check.push("prepare", format!("事前の取得は {MAX_PREPARE} 個までです"));
+    /// 事前の取得。先に取り出した変数だけを使える。取り出した変数の名前を、取り出した順に返す
+    /// (誤りを報告した名前も含める。含めないと、後の段でその変数を使うたびに誤りが重なる)。
+    fn prepare<'a>(&mut self, steps: &'a [PrepareStep]) -> Vec<&'a str> {
+        if steps.len() > MAX_PREPARE {
+            self.push("prepare", format!("事前の取得は {MAX_PREPARE} 個までです"));
         }
-        let mut vars: Vec<&str> = Vec::new();
-        for (index, step) in self.prepare.iter().enumerate() {
+        let mut vars: Vec<&'a str> = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
             let prefix = format!("prepare[{index}]");
-            check.request(
+            self.request(
                 &format!("{prefix}.request"),
                 &step.request,
                 Allow {
@@ -1611,7 +1631,7 @@ impl SourceConfig {
                 },
             );
             if step.bind.is_empty() {
-                check.push(
+                self.push(
                     format!("{prefix}.bind"),
                     "取り出す値を 1 つ以上書いてください",
                 );
@@ -1620,37 +1640,37 @@ impl SourceConfig {
             for (name, value) in &step.bind {
                 let field = format!("{prefix}.bind.{name}");
                 if !is_valid_var_name(name) {
-                    check.push(&field, "変数名は英数字と `_` で書いてください");
+                    self.push(&field, "変数名は英数字と `_` で書いてください");
                 }
                 if vars.contains(&name.as_str()) {
-                    check.push(&field, format!("変数 `{name}` はもう取り出しています"));
+                    self.push(&field, format!("変数 `{name}` はもう取り出しています"));
                 }
                 let spec = value.spec(step.kind);
                 match step.kind {
                     DocumentKind::Json => match &spec.pointer {
-                        Some(pointer) => check.pointer(&format!("{field}.pointer"), pointer),
-                        None => check.push(&field, "JSON の応答では pointer を書いてください"),
+                        Some(pointer) => self.pointer(&format!("{field}.pointer"), pointer),
+                        None => self.push(&field, "JSON の応答では pointer を書いてください"),
                     },
                     DocumentKind::Html => {
                         if spec.selector.is_none() {
-                            check.push(&field, "HTML の応答では selector を書いてください");
+                            self.push(&field, "HTML の応答では selector を書いてください");
                         }
                     }
                     DocumentKind::Text => {
                         if spec.regex.is_none() {
-                            check.push(&field, "テキストの応答では regex を書いてください");
+                            self.push(&field, "テキストの応答では regex を書いてください");
                         }
                     }
                 }
                 if let Some(pattern) = &spec.regex {
                     match regex::Regex::new(pattern) {
-                        Ok(regex) if regex.captures_len() < 2 => check.push(
+                        Ok(regex) if regex.captures_len() < 2 => self.push(
                             format!("{field}.regex"),
                             "値にする部分を括弧で囲んでください",
                         ),
                         Ok(_) => {}
                         Err(err) => {
-                            check.push(format!("{field}.regex"), format!("正規表現の誤り: {err}"))
+                            self.push(format!("{field}.regex"), format!("正規表現の誤り: {err}"))
                         }
                     }
                 }
@@ -1658,22 +1678,25 @@ impl SourceConfig {
             }
             vars.extend(bound);
         }
+        vars
+    }
 
-        // 2. 一覧。
-        if self.lists.is_empty() {
-            check.push("lists", "一覧を 1 つ以上書いてください");
+    /// 一覧。
+    fn lists(&mut self, lists: &[ListSpec], vars: &[&str]) {
+        if lists.is_empty() {
+            self.push("lists", "一覧を 1 つ以上書いてください");
         }
-        if self.lists.len() > MAX_LISTS {
-            check.push("lists", format!("一覧は {MAX_LISTS} 個までです"));
+        if lists.len() > MAX_LISTS {
+            self.push("lists", format!("一覧は {MAX_LISTS} 個までです"));
         }
-        for (index, list) in self.lists.iter().enumerate() {
+        for (index, list) in lists.iter().enumerate() {
             let prefix = format!("lists[{index}]");
             let page = matches!(list.pages(), Some(PagesSpec::Page(_)));
-            check.request(
+            self.request(
                 &format!("{prefix}.request"),
                 list.request(),
                 Allow {
-                    vars: &vars,
+                    vars,
                     page,
                     ..Allow::default()
                 },
@@ -1681,87 +1704,85 @@ impl SourceConfig {
             match list {
                 ListSpec::Feed(_) => {}
                 ListSpec::Json(list) => {
-                    check.pointer(&format!("{prefix}.items"), &list.items);
-                    check.json_fields(&format!("{prefix}.fields"), &list.fields, &vars);
-                    check.conditions(&format!("{prefix}.filter"), &list.filter);
+                    self.pointer(&format!("{prefix}.items"), &list.items);
+                    self.json_fields(&format!("{prefix}.fields"), &list.fields, vars);
+                    self.conditions(&format!("{prefix}.filter"), &list.filter);
                 }
                 ListSpec::Html(list) => {
                     if list.items.trim().is_empty() {
-                        check.push(
+                        self.push(
                             format!("{prefix}.items"),
                             "記事の要素を表す CSS セレクタを入れてください",
                         );
                     }
-                    check.html_fields(&format!("{prefix}.fields"), &list.fields, &vars);
+                    self.html_fields(&format!("{prefix}.fields"), &list.fields, vars);
                 }
                 ListSpec::HtmlJson(list) => {
                     if list.selector.trim().is_empty() {
-                        check.push(
+                        self.push(
                             format!("{prefix}.selector"),
                             "JSON を持つ要素の CSS セレクタを入れてください",
                         );
                     }
-                    check.pointer(&format!("{prefix}.items"), &list.items);
-                    check.json_fields(&format!("{prefix}.fields"), &list.fields, &vars);
-                    check.conditions(&format!("{prefix}.filter"), &list.filter);
+                    self.pointer(&format!("{prefix}.items"), &list.items);
+                    self.json_fields(&format!("{prefix}.fields"), &list.fields, vars);
+                    self.conditions(&format!("{prefix}.filter"), &list.filter);
                 }
             }
-            check.pages(&prefix, list);
+            self.pages(&prefix, list);
         }
+    }
 
-        // 4. 詳細。JSON の一覧だけなら `{{/pointer}}` を使える。
-        if let Some(detail) = &self.detail {
-            let pointer = !self.lists.is_empty()
-                && self.lists.iter().all(|list| list.kind().has_json_items());
-            if let Some(request) = detail.request() {
-                check.request(
-                    "detail.request",
-                    request,
-                    Allow {
-                        vars: &vars,
-                        item: true,
-                        pointer,
-                        ..Allow::default()
-                    },
-                );
+    /// 詳細。一覧がどれも JSON の記事を持つときだけ、リクエストに `{{/pointer}}` を使える。
+    fn detail(&mut self, detail: &DetailSpec, lists: &[ListSpec], vars: &[&str]) {
+        let pointer = !lists.is_empty() && lists.iter().all(|list| list.kind().has_json_items());
+        if let Some(request) = detail.request() {
+            self.request(
+                "detail.request",
+                request,
+                Allow {
+                    vars,
+                    item: true,
+                    pointer,
+                    ..Allow::default()
+                },
+            );
+        }
+        match detail {
+            DetailSpec::Html(detail) => {
+                self.html_fields("detail.fields", &detail.fields, vars);
             }
-            match detail {
-                DetailSpec::Html(detail) => {
-                    check.html_fields("detail.fields", &detail.fields, &vars);
+            DetailSpec::Json(detail) => {
+                self.json_fields("detail.fields", &detail.fields, vars);
+            }
+            DetailSpec::HtmlJson(detail) => {
+                if detail.selector.trim().is_empty() {
+                    self.push(
+                        "detail.selector",
+                        "JSON を持つ要素の CSS セレクタを入れてください",
+                    );
                 }
-                DetailSpec::Json(detail) => {
-                    check.json_fields("detail.fields", &detail.fields, &vars);
-                }
-                DetailSpec::HtmlJson(detail) => {
-                    if detail.selector.trim().is_empty() {
-                        check.push(
-                            "detail.selector",
-                            "JSON を持つ要素の CSS セレクタを入れてください",
-                        );
-                    }
-                    check.pointer("detail.item", &detail.item);
-                    check.json_fields("detail.fields", &detail.fields, &vars);
-                }
+                self.pointer("detail.item", &detail.item);
+                self.json_fields("detail.fields", &detail.fields, vars);
             }
         }
+    }
 
-        // 5. 本文。
-        for (index, rule) in self.body.replace.iter().enumerate() {
+    /// 本文の整え方。
+    fn body(&mut self, body: &BodySpec) {
+        for (index, rule) in body.replace.iter().enumerate() {
             if let Err(err) = regex::Regex::new(&rule.pattern) {
-                check.push(
+                self.push(
                     format!("body.replace[{index}].pattern"),
                     format!("正規表現の誤り: {err}"),
                 );
             }
         }
-        if let Some(base) = &self.body.base_url
+        if let Some(base) = &body.base_url
             && url::Url::parse(base).is_err()
         {
-            check.push("body.base_url", format!("URL `{base}` を解釈できません"));
+            self.push("body.base_url", format!("URL `{base}` を解釈できません"));
         }
-
-        check.url_identity("url_identity.images", &self.url_identity.images);
-        check.issues
     }
 }
 

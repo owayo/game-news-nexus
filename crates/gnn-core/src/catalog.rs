@@ -498,26 +498,6 @@ impl Catalog {
             .map_or(id, |group| group.name.as_str())
     }
 
-    pub fn group(&self, id: &str) -> Option<&CatalogGroup> {
-        self.groups.iter().find(|group| group.id == id)
-    }
-
-    /// グループの ID を `groups.yaml` の順に。`groups.yaml` にないグループは後ろに付ける。
-    pub fn group_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.groups.iter().map(|group| group.id.clone()).collect();
-        let used = self
-            .entries
-            .iter()
-            .map(|entry| &entry.group)
-            .chain(self.unavailable.iter().map(|entry| &entry.group));
-        for group in used {
-            if !ids.contains(group) {
-                ids.push(group.clone());
-            }
-        }
-        ids
-    }
-
     /// 初めて起動したときの購読。`default: true` のグループのソースを on にする。
     pub fn default_subscriptions(&self) -> Subscriptions {
         let mut subscriptions = Subscriptions::default();

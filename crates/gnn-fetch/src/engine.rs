@@ -396,110 +396,33 @@ impl Engine {
         }
         warnings.extend(list_errors);
 
-        // 3. 記事を見分け、重複を除く。同じ記事は先の一覧の値を使う。
-        let mut seen = HashSet::new();
-        let mut candidates = Vec::new();
-        let total = items.len();
-        let mut unidentified = 0;
-        for (mut item, base) in items {
-            item.url = item.url.as_deref().and_then(|url| resolve(url, &base));
-            item.image = item
-                .image
-                .as_deref()
-                .and_then(|image| resolve(&decode_entities(image), &base));
-            let Some(external_id) = external_id(&item) else {
-                unidentified += 1;
-                continue;
-            };
-            if !seen.insert(external_id.clone()) {
-                continue;
-            }
-            candidates.push((external_id, item, base));
-        }
-        if total > 0 && candidates.is_empty() {
-            bail!(
-                "一覧の {total} 件のどれからも ID・URL・タイトルを読めません (ページの構造が変わった可能性があります)"
-            );
-        }
+        // 3. 記事を見分けて重複を除き、一覧にない取り直す記事を補ってから、今回読む記事を選ぶ。
+        let Merged {
+            candidates,
+            listed_ids,
+            total,
+            unidentified,
+            mut recheck_misses,
+        } = merge_candidates(items, input)?;
         if unidentified > 0 {
             warnings.push(format!(
                 "一覧の {unidentified} 件から ID・URL・タイトルを読めませんでした"
             ));
         }
-        let listed = candidates.len();
-        let listed_ids: Vec<String> = candidates.iter().map(|(id, _, _)| id.clone()).collect();
-
-        // 取り直す記事のうち、一覧に見つからなかったもの (ページ送りの外・一覧から外れた記事) は、保存済みの
-        // 値 (URL・題名など) から詳細を取る。一覧そのものを置き換えるソースでは行わない (一覧にない記事を
-        // 残してしまうため)。詳細を取れなくても (消えた記事など)、ソースの失敗には数えない。
-        let mut revisits: HashSet<String> = HashSet::new();
-        let mut recheck_misses: HashMap<String, RecheckMiss> = HashMap::new();
-        let mut unseen: Vec<&String> = input
-            .recheck_ids
+        let listed = listed_ids.len();
+        let revisits = candidates
             .iter()
-            .filter(|id| !seen.contains(id.as_str()))
-            .collect();
-        unseen.sort();
-        if !unseen.is_empty() {
-            let revisit = source.detail.is_some();
-            for external_id in unseen {
-                let stored = input
-                    .known
-                    .get(external_id)
-                    .filter(|_| revisit)
-                    .and_then(|known| {
-                        let base = Url::parse(known.url.as_deref()?).ok()?;
-                        Some((known, base))
-                    });
-                let Some((known, base)) = stored else {
-                    recheck_misses.insert(external_id.clone(), RecheckMiss::NotFound);
-                    continue;
-                };
-                candidates.push((
-                    external_id.clone(),
-                    ListItem::from_known(external_id, known),
-                    base,
-                ));
-                revisits.insert(external_id.clone());
-            }
-            if !revisits.is_empty() {
-                trace.push(
-                    Stage::Merge,
-                    "一覧にない取り直す記事",
-                    format!("{} 件は保存済みの URL から詳細を取る", revisits.len()),
-                    true,
-                );
-            }
+            .filter(|candidate| candidate.revisit)
+            .count();
+        if revisits > 0 {
+            trace.push(
+                Stage::Merge,
+                "一覧にない取り直す記事",
+                format!("{revisits} 件は保存済みの URL から詳細を取る"),
+                true,
+            );
         }
-
-        let limit = input
-            .limit
-            .or(source.max_items)
-            .unwrap_or(DEFAULT_MAX_ITEMS);
-        // 上限は、新しい・変わった記事だけで数える。保存済みの値を使うだけの記事で枠を使うと、後の一覧の
-        // 新着がいつまでも取り込めなくなるため。呼び出し側が指示した取り直す記事 (`recheck_ids`) は、上限にも
-        // 取得する期間にもよらず読む (新着が上限を使い切ると、取り直せなくなるため)。
-        let mut needing_work = 0;
-        let candidates: Vec<_> = candidates
-            .into_iter()
-            .filter(|(external_id, item, _)| {
-                input.recheck_ids.contains(external_id) || !is_too_old(item.published, cutoff)
-            })
-            .filter(|(external_id, item, _)| {
-                if input.limit.is_none() && input.recheck_ids.contains(external_id) {
-                    return true;
-                }
-                let reuse = input.limit.is_none()
-                    && input.known.get(external_id).is_some_and(|known| {
-                        !needs_work(source, input, external_id, item, known, &signing)
-                    });
-                if reuse {
-                    return true;
-                }
-                needing_work += 1;
-                needing_work <= limit
-            })
-            .collect();
+        let candidates = select_candidates(candidates, input, cutoff, &signing);
         trace.push(
             Stage::Merge,
             "記事の候補",
@@ -517,15 +440,20 @@ impl Engine {
         };
         let kinds: Vec<(String, bool)> = candidates
             .iter()
-            .map(|(external_id, _, _)| (external_id.clone(), revisits.contains(external_id)))
+            .map(|candidate| (candidate.external_id.clone(), candidate.revisit))
             .collect();
         let results: Vec<Result<(Option<EntryDraft>, bool)>> =
-            futures::stream::iter(candidates.into_iter().map(|(external_id, item, base)| {
+            futures::stream::iter(candidates.into_iter().map(|candidate| {
+                let Candidate {
+                    external_id,
+                    item,
+                    base,
+                    revisit,
+                } = candidate;
                 let vars = &vars;
                 let body = &body;
                 let signing = &signing;
                 let detail_fields = detail_fields.as_ref();
-                let revisit = revisits.contains(&external_id);
                 async move {
                     self.build_draft(
                         input,
@@ -1071,6 +999,157 @@ fn needs_work(
         .or(known.published)
         .map_or(known.first_seen_at, |published| published.at);
     input.now - reference < input.recheck
+}
+
+/// 一覧を統合したあとの記事の候補。
+struct Candidate {
+    external_id: String,
+    item: ListItem,
+    /// 記事を読んだページの URL (相対 URL の基準)。
+    base: Url,
+    /// 一覧に見つからず、保存済みの値から補った取り直す記事 ([`ListItem::from_known`])。
+    revisit: bool,
+}
+
+/// 一覧を統合した結果 ([`merge_candidates`])。
+struct Merged {
+    /// 一覧の記事 (重複を除いて一覧の宣言順) のあとに、一覧にない取り直す記事 (外部 ID の順)。
+    candidates: Vec<Candidate>,
+    /// 一覧で見つけた記事の ID (重複を除く)。一覧にない取り直す記事は含まない。
+    listed_ids: Vec<String>,
+    /// 一覧の記事の数 (重複を含む)。
+    total: usize,
+    /// ID・URL・タイトルのどれも読めなかった一覧の記事の数。
+    unidentified: usize,
+    /// 一覧になく、保存済みの値からも詳細を取れない取り直す記事。
+    recheck_misses: HashMap<String, RecheckMiss>,
+}
+
+/// 一覧の記事の URL と画像を絶対 URL にして見分け、重複を除く (同じ記事は先の一覧の値を使う)。
+/// 一覧に記事があるのにどれも見分けられなければ、ページの構造が変わったとみなして誤りにする。
+///
+/// 取り直す記事 (`recheck_ids`) のうち一覧に見つからなかったもの (ページ送りの外・一覧から外れた記事) は、
+/// 保存済みの値 (URL・題名など) から詳細を取る候補にする。一覧そのものを置き換えるソース (詳細のない
+/// ソース) では補わない (一覧にない記事を残してしまうため)。詳細を取れなくても (消えた記事など)、ソースの
+/// 失敗には数えない。
+fn merge_candidates(items: Vec<(ListItem, Url)>, input: &RunInput<'_>) -> Result<Merged> {
+    let total = items.len();
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut unidentified = 0;
+    for (mut item, base) in items {
+        item.url = item.url.as_deref().and_then(|url| resolve(url, &base));
+        item.image = item
+            .image
+            .as_deref()
+            .and_then(|image| resolve(&decode_entities(image), &base));
+        let Some(external_id) = external_id(&item) else {
+            unidentified += 1;
+            continue;
+        };
+        if !seen.insert(external_id.clone()) {
+            continue;
+        }
+        candidates.push(Candidate {
+            external_id,
+            item,
+            base,
+            revisit: false,
+        });
+    }
+    if total > 0 && candidates.is_empty() {
+        bail!(
+            "一覧の {total} 件のどれからも ID・URL・タイトルを読めません (ページの構造が変わった可能性があります)"
+        );
+    }
+    let listed_ids: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.external_id.clone())
+        .collect();
+
+    let revisit = input.source.detail.is_some();
+    let mut recheck_misses = HashMap::new();
+    let mut unseen: Vec<&String> = input
+        .recheck_ids
+        .iter()
+        .filter(|id| !seen.contains(id.as_str()))
+        .collect();
+    unseen.sort();
+    for external_id in unseen {
+        let stored = input
+            .known
+            .get(external_id)
+            .filter(|_| revisit)
+            .and_then(|known| {
+                let base = Url::parse(known.url.as_deref()?).ok()?;
+                Some((known, base))
+            });
+        let Some((known, base)) = stored else {
+            recheck_misses.insert(external_id.clone(), RecheckMiss::NotFound);
+            continue;
+        };
+        candidates.push(Candidate {
+            external_id: external_id.clone(),
+            item: ListItem::from_known(external_id, known),
+            base,
+            revisit: true,
+        });
+    }
+    Ok(Merged {
+        candidates,
+        listed_ids,
+        total,
+        unidentified,
+        recheck_misses,
+    })
+}
+
+/// 今回読む候補を、取得する期間 (`cutoff`) と記事数の上限で選ぶ。候補の順は変えない。
+///
+/// 上限は新しい・変わった記事だけで数える。保存済みの値を使うだけの記事で枠を使うと、後の一覧の新着が
+/// いつまでも取り込めなくなるため。呼び出し側が指示した取り直す記事 (`recheck_ids`) は、期間によらず読み、
+/// 上限にも数えない (新着が上限を使い切ると、取り直せなくなるため)。テスト取得の上限 ([`RunInput::limit`])
+/// では、取り直す記事 (期間によらず読む) も保存済みの値を使う記事も枠を使い、読む記事の数をそのまま絞る。
+fn select_candidates(
+    candidates: Vec<Candidate>,
+    input: &RunInput<'_>,
+    cutoff: Option<DateTime<Utc>>,
+    signing: &Signing,
+) -> Vec<Candidate> {
+    let limit = input
+        .limit
+        .or(input.source.max_items)
+        .unwrap_or(DEFAULT_MAX_ITEMS);
+    let mut needing_work = 0;
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            input.recheck_ids.contains(&candidate.external_id)
+                || !is_too_old(candidate.item.published, cutoff)
+        })
+        .filter(|candidate| {
+            let external_id = &candidate.external_id;
+            if input.limit.is_none() && input.recheck_ids.contains(external_id) {
+                return true;
+            }
+            let reuse = input.limit.is_none()
+                && input.known.get(external_id).is_some_and(|known| {
+                    !needs_work(
+                        input.source,
+                        input,
+                        external_id,
+                        &candidate.item,
+                        known,
+                        signing,
+                    )
+                });
+            if reuse {
+                return true;
+            }
+            needing_work += 1;
+            needing_work <= limit
+        })
+        .collect()
 }
 
 fn detail_from_json(item: ListItem) -> DetailValues {
@@ -2682,6 +2761,245 @@ max_items: 1
         assert_eq!(
             body.finish(Some("お知らせ<告知>\nbanner.jpg\n本文".into()), None, &base),
             r#"お知らせ&lt;告知&gt;<br><img src="https://example.com/news/banner.jpg">本文"#
+        );
+    }
+
+    // ---- 候補の統合と選別 (通信しない) ----
+
+    const FEED_LIST: &str =
+        "lists:\n  - kind: feed\n    request:\n      url: 'https://example.com/feed'\n";
+
+    /// `https://example.com/news/` のページで読んだ一覧の記事。
+    fn listed_item(
+        id: Option<&str>,
+        url: &str,
+        published: Option<DateTime<Utc>>,
+    ) -> (ListItem, Url) {
+        (
+            ListItem {
+                id: id.map(str::to_string),
+                title: Some(format!("記事 {url}")),
+                url: Some(url.to_string()),
+                published: published.map(Published::datetime),
+                ..ListItem::default()
+            },
+            Url::parse("https://example.com/news/").unwrap(),
+        )
+    }
+
+    fn candidate_ids(candidates: &[Candidate]) -> Vec<&str> {
+        candidates
+            .iter()
+            .map(|candidate| candidate.external_id.as_str())
+            .collect()
+    }
+
+    fn stored_item(url: Option<&str>) -> KnownItem {
+        KnownItem {
+            list_signature: String::new(),
+            first_seen_at: now() - Duration::days(90),
+            has_body: true,
+            title: "保存済みの記事".into(),
+            url: url.map(str::to_string),
+            image_url: None,
+            note: None,
+            published: Some(Published::datetime(now() - Duration::days(90))),
+        }
+    }
+
+    #[test]
+    fn merging_resolves_urls_keeps_the_first_duplicate_and_counts_unidentified_items() {
+        let config = source(FEED_LIST, "");
+        let known = HashMap::new();
+        let page = Url::parse("https://example.com/news/").unwrap();
+        let merged = merge_candidates(
+            vec![
+                listed_item(None, "a", None),
+                // 相対 URL を解決すると先の記事と同じになる記事は、後のものを捨てる。
+                listed_item(None, "/news/a", None),
+                listed_item(Some("b"), "b", None),
+                (ListItem::default(), page.clone()),
+            ],
+            &input(&config, &known),
+        )
+        .unwrap();
+        assert_eq!(merged.total, 4);
+        assert_eq!(merged.unidentified, 1);
+        assert_eq!(merged.listed_ids, ["https://example.com/news/a", "b"]);
+        assert_eq!(
+            candidate_ids(&merged.candidates),
+            ["https://example.com/news/a", "b"]
+        );
+        assert_eq!(
+            merged.candidates[0].item.title.as_deref(),
+            Some("記事 a"),
+            "同じ記事は先の値を使う"
+        );
+        assert_eq!(
+            merged.candidates[1].item.url.as_deref(),
+            Some("https://example.com/news/b")
+        );
+        assert!(merged.candidates.iter().all(|candidate| !candidate.revisit));
+        assert!(merged.recheck_misses.is_empty());
+
+        // 一覧が空なのは正常。記事があるのにどれも見分けられなければ誤り。
+        let empty = merge_candidates(Vec::new(), &input(&config, &known)).unwrap();
+        assert_eq!((empty.total, empty.candidates.len()), (0, 0));
+        let err = merge_candidates(vec![(ListItem::default(), page)], &input(&config, &known))
+            .err()
+            .expect("見分けられない一覧は誤り");
+        assert!(format!("{err:#}").contains("ページの構造"), "{err:#}");
+    }
+
+    #[test]
+    fn merging_adds_rechecks_missing_from_the_list_only_when_details_can_be_fetched() {
+        let known = HashMap::from([
+            (
+                "listed".to_string(),
+                stored_item(Some("https://example.com/n/listed")),
+            ),
+            (
+                "z-old".to_string(),
+                stored_item(Some("https://example.com/n/z")),
+            ),
+            (
+                "a-old".to_string(),
+                stored_item(Some("https://example.com/n/a")),
+            ),
+            ("no-url".to_string(), stored_item(None)),
+            ("bad-url".to_string(), stored_item(Some("記事"))),
+        ]);
+        let recheck_ids: HashSet<String> =
+            ["listed", "z-old", "a-old", "no-url", "bad-url", "unknown"]
+                .map(str::to_string)
+                .into();
+        let items = || vec![listed_item(Some("listed"), "listed", None)];
+
+        let with_detail = source(&format!("{FEED_LIST}detail:\n  kind: html\n"), "");
+        let merged = merge_candidates(
+            items(),
+            &RunInput {
+                recheck_ids: recheck_ids.clone(),
+                ..input(&with_detail, &known)
+            },
+        )
+        .unwrap();
+        // 一覧にない取り直す記事は、一覧の記事のあとに外部 ID の順で足す。一覧で見つけた記事には数えない。
+        assert_eq!(
+            candidate_ids(&merged.candidates),
+            ["listed", "a-old", "z-old"]
+        );
+        assert_eq!(merged.listed_ids, ["listed"]);
+        let revisits: Vec<bool> = merged
+            .candidates
+            .iter()
+            .map(|candidate| candidate.revisit)
+            .collect();
+        assert_eq!(revisits, [false, true, true]);
+        let revisit = &merged.candidates[1];
+        assert_eq!(revisit.base.as_str(), "https://example.com/n/a");
+        assert_eq!(revisit.item.title.as_deref(), Some("保存済みの記事"));
+        // 保存済みの値がない・詳細を取る URL を解釈できない記事は、見つからないとして返す。
+        let mut misses: Vec<&str> = merged.recheck_misses.keys().map(String::as_str).collect();
+        misses.sort_unstable();
+        assert_eq!(misses, ["bad-url", "no-url", "unknown"]);
+        assert!(
+            merged
+                .recheck_misses
+                .values()
+                .all(|miss| *miss == RecheckMiss::NotFound)
+        );
+
+        // 詳細のない (一覧そのものを置き換える) ソースでは、一覧にない記事を補わない。
+        let without_detail = source(FEED_LIST, "");
+        let merged = merge_candidates(
+            items(),
+            &RunInput {
+                recheck_ids,
+                ..input(&without_detail, &known)
+            },
+        )
+        .unwrap();
+        assert_eq!(candidate_ids(&merged.candidates), ["listed"]);
+        assert_eq!(merged.recheck_misses.len(), 5);
+    }
+
+    #[test]
+    fn selection_counts_only_new_or_changed_items_against_the_limit() {
+        let config = source(
+            &format!("max_items: 1\n{FEED_LIST}detail:\n  kind: html\n"),
+            "",
+        );
+        let signing = Signing::of(&config);
+        let recent = Some(now() - Duration::hours(30));
+        let old = Some(now() - Duration::days(90));
+        let page = Url::parse("https://example.com/news/").unwrap();
+        let candidate = |id: &str, published: Option<DateTime<Utc>>| {
+            let (mut item, base) = listed_item(Some(id), id, published);
+            item.url = resolve(id, &page);
+            Candidate {
+                external_id: id.to_string(),
+                item,
+                base,
+                revisit: false,
+            }
+        };
+        // 変わっていない保存済みの記事 (一覧の署名が同じで、本文もあり、投稿から 1 日以上たっている)。
+        let unchanged = candidate("unchanged", recent);
+        let known = HashMap::from([(
+            "unchanged".to_string(),
+            KnownItem {
+                list_signature: signing.item_signature(&unchanged.item),
+                ..stored_item(unchanged.item.url.as_deref())
+            },
+        )]);
+        let candidates = || {
+            vec![
+                candidate("new-1", recent),
+                candidate("new-2", recent),
+                candidate("unchanged", recent),
+                candidate("old", old),
+                candidate("recheck-old", old),
+            ]
+        };
+        let recheck_ids: HashSet<String> = HashSet::from(["recheck-old".to_string()]);
+        let cutoff = Some(now() - Duration::days(60));
+
+        // 新着が上限 (1 件) を使い切っても、変わっていない記事と取り直す記事 (期間の外でも) は読む。
+        let input_all = RunInput {
+            recheck_ids: recheck_ids.clone(),
+            ..input(&config, &known)
+        };
+        let selected = select_candidates(candidates(), &input_all, cutoff, &signing);
+        assert_eq!(
+            candidate_ids(&selected),
+            ["new-1", "unchanged", "recheck-old"]
+        );
+
+        // テスト取得の上限は、取り直す記事も変わっていない記事も数え、読む記事の数をそのまま絞る。
+        let limited = |limit| RunInput {
+            recheck_ids: recheck_ids.clone(),
+            limit: Some(limit),
+            ..input(&config, &known)
+        };
+        assert_eq!(
+            candidate_ids(&select_candidates(
+                candidates(),
+                &limited(1),
+                cutoff,
+                &signing
+            )),
+            ["new-1"]
+        );
+        assert_eq!(
+            candidate_ids(&select_candidates(
+                candidates(),
+                &limited(4),
+                cutoff,
+                &signing
+            )),
+            ["new-1", "new-2", "unchanged", "recheck-old"],
+            "期間の外の記事は上限によらず読まない (取り直す記事を除く)"
         );
     }
 }

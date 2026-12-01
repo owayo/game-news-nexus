@@ -925,17 +925,6 @@ pub fn window_text<Z: TimeZone>(window: &Window, now: DateTime<Utc>, tz: &Z) -> 
     Clock::new(now, tz).window(window)
 }
 
-/// 開始・終了の 1 つの値の表記。
-pub fn slot_text<Z: TimeZone>(slot: &Slot<TimeValue>, now: DateTime<Utc>, tz: &Z) -> String {
-    let clock = Clock::new(now, tz);
-    match Bound::of(slot) {
-        Bound::At { at, approximate } => clock.instant(at, approximate),
-        Bound::Day { date, .. } => clock.date(date),
-        Bound::Undecided => "未定".to_string(),
-        Bound::Unspecified => "記載なし".to_string(),
-    }
-}
-
 /// メンテナンスの対象の表記。書かれていなければ `None`。
 pub fn scope_text(scope: &Scope) -> Option<&str> {
     match scope {
