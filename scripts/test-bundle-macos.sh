@@ -71,6 +71,31 @@ for key in LSUIElement LSBackgroundOnly NSSupportsAutomaticTermination; do
     fi
 done
 
+# --app に .app でないフォルダ・ほかのアプリの .app・Info.plist のない .app を渡されても、消さずに止める
+keep="$work/keep"
+mkdir -p "$keep"
+printf '%s\n' keep >"$keep/file"
+other="$work/Other.app"
+mkdir -p "$other/Contents"
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.other</string></dict></plist>' \
+    >"$other/Contents/Info.plist"
+plain="$work/plain.app"
+mkdir -p "$plain"
+printf '%s\n' keep >"$plain/file"
+for destination in "$keep" "$other" "$plain"; do
+    if CODESIGN_IDENTITY=- bash scripts/bundle-macos.sh --binary "$work/bin/game-news-nexus" --app "$destination" >/dev/null 2>&1; then
+        fail "--app $destination を置き換えてしまいました"
+    fi
+done
+[[ -f $keep/file && -f $plain/file ]] || fail '--app に渡したフォルダの中身が消えました'
+[[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$other/Contents/Info.plist") == com.example.other ]] ||
+    fail 'ほかのアプリの .app が置き換わりました'
+# 末尾に / を付けても、このアプリの .app は置き換える
+CODESIGN_IDENTITY=- bash scripts/bundle-macos.sh --binary "$work/bin/game-news-nexus" --app "$app/" >/dev/null
+[[ $(plist_get CFBundleIdentifier) == "$bundle_id" ]] || fail '末尾に / を付けた --app で .app を置き換えられません'
+
 # Info.plist を埋め込んだ実行ファイル (-sectcreate __TEXT __info_plist) は断る
 mkdir -p "$work/embedded"
 cp packaging/macos/Info.plist "$work/embedded.plist"

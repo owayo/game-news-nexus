@@ -5,7 +5,8 @@
 #                                 [--dmg] [--out-dir <フォルダ>]
 #   --target   cargo build --release --target <ターゲット> の出力 (<target>/<ターゲット>/release) を使う
 #   --binary   使う実行ファイルを直接指定する。既定は <target>/release/game-news-nexus (mise run release の出力)
-#   --app      作る .app。既定は実行ファイルと同じフォルダの "Game News Nexus.app"
+#   --app      作る .app (名前は .app で終わる)。既定は実行ファイルと同じフォルダの "Game News Nexus.app"。
+#              既にあるものは、このアプリ (Info.plist の CFBundleIdentifier が同じ) の .app のときだけ置き換える
 #   --dmg      /Applications へのリンクを入れた DMG も作る
 #   --out-dir  DMG を置くフォルダ。既定は <target>/dist。名前は game-news-nexus-<版>-macos-arm64.dmg
 # <target> は cargo metadata の target_directory (CARGO_TARGET_DIR などで場所を変えていても追う)。
@@ -41,6 +42,34 @@ absolute() {
         /*) printf '%s\n' "$1" ;;
         *) printf '%s\n' "$start_dir/$1" ;;
     esac
+}
+
+plist_get() {
+    /usr/libexec/PlistBuddy -c "Print :$1" "$2"
+}
+
+plist_set() {
+    /usr/libexec/PlistBuddy -c "Set :$1 $2" "$3"
+}
+
+# 置き換える .app ($app) を確かめる。置き換えは古い .app を中身ごと消してから移すので、--app にほかの
+# フォルダやほかのアプリを渡されても消さずに止める。作り始める前と、消す直前に確かめる
+check_app_destination() {
+    case "$app" in
+        *.app) ;;
+        *) die "--app には名前が .app で終わるパスを指定してください: $app" ;;
+    esac
+    if [[ -L $app ]]; then
+        die "置き換える先がシンボリックリンクです: $app (消さずに止めます)"
+    fi
+    if [[ -e $app ]]; then
+        local existing_id=
+        if [[ -d $app && -f $app/Contents/Info.plist ]]; then
+            existing_id=$(plist_get CFBundleIdentifier "$app/Contents/Info.plist" 2>/dev/null || true)
+        fi
+        [[ $existing_id == "$bundle_id" ]] ||
+            die "置き換える先が、このアプリ ($bundle_id) の .app ではありません: $app (消さずに止めます。別のパスを --app に指定してください)"
+    fi
 }
 
 target=
@@ -84,6 +113,11 @@ fi
     die "実行ファイルがありません: $binary (先に mise run release か cargo build --release -p gnn-app を実行してください)"
 binary=$(cd -- "$(dirname -- "$binary")" && pwd)/$(basename -- "$binary")
 app=${app:-$(dirname -- "$binary")/$app_name.app}
+# 末尾の / は除く (Foo.app/ も Foo.app として扱う)
+while [[ $app == */ && $app != / ]]; do
+    app=${app%/}
+done
+check_app_destination
 
 version=$(awk -F '"' '
     /^\[/ { in_package = ($0 ~ /^\[workspace\.package\][[:space:]]*(#.*)?$/); next }
@@ -131,14 +165,6 @@ if [[ $identity == - ]]; then
 else
     printf '署名: %s\n' "$identity"
 fi
-
-plist_get() {
-    /usr/libexec/PlistBuddy -c "Print :$1" "$2"
-}
-
-plist_set() {
-    /usr/libexec/PlistBuddy -c "Set :$1 $2" "$3"
-}
 
 app_parent=$(dirname -- "$app")
 mkdir -p -- "$app_parent"
@@ -203,6 +229,7 @@ codesign --verify --strict --verbose=2 "$new_app"
 "$contents/MacOS/$binary_name" --help >/dev/null ||
     die "作ったアプリの実行ファイルを起動できません: $contents/MacOS/$binary_name"
 
+check_app_destination
 rm -rf -- "$app"
 mv -- "$new_app" "$app"
 printf 'アプリ: %s (版 %s、macOS %s 以降)\n' "$app" "$version" "$min_macos"
