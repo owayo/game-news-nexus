@@ -116,7 +116,10 @@ pub(crate) enum TimeRole {
 
 /// 名詞句の「時」の役割。
 pub(crate) fn time_role(text: &str) -> Option<TimeRole> {
-    let text = text.trim_end_matches(['(', ')', ' ', ':']);
+    // 項目名は見た目をそろえるために中に空白を入れることがある (`日 時：` `内 容：` `対 象：`)。
+    // 形態素から来る名詞句には空白がないので、取り除いても変わらない。
+    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let text = compact.trim_end_matches(['(', ')', ' ', ':']);
     if text.ends_with("対象") || text.ends_with("条件") {
         return Some(TimeRole::Eligibility);
     }
@@ -212,6 +215,11 @@ pub(crate) fn reference_of(text: &str) -> Option<Reference> {
     let text = text.trim_end();
     if is_change_label(text) {
         // `変更前` `延長後` は前後の参照ではなく、変更の前後の値の項目名。
+        return None;
+    }
+    if time_role(text).is_some() {
+        // `日時` `日 時` `期間` は時の項目名。末尾の `時` を「メンテナンス時」のような参照と
+        // 取り違えない (`開始時` `終了時` は時の項目名ではないので、今までどおり参照のまま)。
         return None;
     }
     const AFTER: &[&str] = &[
@@ -424,6 +432,18 @@ mod tests {
     fn reads_roles_and_kinds() {
         assert_eq!(time_role("メンテナンス終了時間"), Some(TimeRole::End));
         assert_eq!(time_role("メンテナンス実施日時"), Some(TimeRole::Window));
+        // 項目名は見た目をそろえるために中に空白を入れることがある。
+        assert_eq!(time_role("日 時"), Some(TimeRole::Window));
+        assert_eq!(time_role("期 間"), Some(TimeRole::Window));
+        assert_eq!(time_role("対 象"), Some(TimeRole::Eligibility));
+        assert_eq!(time_role("内 容"), None);
+        // 時の項目名は、末尾の `時` を参照と取り違えない。`開始時` `終了時` は参照のまま。
+        assert_eq!(reference_of("日 時"), None);
+        assert_eq!(reference_of("日時"), None);
+        assert_eq!(reference_of("期間"), None);
+        assert_eq!(reference_of("メンテナンス時"), Some(Reference::During));
+        assert_eq!(reference_of("開始時"), Some(Reference::During));
+        assert_eq!(reference_of("終了時"), Some(Reference::During));
         assert_eq!(time_role("アップデート開始日時"), Some(TimeRole::Start));
         assert_eq!(time_role("受取期限"), Some(TimeRole::Deadline));
         assert_eq!(time_role("補償対象"), Some(TimeRole::Eligibility));

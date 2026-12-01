@@ -624,6 +624,200 @@ fn case34_midnight_is_a_time() {
 }
 
 #[test]
+fn case36_time_only_line_takes_the_date_of_the_line_before() {
+    // 日付だけの行の次の時刻だけの行は、前の行の日付の時刻 (投稿日の時刻にしない)。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "▼メンテナンス日時\n11月12日(木)\n14:00～17:00",
+        context("2026-11-05 10:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-12 14:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-12 17:00"))
+    );
+    // 日付は前の行から補ったもの。
+    assert_eq!(
+        certainty(&maintenance.planned.start),
+        Some(Certainty::Inferred)
+    );
+    // 対象ごとの時刻の項目も、その前の行の日付の時刻。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "▼メンテナンス日時\n11月12日(木)\n・Android版：14:00～15:00\n・iOS版：16:00～17:00",
+        context("2026-11-05 10:00"),
+    );
+    assert_eq!(schedule.maintenance.len(), 2, "{}", describe(&schedule));
+    let android = &schedule.maintenance[0];
+    assert_eq!(android.scope, named("Android版"));
+    assert_eq!(
+        instant(&android.planned.start),
+        Some(jst("2026-11-12 14:00")),
+        "{}",
+        describe(&schedule)
+    );
+    let ios = &schedule.maintenance[1];
+    assert_eq!(ios.scope, named("iOS版"));
+    assert_eq!(instant(&ios.planned.start), Some(jst("2026-11-12 16:00")));
+    assert_eq!(instant(&ios.planned.end), Some(jst("2026-11-12 17:00")));
+    // 空行で分かれた時刻は、前の日付を受け継がない (基準の日のまま)。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "11月12日(木)にメンテナンスを予定しております。\n\n本日15:00頃より一部の機能に不具合が発生しております。",
+        context("2026-11-05 10:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        date(&maintenance.planned.start),
+        Some(ymd("2026-11-12")),
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn case40_a_maintenance_mentioned_only_as_a_boundary_is_not_a_plan() {
+    // ほかの予定の境目として参照しているだけのメンテナンス (時が書かれていない) から、予定を作らない。
+    let schedule = read_with(
+        "ランキング「シーズン2」の開始日が決まりました",
+        "シーズン2 開催期間\n2026年12月8日(火)14:00頃 ～ 次回アップデートに伴うメンテナンス開始まで",
+        context("2026-11-17 17:00"),
+    );
+    assert!(
+        schedule.maintenance.is_empty(),
+        "ありもしないメンテナンスを作っている: {}",
+        describe(&schedule)
+    );
+    // 期間の始まりは今までどおり読む。
+    let periods = periods(&schedule, PeriodKind::Event);
+    let period = periods
+        .first()
+        .unwrap_or_else(|| panic!("{}", describe(&schedule)));
+    assert_eq!(instant(&period.window.start), Some(jst("2026-12-08 14:00")));
+    // 時が書かれたメンテナンスの言及は、今までどおり予定にする。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "12月8日(火)14:00よりメンテナンスを実施いたします。",
+        context("2026-12-01 17:00"),
+    );
+    assert_eq!(
+        instant(&only(&schedule).planned.start),
+        Some(jst("2026-12-08 14:00"))
+    );
+}
+
+#[test]
+fn case41_possible_dates_are_not_plans() {
+    // 「実施の可能性のある日程」は確定していないので予定にせず、記録に残す。確定した日程だけを予定にする。
+    let schedule = read_with(
+        "セレモニーの予約ができない時間について",
+        "メンテナンス作業による影響をお知らせいたします。\n【 メンテナンス作業実施の可能性のある日程 】\n・2026年12月2日(水) 13:00より20:00までのいずれかの時間\n・2026年12月3日(木) 13:00より20:00までのいずれかの時間\n※上記内容は、確定情報ではないため、実施されない場合がございます。\n【 メンテナンス作業実施が確定した日程 】\n◯2026年12月1日(火) 15:00より19:00頃まで",
+        context("2026-12-01 13:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-12-01 15:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-12-01 19:00"))
+    );
+    assert!(
+        has_note(&schedule, "possible_schedule"),
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn case38_a_spaced_time_label_is_read() {
+    // 日本語のお知らせは、項目名の見た目をそろえるために中に空白を入れることがある (`日 時：`)。
+    // 項目名に対象の語 (`メンテナンス`) がなくても、題名がメンテナンスなら時間帯として読む。
+    let schedule = read_with(
+        "モグステーション メンテナンス作業のお知らせ(11/16)",
+        "下記日時におきまして、モグステーションのメンテナンス作業を実施いたします。\n記\n日 時：2026年11月16日(月) 14:00より15:00頃まで\n※終了予定時刻に関しては、状況により変更する場合があります。\n内 容：システムメンテナンス作業\n対 象：モグステーションをご利用のお客様",
+        context("2026-11-14 14:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-16 14:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-16 15:00"))
+    );
+    // 「頃まで」の終わりは推定として出す。
+    assert_eq!(
+        certainty(&maintenance.planned.end),
+        Some(Certainty::Inferred)
+    );
+    // 対象の項目 (`対 象：`) は時間帯ではないので読まない。
+    assert_eq!(maintenance.scope, Scope::Unknown);
+}
+
+#[test]
+fn case39_a_reference_to_maintenance_time_is_not_a_window() {
+    // 項目名でない `メンテナンス時` は、今までどおり前後の参照として扱う (時間帯にしない)。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "メンテナンス時には、11月16日(月) 14:00以降ログインできません。",
+        context("2026-11-14 14:00"),
+    );
+    assert!(
+        schedule
+            .maintenance
+            .iter()
+            .all(|maintenance| instant(&maintenance.planned.end).is_none()),
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn case37_end_without_a_year_far_from_the_start_is_not_resolved() {
+    // 終わりの月日が始まりより前のとき、翌年に送ると約 1 年のメンテナンスになる。年の推測が外れて
+    // いるので、終わりを決めない。
+    let schedule = read(
+        "メンテナンスのお知らせ",
+        "■メンテナンス日時\n11月12日(木)14:00～11月1日(日)17:00",
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-12 14:00"))
+    );
+    assert_eq!(maintenance.planned.end, Slot::Unspecified);
+    assert!(
+        has_note(&schedule, "far_inferred_end"),
+        "{}",
+        describe(&schedule)
+    );
+    // 年をまたぐ期間は、今までどおり翌年の終わりで読む。
+    let schedule = read(
+        "年末年始キャンペーンのお知らせ",
+        "12月25日(金)15:00～1月5日(火)14:59の期間、キャンペーンを開催いたします。",
+    );
+    let periods = periods(&schedule, PeriodKind::Campaign);
+    let period = periods
+        .first()
+        .unwrap_or_else(|| panic!("{}", describe(&schedule)));
+    assert_eq!(instant(&period.window.start), Some(jst("2026-12-25 15:00")));
+    assert_eq!(instant(&period.window.end), Some(jst("2027-01-05 14:59")));
+}
+
+#[test]
 fn case35_explicit_year_wins_over_wrong_weekday() {
     let schedule = read(
         "メンテナンスのお知らせ",

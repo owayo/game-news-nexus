@@ -349,11 +349,23 @@ impl Resolver {
                                 certainty,
                             },
                         };
+                        let span = (local.date - start.date).num_days();
                         if local.naive() < start.naive() {
                             self.note(
                                 "reversed_range",
                                 format!(
                                     "{}は終わりが始まりより前のため、終わりを決めていません",
+                                    quote(evidence)
+                                ),
+                                evidence,
+                            );
+                            None
+                        } else if certainty == Certainty::Inferred && span > MAX_INFERRED_END_SPAN {
+                            self.note(
+                                "far_inferred_end",
+                                format!(
+                                    "{}は終わりの年が書かれておらず、年を推測すると始まりから {span} 日先に\
+                                     なるため、終わりを決めていません",
                                     quote(evidence)
                                 ),
                                 evidence,
@@ -416,6 +428,13 @@ impl Resolver {
         })
     }
 }
+
+/// 年の書かれていない範囲の終わりを、始まりから何日先まで認めるか。
+///
+/// 年を推測して決めた終わりが始まりから離れすぎるときは、推測が外れている (`11月12日(木)14:00 ~
+/// 11月1日(日)17:00` のような書き誤り。翌年に送ると約 1 年のメンテナンスになる)。年をまたぐ期間
+/// (`12月25日 ~ 1月5日`・`11月1日 ~ 3月31日`) は収まるよう、半年までにする。
+const MAX_INFERRED_END_SPAN: i64 = 180;
 
 /// 年のない月日に年を付ける。基準の日に最も近い年 (範囲の終わりは始まり以後で最も近い年)。
 fn infer_year(

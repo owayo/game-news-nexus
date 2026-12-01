@@ -8,6 +8,15 @@
 //!
 //! 対象を書いていない節 (`終了は17:00を予定しております`) は、同じ段落の直前の対象、見出しの対象、
 //! 題名の対象の順に受け継ぐ。
+//!
+//! 変更を述べる節 (延長・変更・延期) の日時は、次のように読む。
+//! - 助詞でつないだ範囲に `に` `へ` (延長・延期は `まで` も) が続くもの (`17:00から19:00に延長`
+//!   `11月10日から11月12日に変更`) は、時間帯ではなく変更の前と後。
+//! - 対象の名詞の修飾に係る日時 (`17:00終了予定のメンテナンスを19:00まで延長` の 17:00) は、変更する前の
+//!   メンテナンスの時 (延長する前の終わり、日程を変える前の時間帯)。
+//!
+//! 日付のない時刻 (`14:00~17:00`) の日付は、同じ単位の直前の日付、なければ続けて書かれた前の単位
+//! (同じ見出しの値の行・日付の見出し・同じ段落の行) の日付、それもなければ基準の日 (`resolve`)。
 
 use std::ops::Range;
 
@@ -20,7 +29,7 @@ use crate::document::{self, Document, LineKind, Unit};
 use crate::lexicon::{self, Action, TimeRole};
 use crate::reading::{self, NounSense, Reading, ReadingRelation, TargetKind};
 use crate::resolve::{Local, Resolver};
-use crate::temporal::{self, RangeEnd, Temporal, TemporalKind, ZoneSpec};
+use crate::temporal::{self, Connector, RangeEnd, Temporal, TemporalKind, ZoneSpec};
 
 /// 開始・終了の値 (確定前)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,6 +58,19 @@ impl Slot {
             *self = other;
         }
     }
+
+    /// 空いていれば入れ、日付だけの値は同じ日の時刻のある値で詳しくする (`11月12日(木)` の行と、
+    /// 次の行の `14:00~17:00` は同じ日の同じ時)。
+    pub fn refine(&mut self, other: &Slot) {
+        match (&*self, other) {
+            (Slot::Value(known, _), Slot::Value(found, _))
+                if known.time.is_none() && found.time.is_some() && known.date == found.date =>
+            {
+                *self = other.clone();
+            }
+            _ => self.fill(other.clone()),
+        }
+    }
 }
 
 /// 時間帯 (確定前)。
@@ -66,6 +88,12 @@ impl Slots {
     pub fn fill(&mut self, other: &Slots) {
         self.start.fill(other.start.clone());
         self.end.fill(other.end.clone());
+    }
+
+    /// 空いている端を入れ、日付だけの端を同じ日の時刻のある値で詳しくする ([`Slot::refine`])。
+    pub fn refine(&mut self, other: &Slots) {
+        self.start.refine(&other.start);
+        self.end.refine(&other.end);
     }
 }
 
@@ -306,6 +334,7 @@ pub(crate) fn collect(
             .iter()
             .any(|word| article.title.contains(word)),
         title_extension: article.title.contains("延長"),
+        carry: None,
     };
 
     // 題名。
@@ -490,6 +519,66 @@ struct ResolvedTemporal {
     duration: Option<u32>,
     /// メンテナンスを起点にした日付 (`メンテナンス後`)。
     anchored: bool,
+    /// 助詞 (`から` `より`) でつないだ範囲の始まりと終わりを、それぞれ点として読んだもの。変更を述べる節
+    /// (`17:00から19:00に延長`) では、時間帯ではなく変更の前と後として使う。後の日付は前の日付より後とは
+    /// 限らない (前倒し) ので、範囲の終わりとしてではなく、前の日付を直前の日付にした点として読む。
+    split: Option<(Slot, Slot)>,
+}
+
+/// 助詞でつないだ範囲を、変更の前と後として読むか (`17:00から19:00に延長` `11月10日から11月12日に変更`)。
+/// 延長・延期は `まで` も (`17:00から19:00まで延長`)。変更の `AからBまで` は変更した後の時間帯
+/// (`実施時間を14:00から17:00までに変更`)。
+fn reads_as_change(action: Option<Action>, marker: Marker) -> bool {
+    match action {
+        Some(Action::Extend | Action::Postpone) => matches!(
+            marker,
+            Marker::Ni | Marker::He | Marker::Made | Marker::Madeni
+        ),
+        Some(Action::Change) => matches!(marker, Marker::Ni | Marker::He),
+        _ => false,
+    }
+}
+
+/// 前の単位で確定した日付。続けて書かれた次の単位の、日付のない時刻の日付に使う
+/// (`11月12日(木)` の行の次の `14:00~17:00` の行)。
+#[derive(Debug, Clone, Copy)]
+struct Carry {
+    date: NaiveDate,
+    /// その単位の最初と最後の行。
+    first_line: usize,
+    last_line: usize,
+}
+
+impl Carry {
+    /// 次の単位 `unit` に日付を受け継ぐか。空行を挟まずに続く同じ区画の行で、同じ見出しの値の行どうし、
+    /// 日付を書いた見出しとその値の行、見出しの値ではない同じ段落の行どうしのとき。
+    fn reaches(&self, document: &Document, unit: &Unit) -> bool {
+        let first = unit.lines[0];
+        let next = &document.lines[first];
+        let previous = &document.lines[self.first_line];
+        let last = &document.lines[self.last_line];
+        if first != self.last_line + 1
+            || next.region != last.region
+            || !matches!(next.kind, LineKind::Plain | LineKind::Item | LineKind::Note)
+        {
+            return false;
+        }
+        match next.value_of {
+            Some(heading) => {
+                previous.value_of == Some(heading)
+                    || (previous.kind == LineKind::Heading && heading == self.first_line)
+            }
+            None => {
+                previous.value_of.is_none()
+                    && matches!(
+                        previous.kind,
+                        LineKind::Plain | LineKind::Item | LineKind::Note
+                    )
+                    && next.block == last.block
+                    && next.headings == last.headings
+            }
+        }
+    }
 }
 
 struct Reader<'r> {
@@ -510,6 +599,8 @@ struct Reader<'r> {
     title_change: bool,
     /// 題名が延長を述べる (`イベント開催期間等の延長について`)。
     title_extension: bool,
+    /// 直前の本文の単位で確定した日付。
+    carry: Option<Carry>,
 }
 
 impl Reader<'_> {
@@ -531,6 +622,12 @@ impl Reader<'_> {
             .flatten()
             .map_or(self.resolver.reference, |local| local.date);
         let struck = unit.lines.iter().all(|&line| document.lines[line].struck);
+        // 続けて書かれた前の単位の日付 (`11月12日(木)` の次の行の `14:00~17:00`)。
+        let carried = self
+            .carry
+            .take()
+            .filter(|carry| field == Field::Body && carry.reaches(document, unit))
+            .map(|carry| carry.date);
 
         // 見出しの意味 (内側から)。
         let heading_senses: Vec<(usize, &Sense)> = first_line
@@ -577,7 +674,17 @@ impl Reader<'_> {
 
         let maint_count_before = self.collected.maintenance.len();
         let temporals = temporal::scan(text);
-        let resolved = self.resolve_all(unit, document, &temporals, reference, field);
+        let (resolved, last_date) =
+            self.resolve_all(unit, document, &temporals, reference, carried, field);
+        if field == Field::Body
+            && let Some(date) = last_date
+        {
+            self.carry = Some(Carry {
+                date,
+                first_line: unit.lines[0],
+                last_line: *unit.lines.last().unwrap_or(&unit.lines[0]),
+            });
+        }
         let mut consumed = vec![false; temporals.len()];
 
         // 文ごとの読み。
@@ -760,16 +867,20 @@ impl Reader<'_> {
         }
     }
 
-    /// 単位の日時をすべて地域の日時にする。`翌日` `同日` と時刻だけの値は直前の日付から。
+    /// 単位の日時をすべて地域の日時にする。`翌日` `同日` と時刻だけの値は直前の日付 (単位の中になければ
+    /// `carried`: 続けて書かれた前の単位の日付) から。単位の日時で最後に確定した日付も返す (次の単位に
+    /// 受け継ぐ。日時のない単位は受け継がない)。
     fn resolve_all(
         &mut self,
         unit: &Unit,
         document: &Document,
         temporals: &[Temporal],
         reference: NaiveDate,
+        carried: Option<NaiveDate>,
         field: Field,
-    ) -> Vec<ResolvedTemporal> {
-        let mut anchor: Option<NaiveDate> = None;
+    ) -> (Vec<ResolvedTemporal>, Option<NaiveDate>) {
+        let mut anchor: Option<NaiveDate> = carried;
+        let mut dated = false;
         let zone_hint = article_zone_hint(&unit.norm.text);
         let mut out = Vec::new();
         for temporal in temporals {
@@ -785,7 +896,14 @@ impl Reader<'_> {
                 range: false,
                 duration: None,
                 anchored: false,
+                split: None,
             };
+            if temporal.recurring {
+                // 繰り返しの時刻 (`毎日4:00に更新`) は、いつの日時とも決まらない (投稿日などの時刻にしない)。
+                resolved.range = matches!(temporal.kind, TemporalKind::Range { .. });
+                out.push(resolved);
+                continue;
+            }
             match &temporal.kind {
                 TemporalKind::Point(point) => {
                     resolved.anchored = point.anchor.is_some();
@@ -794,10 +912,15 @@ impl Reader<'_> {
                             .point(point, anchor, reference, zone_hint, &evidence_list)
                     {
                         anchor = Some(local.date);
+                        dated = true;
                         resolved.start = Slot::Value(local, evidence.clone());
                     }
                 }
-                TemporalKind::Range { start, end } => {
+                TemporalKind::Range {
+                    start,
+                    end,
+                    connector,
+                } => {
                     resolved.range = true;
                     resolved.anchored = start.as_ref().is_some_and(|point| point.anchor.is_some());
                     let (start_local, end_local) = self.resolver.range(
@@ -808,13 +931,41 @@ impl Reader<'_> {
                         zone_hint,
                         &evidence_list,
                     );
+                    if *connector == Connector::Particle
+                        && let (Some(start_point), RangeEnd::Point(end_point), Some(start_local)) =
+                            (start, end, &start_local)
+                    {
+                        // 変更の後は、前の日付を直前の日付にした点として読む (前倒しもあるので、範囲の
+                        // 終わりのように前より後へ送らない)。読み直しの記録は範囲として読んだときに残す。
+                        let notes = self.resolver.notes.len();
+                        let base = match (end_point.date, end_point.time) {
+                            (None, Some(time)) if time.next_day => start_local.date.succ_opt(),
+                            _ => Some(start_local.date),
+                        };
+                        let after = self.resolver.point(
+                            end_point,
+                            base,
+                            reference,
+                            end_point.zone.or(start_point.zone).or(zone_hint),
+                            &evidence_list,
+                        );
+                        self.resolver.notes.truncate(notes);
+                        if let Some(after) = after {
+                            resolved.split = Some((
+                                Slot::Value(start_local.clone(), evidence.clone()),
+                                Slot::Value(after, evidence.clone()),
+                            ));
+                        }
+                    }
                     if let Some(local) = start_local {
                         anchor = Some(local.date);
+                        dated = true;
                         resolved.start = Slot::Value(local, evidence.clone());
                     }
                     match (end, end_local) {
                         (_, Some(local)) => {
                             anchor = Some(local.date);
+                            dated = true;
                             resolved.end = Slot::Value(local, evidence.clone());
                         }
                         (RangeEnd::Undecided, None) => resolved.end = Slot::Undecided,
@@ -825,7 +976,7 @@ impl Reader<'_> {
             }
             out.push(resolved);
         }
-        out
+        (out, anchor.filter(|_| dated))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1173,7 +1324,20 @@ impl Reader<'_> {
                 }
                 consumed[temporal] = true;
                 any = true;
-                place_time(&mut fact, reading, value, marker, rescheduling, title);
+                let modifier = reading
+                    .modifier_times
+                    .iter()
+                    .find(|(index, _)| *index == temporal)
+                    .map(|(_, actions)| actions.as_slice());
+                place_time(
+                    &mut fact,
+                    reading,
+                    value,
+                    marker,
+                    modifier,
+                    rescheduling,
+                    title,
+                );
             }
             if reading.undecided {
                 any = true;
@@ -1273,7 +1437,9 @@ impl Reader<'_> {
         Some(self.collected.maintenance.len() - 1)
     }
 
-    /// 期間の変更の読み (`AからBへ延長` `AからBに変更`)。前の日時と後の日時がそろったときだけ。
+    /// 期間の変更の読み (`AからBへ延長` `AからBに変更`)。前の日時と後の日時がそろったときだけ。前と後は、
+    /// 別々の日時 (`『~10月22日4:59』から『~10月25日4:59』へ`) か、助詞でつないだ 1 つの範囲
+    /// (`10月22日から10月25日に`)。
     #[allow(clippy::too_many_arguments)]
     fn period_change(
         &self,
@@ -1286,34 +1452,51 @@ impl Reader<'_> {
         heading_senses: &[(usize, &Sense)],
         evidence: &Evidence,
     ) -> Option<PeriodFact> {
-        let from = reading
-            .times
-            .iter()
-            .find(|(_, marker)| matches!(marker, Marker::Kara | Marker::Yori))?;
-        let to = reading.times.iter().find(|(_, marker)| {
-            matches!(
-                marker,
-                Marker::He | Marker::Ni | Marker::To | Marker::Made | Marker::Madeni
-            )
-        })?;
-        let as_window = |value: &ResolvedTemporal| {
-            let mut window = Slots::default();
-            if value.range {
-                window.start = value.start.clone();
-                window.end = value.end.clone();
-            } else {
-                // 期間の変更の日時だけの値は終わり (`~11月1日4:59まで` の延長)。
-                window.end = value.start.clone();
-            }
-            window
+        // 期間の変更の日時だけの値は終わり (`~11月1日4:59まで` の延長)。
+        let point_window = |slot: &Slot| Slots {
+            start: Slot::Unspecified,
+            end: slot.clone(),
         };
-        let before = as_window(resolved.get(from.0)?);
-        let after = as_window(resolved.get(to.0)?);
+        let as_window = |value: &ResolvedTemporal| {
+            if value.range {
+                Slots {
+                    start: value.start.clone(),
+                    end: value.end.clone(),
+                }
+            } else {
+                point_window(&value.start)
+            }
+        };
+        let split = reading.times.iter().find_map(|&(index, marker)| {
+            let (before, after) = resolved.get(index)?.split.as_ref()?;
+            reads_as_change(reading.action, marker).then_some((index, before, after))
+        });
+        let (before, after, used) = match split {
+            Some((index, before, after)) => (point_window(before), point_window(after), [index; 2]),
+            None => {
+                let from = reading
+                    .times
+                    .iter()
+                    .find(|(_, marker)| matches!(marker, Marker::Kara | Marker::Yori))?;
+                let to = reading.times.iter().find(|(_, marker)| {
+                    matches!(
+                        marker,
+                        Marker::He | Marker::Ni | Marker::To | Marker::Made | Marker::Madeni
+                    )
+                })?;
+                (
+                    as_window(resolved.get(from.0)?),
+                    as_window(resolved.get(to.0)?),
+                    [from.0, to.0],
+                )
+            }
+        };
         if before.is_empty() || after.is_empty() {
             return None;
         }
-        consumed[from.0] = true;
-        consumed[to.0] = true;
+        for index in used {
+            consumed[index] = true;
+        }
         let extension = reading.action == Some(Action::Extend)
             || self.title_extension
             || heading_senses
@@ -1577,6 +1760,23 @@ impl Reader<'_> {
                 if update && governing.role.is_none() {
                     return;
                 }
+                // 「実施の可能性のある日程」の下の値は、実施が決まっていないので予定にしない
+                // (予備日と同じ扱い。確定した日程は別の見出しの下にある)。
+                if governing.label.contains("可能性")
+                    || heading_senses
+                        .iter()
+                        .any(|(_, sense)| sense.label.contains("可能性"))
+                {
+                    self.collected.notes.push(gnn_core::schedule::Note {
+                        code: "possible_schedule".to_string(),
+                        message: format!(
+                            "「{}」は実施の可能性がある日程のため、メンテナンスの予定には入れていません",
+                            evidence.text
+                        ),
+                        evidence: vec![evidence],
+                    });
+                    return;
+                }
                 if governing.role == Some(TimeRole::Reserve) {
                     self.collected.notes.push(gnn_core::schedule::Note {
                         code: "reserve_day".to_string(),
@@ -1632,6 +1832,10 @@ impl Reader<'_> {
                 }
                 if governing.actions.contains(&Action::Extend) {
                     fact.extended = true;
+                }
+                // `11/19 13:00~15:00 延期` のように延期と書き添えた時間帯は、延期したもとの予定。
+                if marked_postponed(text) {
+                    fact.set_status(Status::Postponed);
                 }
                 if !fact.has_times() && fact.duration.is_none() && !undecided_value {
                     return;
@@ -1736,12 +1940,13 @@ fn maint_semantics(group: &[&Reading], title: bool) -> bool {
         })
 }
 
-/// 節の時を記述に入れる。
+/// 節の時を記述に入れる。`modifier` は、対象の名詞の修飾に係る日時なら、修飾する名詞の動作。
 fn place_time(
     fact: &mut MaintFact,
     reading: &Reading,
     value: &ResolvedTemporal,
     marker: Marker,
+    modifier: Option<&[Action]>,
     rescheduling: bool,
     title: bool,
 ) {
@@ -1750,6 +1955,61 @@ fn place_time(
         return;
     }
     let action = reading.action;
+    // `17:00から19:00に延長` `11月10日から11月12日に変更`: 助詞でつないだ範囲は、変更の前と後。
+    if let Some((before, after)) = &value.split
+        && reads_as_change(action, marker)
+    {
+        if action == Some(Action::Extend) {
+            fact.extended_from.fill(before.clone());
+            fact.extended_end.fill(after.clone());
+        } else {
+            // 日程の変更・延期。終わりの時の名詞 (`終了時間を…に変更`) なら終わり、ほかは始まり。
+            let end = matches!(reading.role, Some(TimeRole::End | TimeRole::Deadline));
+            let previous = fact.previous.get_or_insert_with(Slots::default);
+            if end {
+                previous.end.fill(before.clone());
+                fact.planned.end.fill(after.clone());
+            } else {
+                previous.start.fill(before.clone());
+                fact.planned.start.fill(after.clone());
+            }
+        }
+        return;
+    }
+    // 対象の名詞の修飾に係る日時 (`17:00終了予定のメンテナンスを19:00まで延長` の 17:00、
+    // `11月10日のメンテナンスを11月12日に延期` の 11/10) は、述語の時ではなく、変更する前のメンテナンスの時。
+    if let Some(actions) = modifier
+        && matches!(
+            action,
+            Some(Action::Extend | Action::Change | Action::Postpone)
+        )
+    {
+        let ends = actions
+            .iter()
+            .any(|action| matches!(action, Action::End | Action::Resume));
+        if action == Some(Action::Extend) {
+            // 延長する前の終わり。始まりは延長で変わらない。
+            if value.range {
+                fact.planned.start.fill(value.start.clone());
+                fact.extended_from.fill(value.end.clone());
+            } else if ends {
+                fact.extended_from.fill(value.start.clone());
+            } else {
+                fact.planned.start.fill(value.start.clone());
+            }
+        } else {
+            let previous = fact.previous.get_or_insert_with(Slots::default);
+            if value.range {
+                previous.start.fill(value.start.clone());
+                previous.end.fill(value.end.clone());
+            } else if ends {
+                previous.end.fill(value.start.clone());
+            } else {
+                previous.start.fill(value.start.clone());
+            }
+        }
+        return;
+    }
     let past = matches!(reading.tense, Tense::Past | Tense::PastProgressive);
     let progressive = reading.tense == Tense::Progressive;
     // 予定か実際か。
@@ -1811,12 +2071,12 @@ fn place_time(
         Target::Extended => {
             if value.range {
                 fact.planned.start.fill(value.start.clone());
-                fact.extended_end = value.end.clone();
+                fact.extended_end.fill(value.end.clone());
             } else if matches!(marker, Marker::Yori | Marker::Kara) {
                 // `17:00より延長` の時刻は延長の始まり (もとの終わり)。時間帯には入れない。
                 fact.extended_from.fill(value.start.clone());
             } else {
-                fact.extended_end = value.start.clone();
+                fact.extended_end.fill(value.start.clone());
             }
             return;
         }
@@ -1881,6 +2141,11 @@ fn status_from(fact: &mut MaintFact, reading: &Reading, action: Action, title: b
                 fact.set_status(Status::Completed);
             } else if past && action == Action::Start {
                 fact.set_status(Status::Ongoing);
+            } else if reading.nominal && reading.times.is_empty() && !title {
+                // 時の書かれていない名詞句の言及は、予定を作らない (`…14:00頃 ~ パッチ公開に伴う
+                // メンテナンス開始まで` のように、ほかの予定の境目として参照しているだけのことがある)。
+                // 題名の言及と、時のある言及は今までどおり。
+                return false;
             } else {
                 fact.set_status(Status::Announced);
             }
@@ -1917,6 +2182,15 @@ fn status_from(fact: &mut MaintFact, reading: &Reading, action: Action, title: b
         }
         Action::Hold | Action::Sell | Action::Distribute => false,
     }
+}
+
+/// 時間帯の値の行に延期と書き添えてあるか (`11/19 13:00~15:00 延期` `…(延期)`)。`延期後` `延期先` は
+/// 延期した後の時間帯なので除く。
+fn marked_postponed(text: &str) -> bool {
+    text.match_indices("延期").any(|(at, word)| {
+        let rest = &text[at + word.len()..];
+        !rest.starts_with('後') && !rest.starts_with('先')
+    })
 }
 
 /// `メンテナンス延長` の語 (可能性・条件の `メンテナンス延長の可能性` `延長する場合` は除く)。

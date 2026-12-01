@@ -54,6 +54,35 @@ fn completion_in_another_article_resolves_the_notice() {
 }
 
 #[test]
+fn an_unnamed_report_resolves_every_target_of_the_notice() {
+    // 対象の書かれていない予告と、対象を挙げた予告が同じ開始で並ぶとき (同じメンテナンスを対象ごとに
+    // 分けた件)、対象の書かれていない完了の報告は、そのすべてに当てる。
+    let notice = read_with(
+        "11/12(木) 14:00～17:00 メンテナンスのお知らせ",
+        "11月12日(木)14:00～17:00にメンテナンスを実施いたします。
+・PC版：14:00～17:00
+・iOS版：14:00～17:00",
+        context("2026-11-10 15:00"),
+    );
+    let report = read_with(
+        "メンテナンス完了のお知らせ",
+        "11月12日(木)14:00より行っておりましたメンテナンスが17:00に完了いたしました。",
+        context("2026-11-12 17:00"),
+    );
+    let resolved = reconcile(&[
+        article(1, "2026-11-10 15:00", &notice),
+        article(2, "2026-11-12 17:00", &report),
+    ]);
+    let notices: Vec<&gnn_schedule::Resolved> =
+        resolved.iter().filter(|item| item.entry_id == 1).collect();
+    assert_eq!(notices.len(), 3, "{notices:#?}");
+    for item in &notices {
+        assert_eq!(item.disposition, Disposition::Completed, "{item:#?}");
+        assert_eq!(item.resolved_by, Some(2), "{item:#?}");
+    }
+}
+
+#[test]
 fn extension_in_another_article_adds_the_change() {
     let notice = read_with(
         "11/12(木) 14:00～17:00 メンテナンスのお知らせ",

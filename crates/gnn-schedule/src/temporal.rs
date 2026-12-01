@@ -7,10 +7,13 @@
 //! - 時刻: `14:00` `14:00:00` `14時` `23時59分` `24:59` (24 時以降もそのまま)、`午後3時`、`翌2:00`、`頃`。
 //! - 地域時刻: `(JST)` `(日本時間)` `(UTC+8)` `(サーバー時間)`。
 //! - 範囲: `A ~ B` `A - B` `AからB` `AよりB`、終わりの `未定` `終了時間未定`、終わりのない `A ~`、
-//!   始まりのない `~B`。
+//!   始まりのない `~B`。区切りが記号か助詞かを残す (`17:00から19:00に延長` の助詞でつないだ範囲は、
+//!   変更を述べる文では時間帯ではなく変更の前と後。決めるのは `facts`)。
 //! - メンテナンスを起点にした日付: `2026年10月30日メンテナンス後` `11月9日(月)メンテナンスまで`、
 //!   起点だけの `Ver.4.6アップデート後` `メンテナンス明け` (範囲の始まりにだけ使う)。
 //! - 所要時間: `約5時間` `およそ5時間` `30分程度` (概算の印があるものだけ)。
+//! - 繰り返しの時刻: `毎日4:00` `毎週木曜日5:00` `毎月1日4:00` は拾うが、繰り返しの印を付ける
+//!   (いつの日時とも決まらないので、日時にはしない)。
 
 use std::ops::Range;
 
@@ -22,6 +25,9 @@ pub(crate) struct Temporal {
     /// 正規化した文字列の範囲。
     pub span: Range<usize>,
     pub kind: TemporalKind,
+    /// 繰り返しの時刻 (`毎日4:00に更新` `毎週木曜日5:00`)。日時の表記として文の読みには使うが、いつの日時とも
+    /// 決まらないので、日時にはしない (`resolve` しない)。
+    pub recurring: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +36,8 @@ pub(crate) enum TemporalKind {
     Range {
         start: Option<Point>,
         end: RangeEnd,
+        /// 始まりと終わりの区切り。
+        connector: Connector,
     },
     /// 所要時間 (分)。
     Duration {
@@ -37,12 +45,29 @@ pub(crate) enum TemporalKind {
     },
 }
 
-#[cfg(test)]
 impl Temporal {
+    fn new(span: Range<usize>, kind: TemporalKind) -> Self {
+        Temporal {
+            span,
+            kind,
+            recurring: false,
+        }
+    }
+
     /// 範囲か。
+    #[cfg(test)]
     pub fn is_range(&self) -> bool {
         matches!(self.kind, TemporalKind::Range { .. })
     }
+}
+
+/// 範囲の始まりと終わりの区切り。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Connector {
+    /// `~` やダッシュなどの記号 (`14:00~17:00`)。始まりのない `~B` もこれ。
+    Tilde,
+    /// 助詞の `から` `より` (`14:00から17:00`)。
+    Particle,
 }
 
 /// 範囲の終わり。
@@ -177,13 +202,14 @@ fn scan_at(text: &str, at: usize) -> Option<Temporal> {
     if let Some(after) = rest.strip_prefix('~') {
         let start = at + 1 + (after.len() - after.trim_start().len());
         if let Some(end) = parse_point(text, start, true) {
-            return Some(Temporal {
-                span: at..end.span.end,
-                kind: TemporalKind::Range {
+            return Some(Temporal::new(
+                at..end.span.end,
+                TemporalKind::Range {
                     start: None,
                     end: RangeEnd::Point(end),
+                    connector: Connector::Tilde,
                 },
-            });
+            ));
         }
         return None;
     }
@@ -191,7 +217,45 @@ fn scan_at(text: &str, at: usize) -> Option<Temporal> {
         return Some(duration);
     }
     let start = parse_point(text, at, false)?;
-    Some(parse_range(text, start))
+    // 繰り返しの時刻 (`毎日4:00に更新` `毎週木曜日5:00`)。
+    let recurring = start.date.is_none() && start.time.is_some() && recurring_before(text, at);
+    let mut temporal = parse_range(text, start);
+    temporal.recurring = recurring;
+    Some(temporal)
+}
+
+/// `at` の前が繰り返しを表す語 (`毎日` `毎朝` `毎週木曜日` `毎月1日` など) か。時刻の途中から読み始めた
+/// とき (`毎日午前4時` の `4時`) も、前の `午前` `午後` を飛ばして見る。
+fn recurring_before(text: &str, at: usize) -> bool {
+    let mut before = text[..at].trim_end_matches([' ', '、', ',']);
+    for word in ["午前", "午後", "AM", "PM", "am", "pm"] {
+        if let Some(rest) = before.strip_suffix(word) {
+            before = rest.trim_end_matches([' ', '、', ',']);
+            break;
+        }
+    }
+    if ["毎日", "毎朝", "毎晩", "毎夜", "毎時"]
+        .iter()
+        .any(|word| before.ends_with(word))
+    {
+        return true;
+    }
+    // `毎週木曜日` `毎週木曜` `毎週木`。
+    let weekday = before
+        .strip_suffix("曜日")
+        .or_else(|| before.strip_suffix('曜'))
+        .unwrap_or(before);
+    if let Some(day) = weekday.chars().next_back()
+        && "月火水木金土日".contains(day)
+        && weekday[..weekday.len() - day.len_utf8()].ends_with("毎週")
+    {
+        return true;
+    }
+    // `毎月1日`。
+    before.strip_suffix('日').is_some_and(|rest| {
+        let digits = rest.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        digits.len() < rest.len() && digits.ends_with("毎月")
+    })
 }
 
 /// `at` の前が日時の表記の始まりとして切れているか (数字・英字・`/` `.` の直後ではない。`:` `,` は
@@ -210,7 +274,6 @@ fn boundary_before(text: &str, at: usize) -> bool {
 fn parse_range(text: &str, start: Point) -> Temporal {
     let mut cursor = Cursor::new(text, start.span.end);
     cursor.skip_spaces();
-    let connector_at = cursor.pos;
     let connector = if cursor.eat("~") || cursor.eat_any(&["–", "—", "―", "‐", "−"]) {
         Some(Connector::Tilde)
     } else if cursor.peek() == Some('-') && cursor.next_is_temporal_after(1) {
@@ -224,16 +287,19 @@ fn parse_range(text: &str, start: Point) -> Temporal {
     let Some(connector) = connector else {
         return point_temporal(start);
     };
+    // 区切りの直後 (区切りは `~` のほかに複数バイトのダッシュもあるので、バイト数を決め打ちしない)。
+    let connector_end = cursor.pos;
     cursor.skip_spaces();
     if let Some(end) = parse_point(text, cursor.pos, true) {
         let span = start.span.start..end.span.end;
-        return Temporal {
+        return Temporal::new(
             span,
-            kind: TemporalKind::Range {
+            TemporalKind::Range {
                 start: Some(start),
                 end: RangeEnd::Point(end),
+                connector,
             },
-        };
+        );
     }
     const UNDECIDED: &[&str] = &[
         "終了時間未定",
@@ -249,45 +315,38 @@ fn parse_range(text: &str, start: Point) -> Temporal {
         .find(|word| cursor.rest().starts_with(*word))
     {
         let span = start.span.start..cursor.pos + word.len();
-        return Temporal {
+        return Temporal::new(
             span,
-            kind: TemporalKind::Range {
+            TemporalKind::Range {
                 start: Some(start),
                 end: RangeEnd::Undecided,
+                connector,
             },
-        };
+        );
     }
     match connector {
-        Connector::Tilde => Temporal {
-            span: start.span.start..connector_at + 1,
-            kind: TemporalKind::Range {
+        Connector::Tilde => Temporal::new(
+            start.span.start..connector_end,
+            TemporalKind::Range {
                 start: Some(start),
                 end: RangeEnd::Open,
+                connector,
             },
-        },
+        ),
         // 「12:00より実施」の「より」は助詞。
         Connector::Particle => point_temporal(start),
     }
 }
 
-#[derive(Clone, Copy)]
-enum Connector {
-    Tilde,
-    Particle,
-}
-
 fn point_temporal(point: Point) -> Temporal {
     if point.date.is_none() && point.time.is_none() {
         // 起点だけ (`アップデート後`) は範囲の始まりにしか使わない。
-        return Temporal {
-            span: point.span.start..point.span.start,
-            kind: TemporalKind::Point(point),
-        };
+        return Temporal::new(
+            point.span.start..point.span.start,
+            TemporalKind::Point(point),
+        );
     }
-    Temporal {
-        span: point.span.clone(),
-        kind: TemporalKind::Point(point),
-    }
+    Temporal::new(point.span.clone(), TemporalKind::Point(point))
 }
 
 /// 日時の点を読む。`time_only` なら時刻だけの点 (範囲の終わり) も読む。
@@ -796,10 +855,10 @@ fn parse_duration(text: &str, at: usize) -> Option<Temporal> {
     if !(prefixed || suffixed) || amount_at == cursor.pos {
         return None;
     }
-    Some(Temporal {
-        span: at..cursor.pos,
-        kind: TemporalKind::Duration { minutes },
-    })
+    Some(Temporal::new(
+        at..cursor.pos,
+        TemporalKind::Duration { minutes },
+    ))
 }
 
 #[derive(Clone)]
@@ -911,9 +970,15 @@ mod tests {
         let text = "2026/11/12(木) 14:00~17:00 終了予定";
         let found = scan(text);
         assert_eq!(found.len(), 1);
-        let TemporalKind::Range { start, end } = &found[0].kind else {
+        let TemporalKind::Range {
+            start,
+            end,
+            connector,
+        } = &found[0].kind
+        else {
             panic!()
         };
+        assert_eq!(*connector, Connector::Tilde);
         let start = start.as_ref().unwrap();
         assert_eq!(date(start), (Some(2026), 11, 12));
         assert_eq!(
@@ -947,6 +1012,34 @@ mod tests {
         assert!(points[2].time.unwrap().next_day);
         assert_eq!(points[3].time.unwrap().hour, 24);
         assert_eq!(points[3].zone, Some(ZoneSpec::Offset(8 * 3600)));
+    }
+
+    #[test]
+    fn open_ranges_end_after_multibyte_dashes() {
+        // 区切りが複数バイトのダッシュで、後ろが日時でない (終わりのない範囲)。範囲の終わりを区切りの
+        // 1 バイト後にすると字の途中になり、続きを読むところで panic していた。
+        for dash in ["–", "—", "―", "‐", "−", "~"] {
+            let text = format!("11月12日(木)14:00{dash} (終了時刻は後日お知らせします)");
+            let found = scan(&text);
+            assert_eq!(found.len(), 1, "{text}");
+            assert!(
+                matches!(
+                    found[0].kind,
+                    TemporalKind::Range {
+                        end: RangeEnd::Open,
+                        ..
+                    }
+                ),
+                "{text}: {:?}",
+                found[0].kind
+            );
+            assert_eq!(
+                &text[found[0].span.clone()],
+                format!("11月12日(木)14:00{dash}"),
+                "{text}"
+            );
+        }
+        assert_eq!(scan("14:00―").len(), 1);
     }
 
     #[test]
@@ -989,6 +1082,51 @@ mod tests {
         assert!(!found[0].is_range());
         let found = scan("2026/10/21 22:00 ~ 2026/10/22 21:00");
         assert!(found[0].is_range());
+        // 助詞でつないだ範囲は、区切りが助詞だったことを残す (変更の前と後として読むことがある)。
+        let found = scan("終了時間を17:00から19:00に延長");
+        assert_eq!(found.len(), 1);
+        assert!(matches!(
+            found[0].kind,
+            TemporalKind::Range {
+                connector: Connector::Particle,
+                ..
+            }
+        ));
+        let found = scan("~2026年10月25日4:59");
+        assert!(matches!(
+            found[0].kind,
+            TemporalKind::Range {
+                connector: Connector::Tilde,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn marks_recurring_times() {
+        // 繰り返しの時刻は、拾うが繰り返しの印を付ける (いつの日時とも決まらない)。時刻の途中から読み直して
+        // 印のない時刻を拾わない (`午前4時` の `4時`)。
+        for text in [
+            "報酬の受け取り状況は毎日5:00にリセットされます。",
+            "挑戦回数は毎日 午前4時に回復します。",
+            "デイリー任務は毎日AM5:00更新です。",
+            "ランキングは毎週木曜日5:00に集計します。",
+            "交換所の品ぞろえは毎月1日4:00に入れ替わります。",
+        ] {
+            let found = scan(text);
+            assert_eq!(found.len(), 1, "{text}: {found:?}");
+            assert!(found[0].recurring, "{text}: {found:?}");
+        }
+        // 日付のある日時と、繰り返しでない時刻は印を付けない。
+        for text in [
+            "本日4:00より毎日のログインボーナスを配布します。",
+            "11月12日(木)5:00から毎日",
+            "終了は17:00を予定しております。",
+        ] {
+            let found = scan(text);
+            assert_eq!(found.len(), 1, "{text}: {found:?}");
+            assert!(!found[0].recurring, "{text}: {found:?}");
+        }
     }
 
     #[test]

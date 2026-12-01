@@ -11,9 +11,14 @@
 //! - 実施中: 結果が予定どおりで「実施中」の記述 (`現在メンテナンスを実施しております`) があれば、いちばん
 //!   新しい記述の区画の追記の日時 (なければ投稿日時、それもなければ初めて見つけた日時) を時点にする。
 //!   この時点は開始の時刻には使わない。
+//! - 延期: 延期を述べた記述そのものに延期先 (`…を11月12日(木)14:00~17:00に延期`) があるか、それより後に
+//!   書かれた記述に時間帯があれば、延期先が決まっているので予定どおり (`Scheduled`)。なければ延期
+//!   (`Postponed`) で、時間帯は延期したもとの予定 (延期を述べる前に書かれた時間帯、延期の記述の助詞の
+//!   ない時間帯 (`11/19 13:00~15:00 延期`)、題名の日時は延期先にしない)。
 //! - 時間帯: 予定と実際を分ける。見出しの値のように予定か実際かが書かれていない時間帯は、同じ区画で
 //!   完了を報告していれば実際、ほかは予定。所要時間しかない終わりは概算。題名の日付 (完了のお知らせ)
-//!   は、開始の日と違うときだけ実際の終わりの日にする。
+//!   は、開始の日と違うときだけ実際の終わりの日にする。日付だけの値は、同じ件の同じ日の時刻のある値で
+//!   詳しくする (`11月12日(木)` の行と次の行の `14:00~17:00`)。
 //! - 延長: 延長を述べた区画ごとに 1 つの `Change::Extended`。延長する前の終わりは、書かれていれば
 //!   (`17:00より延長`) それ、なければ延長より前の記述の予定の終わり (推定)、2 回目からは前の延長の終わり。
 //! - 日程変更: 変更前・取り消し線・延期の前の予定を古い順に並べ、それぞれの変更の後を次の変更の前
@@ -637,23 +642,24 @@ fn build(
             // 題名の日付は、対象の書かれていない題名でも使う (`10月30日メンテナンス延長終了`)。
             label = fact.label_date.clone();
         }
+        // 日付だけの値は、同じ日の時刻のある値で詳しくする (`11月12日(木)` の行と次の行の `14:00~17:00`)。
         if *shared {
-            planned.start.fill(fact.planned.start.clone());
-            actual.start.fill(fact.actual.start.clone());
-            planned.start.fill(fact.neutral.start.clone());
+            planned.start.refine(&fact.planned.start);
+            actual.start.refine(&fact.actual.start);
+            planned.start.refine(&fact.neutral.start);
             continue;
         }
         let had_end = planned.end.is_set();
-        planned.fill(&fact.planned);
-        actual.fill(&fact.actual);
+        planned.refine(&fact.planned);
+        actual.refine(&fact.actual);
         let neutral_is_actual = disposition == Disposition::Completed
             && !fact.title
             && completion_rank.is_some_and(|completion| rank(fact) >= completion)
             && fact.status != Some(Status::Announced);
         if neutral_is_actual {
-            actual.fill(&fact.neutral);
+            actual.refine(&fact.neutral);
         } else {
-            planned.fill(&fact.neutral);
+            planned.refine(&fact.neutral);
         }
         if !had_end && planned.end.is_set() {
             planned_end_from = Some((regions.written(fact), fact.extended));
@@ -709,9 +715,30 @@ fn build(
             },
         ));
     }
-    if disposition == Disposition::Postponed && !planned.is_empty() {
-        // 延期先が書かれている。
-        disposition = Disposition::Scheduled;
+    // 延期先が書かれている: 延期を述べた記述そのものに延期先の時間帯 (`…を11月12日(木)14:00~17:00に延期`。
+    // `に` などの付いた時は予定の時間帯に入る) があるか、それより後に書かれた記述に時間帯がある。延期を
+    // 述べるより前に書かれた時間帯 (`■メンテナンス日時` の値の下の `上記のメンテナンスは延期となりました`)、
+    // 延期の記述の助詞のない時間帯 (`11/19 13:00~15:00 予定延期`) と題名の日時は、延期したもとの予定。
+    if disposition == Disposition::Postponed {
+        let postponed_at = status_facts
+            .iter()
+            .filter(|fact| fact.status == Some(Status::Postponed) && Some(rank(fact)) == top_rank)
+            .map(|fact| regions.written(fact))
+            .max();
+        let has_window =
+            |slots: &Slots| slots.start.value().is_some() || slots.end.value().is_some();
+        let rescheduled = postponed_at.is_some_and(|at| {
+            ordered.iter().any(|(fact, shared)| {
+                !shared
+                    && !fact.title
+                    && regions.written(fact) >= at
+                    && (has_window(&fact.planned)
+                        || (fact.status != Some(Status::Postponed) && has_window(&fact.neutral)))
+            })
+        });
+        if rescheduled {
+            disposition = Disposition::Scheduled;
+        }
     }
 
     // 延長。対象の書かれていない本文の延長 (`17:00より延長しておりましたメンテナンス`) は、名前のある
@@ -773,8 +800,8 @@ fn build(
     if matches!(disposition, Disposition::Scheduled) && !planned.start.is_set() {
         planned.start = actual.start.clone();
     }
-    let planned = window(&planned, resolver);
-    let actual = window(&actual, resolver);
+    let mut planned = window(&planned, resolver);
+    let mut actual = window(&actual, resolver);
     // 開始より前の時点の「実施中」は、始まる前の予告 (`終了時間を19:00に延長いたします`) なので使わない。
     let ongoing = if disposition == Disposition::Scheduled {
         ongoing(&ordered, &status_facts, regions, resolver).filter(|ongoing| {
@@ -808,6 +835,18 @@ fn build(
     if !has_content {
         return None;
     }
+    // 別の記述から集めた始まりと終わりが、明らかに前後していれば終わりを決めない (決まりは
+    // 「終わりが始まりより前なら終わりを決めない」。書かれた範囲は resolve が見るが、こちらは
+    // 違う記述から来た値を合わせたもの。年の推測が外れた追記の多い記事で起きる)。
+    for (label, window) in [("予定", &mut planned), ("実際", &mut actual)] {
+        if drop_reversed_end(window) {
+            notes.push(Note {
+                code: "reversed_window".to_string(),
+                message: format!("{label}の終わりが始まりより前になるため、終わりを決めていません"),
+                evidence: evidence.iter().take(2).cloned().collect(),
+            });
+        }
+    }
     Some(Maintenance {
         scope: entity.scope.clone(),
         planned,
@@ -817,6 +856,32 @@ fn build(
         changes,
         evidence,
     })
+}
+
+/// 終わりが始まりより明らかに前なら、終わりを捨てる (捨てたら `true`)。
+///
+/// 日付だけの値と時刻のある値が混ざるときは暦日で比べ、1 日の差は地域時刻の境目のこともあるので
+/// 前後しているとみなさない。
+fn drop_reversed_end(window: &mut Window) -> bool {
+    let (CoreSlot::Value(start), CoreSlot::Value(end)) = (&window.start, &window.end) else {
+        return false;
+    };
+    let reversed = match (&start.when, &end.when) {
+        (When::Instant { at: start, .. }, When::Instant { at: end, .. }) => end < start,
+        _ => calendar_day(end) + chrono::Duration::days(1) < calendar_day(start),
+    };
+    if reversed {
+        window.end = CoreSlot::Unspecified;
+    }
+    reversed
+}
+
+/// 比べるための暦日 (時刻のある値は UTC の日付)。
+fn calendar_day(value: &TimeValue) -> NaiveDate {
+    match &value.when {
+        When::Date { date, .. } => *date,
+        When::Instant { at, .. } => at.date_naive(),
+    }
 }
 
 /// 日程変更の前の時間帯を古い順に並べる (同じ開始のものは 1 つにまとめる)。
@@ -1275,5 +1340,81 @@ fn same_value(a: &CoreSlot<TimeValue>, b: &CoreSlot<TimeValue>) -> bool {
         (CoreSlot::Value(a), CoreSlot::Value(b)) => a.when == b.when,
         (CoreSlot::Value(_), _) | (_, CoreSlot::Value(_)) => false,
         (a, b) => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone as _;
+
+    fn tokyo() -> Zone {
+        Zone::Named("Asia/Tokyo".to_string())
+    }
+
+    fn date(text: &str) -> CoreSlot<TimeValue> {
+        CoreSlot::Value(TimeValue {
+            when: When::Date {
+                date: text.parse().expect("日付"),
+                zone: tokyo(),
+            },
+            certainty: Certainty::Inferred,
+            evidence: Vec::new(),
+        })
+    }
+
+    fn instant(text: &str) -> CoreSlot<TimeValue> {
+        let naive = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").expect("日時");
+        CoreSlot::Value(TimeValue {
+            when: When::Instant {
+                at: chrono_tz::Asia::Tokyo
+                    .from_local_datetime(&naive)
+                    .single()
+                    .expect("時刻")
+                    .with_timezone(&chrono::Utc),
+                zone: tokyo(),
+            },
+            certainty: Certainty::Explicit,
+            evidence: Vec::new(),
+        })
+    }
+
+    /// 違う記述から集めた始まりと終わりが前後していれば、終わりを決めない。
+    #[test]
+    fn a_reversed_merged_window_drops_its_end() {
+        // 時刻のある値どうし。
+        let mut window = Window {
+            start: instant("2026-11-12 14:00"),
+            end: instant("2026-11-12 13:00"),
+        };
+        assert!(drop_reversed_end(&mut window));
+        assert_eq!(window.end, CoreSlot::Unspecified);
+        // 日付だけの値と時刻のある値が混ざるとき (追記の多い記事で、年の推測が外れた組み合わせ)。
+        let mut window = Window {
+            start: date("2025-07-01"),
+            end: instant("2023-03-24 17:00"),
+        };
+        assert!(drop_reversed_end(&mut window));
+        assert_eq!(window.end, CoreSlot::Unspecified);
+        // 正しい順なら触らない。
+        let mut window = Window {
+            start: instant("2026-11-12 14:00"),
+            end: instant("2026-11-12 17:00"),
+        };
+        assert!(!drop_reversed_end(&mut window));
+        assert_eq!(window.end, instant("2026-11-12 17:00"));
+        // 1 日の差は地域時刻の境目のこともあるので、前後しているとみなさない。
+        let mut window = Window {
+            start: date("2026-11-12"),
+            end: instant("2026-11-12 01:00"),
+        };
+        assert!(!drop_reversed_end(&mut window));
+        // 片方が決まっていなければ触らない。
+        let mut window = Window {
+            start: CoreSlot::Unspecified,
+            end: instant("2026-11-12 17:00"),
+        };
+        assert!(!drop_reversed_end(&mut window));
+        assert_eq!(window.end, instant("2026-11-12 17:00"));
     }
 }

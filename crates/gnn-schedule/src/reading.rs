@@ -42,6 +42,10 @@ pub(crate) struct Reading {
     pub relation: ReadingRelation,
     /// 日時 (単位の日時の番号と、付いた助詞)。
     pub times: Vec<(usize, Marker)>,
+    /// `times` のうち、述語ではなく対象の名詞の修飾に係る日時 (`17:00終了予定のメンテナンス` の 17:00、
+    /// `11月12日のメンテナンス` の 11/12) と、修飾する名詞の動作 (`終了予定` なら終了と予定。日時が直接
+    /// 名詞に係るときは空)。述語の時ではないので、延長・変更の文では変更する前のメンテナンスの時として読む。
+    pub modifier_times: Vec<(usize, Vec<Action>)>,
     /// `未定` と書かれている。
     pub undecided: bool,
     /// 文の範囲 (単位の文字列)。
@@ -307,6 +311,7 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
             push_time(clause.pred, &mut times);
         }
         let mut modifier_actions = Vec::new();
+        let mut modifier_times: Vec<(usize, Vec<Action>)> = Vec::new();
         let mut targets_for_time: Vec<usize> = target.into_iter().collect();
         if let Some(chunk) = target
             && let Some(role_chunk) = candidates.iter().copied().find(|&candidate| {
@@ -323,24 +328,38 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
             }
         }
         if relation != ReadingRelation::Relative {
+            // 修飾に係る日時を足す。述語に係る日時として足したものは、修飾の日時にしない。
+            let mut push_modifier_time =
+                |chunk: usize, actions: Vec<Action>, times: &mut Vec<(usize, Marker)>| {
+                    let before = times.len();
+                    push_time(chunk, times);
+                    if times.len() > before
+                        && let Some(&(temporal, _)) = times.last()
+                    {
+                        modifier_times.push((temporal, actions));
+                    }
+                };
             for &noun in &targets_for_time {
                 for modifier in parse.modifiers(noun) {
                     let chunk = &parse.chunks[modifier];
                     match chunk.kind {
-                        ChunkKind::Temporal => push_time(modifier, &mut times),
+                        ChunkKind::Temporal => {
+                            push_modifier_time(modifier, Vec::new(), &mut times);
+                        }
                         ChunkKind::Noun => {
                             // `実施中のメンテナンス` `予定のメンテナンス`。`現在の臨時メンテナンス` も
                             // 行っている途中 (`現在のメンテナンス予定` は除く)。
-                            modifier_actions.extend(lexicon::actions_in(&chunk.bare));
+                            let mut actions = lexicon::actions_in(&chunk.bare);
                             if chunk.bare.ends_with('中')
                                 || (chunk.bare == "現在"
                                     && !parse.chunks[noun].bare.contains("予定"))
                             {
-                                modifier_actions.push(Action::Execute);
+                                actions.push(Action::Execute);
                             }
+                            modifier_actions.extend(actions.iter().copied());
                             for inner in parse.modifiers(modifier) {
                                 if parse.chunks[inner].kind == ChunkKind::Temporal {
-                                    push_time(inner, &mut times);
+                                    push_modifier_time(inner, actions.clone(), &mut times);
                                 }
                             }
                         }
@@ -404,6 +423,7 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
             tense,
             relation,
             times,
+            modifier_times,
             undecided,
             span: span.clone(),
             modifier_actions,
@@ -459,6 +479,8 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
                 tense: Tense::Present,
                 relation: ReadingRelation::Main,
                 times,
+                // 述語のない名詞句は、名詞に係る日時がそのまま記述の時 (`11/12 14:00~17:00 メンテナンス`)。
+                modifier_times: Vec::new(),
                 undecided: chunk.bare.ends_with("未定"),
                 span: span.clone(),
                 modifier_actions: if actions.contains(&Action::Extend) {
@@ -624,6 +646,7 @@ pub(crate) fn baseline(text: &str, span: Range<usize>, temporals: &[Temporal]) -
             tense: if past { Tense::Past } else { Tense::Present },
             relation: ReadingRelation::Main,
             times: vec![(*index, marker)],
+            modifier_times: Vec::new(),
             undecided: matches!(
                 temporal.kind,
                 TemporalKind::Range {
@@ -658,6 +681,7 @@ pub(crate) fn baseline(text: &str, span: Range<usize>, temporals: &[Temporal]) -
             tense: if past { Tense::Past } else { Tense::Present },
             relation: ReadingRelation::Main,
             times: Vec::new(),
+            modifier_times: Vec::new(),
             undecided: sentence.contains("未定"),
             span: span.clone(),
             modifier_actions: Vec::new(),

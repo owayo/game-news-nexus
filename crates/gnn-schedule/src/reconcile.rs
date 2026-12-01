@@ -108,15 +108,19 @@ pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
                 && plan.order < report.order
                 && matches(plan.maintenance, report.maintenance).is_some()
         });
-        // 対象の書かれていない報告は、対象の書かれていない予告を優先する (`Android版のみ延長` の件に、
-        // 対象を書かない「終了しました」を当てない)。
-        let named = |scope: &Scope| matches!(scope, Scope::Named(_));
-        if candidates.iter().any(|&index| {
-            named(&items[index].maintenance.scope) == named(&report.maintenance.scope)
-        }) {
-            candidates.retain(|&index| {
+        // 名前のない報告は、どの対象の件にも当てる (開始が同じなら、同じメンテナンスを対象ごとに
+        // 分けた件なので、まとめて結果を写す)。候補の開始がばらけて同じメンテナンスと決められない
+        // ときだけ、対象の名前があるかが揃う候補に絞って救う (`Android版のみ延長` の件に、対象を
+        // 書かない「終了しました」を当てない)。
+        if !unique_identity(&candidates, &items) {
+            let named = |scope: &Scope| matches!(scope, Scope::Named(_));
+            if candidates.iter().any(|&index| {
                 named(&items[index].maintenance.scope) == named(&report.maintenance.scope)
-            });
+            }) {
+                candidates.retain(|&index| {
+                    named(&items[index].maintenance.scope) == named(&report.maintenance.scope)
+                });
+            }
         }
         if candidates.is_empty() || !unique_identity(&candidates, &items) {
             continue;

@@ -261,6 +261,89 @@ fn extension_without_start_takes_the_previous_end() {
 }
 
 #[test]
+fn extension_from_the_old_end_to_the_new_end() {
+    // 「17:00から19:00に延長」の 17:00 は延長する前の終わり、19:00 は新しい終わり (時間帯ではない)。
+    let schedule = read_with(
+        "メンテナンス延長のお知らせ",
+        "11月12日(木)14:00より実施しておりますメンテナンスにつきまして、終了時間を17:00から19:00に延長いたします。",
+        context("2026-11-12 15:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-12 14:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-12 19:00"))
+    );
+    let changes = extended(&maintenance.changes);
+    assert_eq!(changes.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(changes[0].0),
+        Some(jst("2026-11-12 17:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(instant(changes[0].1), Some(jst("2026-11-12 19:00")));
+    // 「まで」で結んでも同じ。
+    let schedule = read_with(
+        "メンテナンス延長のお知らせ",
+        "メンテナンスの終了時間を17:00から19:00まで延長いたします。",
+        context("2026-11-12 16:00"),
+    );
+    let maintenance = only(&schedule);
+    let changes = extended(&maintenance.changes);
+    assert_eq!(changes.len(), 1, "{}", describe(&schedule));
+    assert_eq!(instant(changes[0].0), Some(jst("2026-11-12 17:00")));
+    assert_eq!(instant(changes[0].1), Some(jst("2026-11-12 19:00")));
+    assert_eq!(maintenance.planned.start, Slot::Unspecified);
+}
+
+#[test]
+fn extension_of_maintenance_named_by_its_old_end() {
+    // 名詞を修飾する時刻 (「17:00終了予定のメンテナンス」) は、延長する前の終わり。延長後の終わりにしない。
+    let schedule = read_with(
+        "メンテナンス延長のお知らせ",
+        "17:00終了予定のメンテナンスを19:00まで延長いたします。",
+        context("2026-11-12 16:30"),
+    );
+    let maintenance = only(&schedule);
+    let changes = extended(&maintenance.changes);
+    assert_eq!(changes.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(changes[0].0),
+        Some(jst("2026-11-12 17:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(instant(changes[0].1), Some(jst("2026-11-12 19:00")));
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-12 19:00"))
+    );
+    // 新しい終わりが書かれていなければ、延長の終わりは書かれていないまま。
+    let schedule = read_with(
+        "メンテナンス延長のお知らせ",
+        "本日17:00終了予定のメンテナンスにつきまして、延長させていただきます。",
+        context("2026-11-12 16:30"),
+    );
+    let maintenance = only(&schedule);
+    let changes = extended(&maintenance.changes);
+    assert_eq!(changes.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(changes[0].0),
+        Some(jst("2026-11-12 17:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(*changes[0].1, Slot::Unspecified);
+    assert_eq!(maintenance.planned.end, Slot::Unspecified);
+}
+
+#[test]
 fn extension_with_nothing_known_before_is_unspecified() {
     let schedule = read(
         "メンテナンス延長のお知らせ",
@@ -327,7 +410,112 @@ fn postponement_has_the_new_window_after() {
     assert_eq!(instant(&changes[0].1.end), Some(jst("2026-11-12 17:00")));
 }
 
+#[test]
+fn reschedule_from_one_date_to_another() {
+    // 「11月10日から11月12日に変更」は、11/10 から 11/12 への日程変更 (11/10~11/12 の時間帯ではない)。
+    for title in ["メンテナンス日程変更のお知らせ", "お知らせ"] {
+        let schedule = read_with(
+            title,
+            "メンテナンスの実施日を11月10日から11月12日に変更いたします。",
+            context("2026-11-05 10:00"),
+        );
+        let maintenance = only(&schedule);
+        assert_eq!(maintenance.disposition, Disposition::Scheduled);
+        assert_eq!(
+            date(&maintenance.planned.start),
+            Some(ymd("2026-11-12")),
+            "{title}: {}",
+            describe(&schedule)
+        );
+        assert_eq!(maintenance.planned.end, Slot::Unspecified);
+        let changes = rescheduled(&maintenance.changes);
+        assert_eq!(changes.len(), 1, "{title}: {}", describe(&schedule));
+        assert_eq!(date(&changes[0].0.start), Some(ymd("2026-11-10")));
+        assert_eq!(date(&changes[0].1.start), Some(ymd("2026-11-12")));
+    }
+}
+
+#[test]
+fn postponement_without_a_new_date_is_postponed() {
+    // 延期を述べる前に書かれた時間帯は延期したもとの予定で、延期先ではない。
+    let schedule = read_with(
+        "定期メンテナンス延期のお知らせ",
+        "■メンテナンス日時\n11月12日(木) 14:00～17:00\n\n上記のメンテナンスは延期となりました。新しい日程は決まり次第お知らせいたします。",
+        context("2026-11-11 18:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        maintenance.disposition,
+        Disposition::Postponed,
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-12 14:00"))
+    );
+    // 時間帯に延期と書き添えたもの (助詞がない) も、延期したもとの予定。延期の記述が日時の値の行より前に
+    // あっても延期先にしない。
+    let schedule = read_with(
+        "メンテナンス延期のお知らせ",
+        "下記の日程でのメンテナンスを予定しておりました。\n※追記\n本メンテナンスは、準備に時間を要するため延期といたします。\n◆メンテナンス日時\n11月19日(木) 13:00～15:00 延期",
+        context("2026-11-18 12:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        maintenance.disposition,
+        Disposition::Postponed,
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-19 13:00"))
+    );
+    // 延期を述べたあとに書かれた時間帯は延期先。
+    let schedule = read_with(
+        "定期メンテナンス延期のお知らせ",
+        "定期メンテナンスを延期いたします。\n■延期後のメンテナンス日時\n11月19日(木) 14:00～17:00",
+        context("2026-11-11 18:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        maintenance.disposition,
+        Disposition::Scheduled,
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-19 14:00"))
+    );
+}
+
 // ---- 期間の変更 ----
+
+#[test]
+fn period_extension_joined_by_particles() {
+    // 「10月22日から10月25日に延長」は、終わりを 10/22 から 10/25 へ延ばした (10/22~10/25 の期間ではない)。
+    let schedule = read_with(
+        "イベント開催期間延長のお知らせ",
+        "ハロウィンイベントの開催期間を10月22日から10月25日に延長いたします。",
+        context("2026-10-21 18:00"),
+    );
+    let events = periods(&schedule, PeriodKind::Event);
+    assert_eq!(events.len(), 1, "{}", describe(&schedule));
+    let period = events[0];
+    assert_eq!(
+        date(&period.window.end),
+        Some(ymd("2026-10-25")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(period.window.start, Slot::Unspecified);
+    let changes = extended(&period.changes);
+    assert_eq!(changes.len(), 1, "{}", describe(&schedule));
+    assert_eq!(date(changes[0].0), Some(ymd("2026-10-22")));
+    assert_eq!(date(changes[0].1), Some(ymd("2026-10-25")));
+}
 
 #[test]
 fn period_extension_from_and_to() {
