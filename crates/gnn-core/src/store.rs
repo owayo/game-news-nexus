@@ -1398,6 +1398,27 @@ fn find_existing(
             .optional()?);
     }
 
+    // 記事を見分ける値の決め方が変わったとき (フィードの `guid` のない記事を、feed-rs の作る ID から URL に
+    // 変えたときなど) は、同じ URL の記事を同じものとみなして値を書き換える。新しい値が URL そのもの
+    // (ID がなく URL に落ちた) で、その URL の記事が 1 件だけのときに限る (既読・初めて見た時刻・版を保つ)。
+    if draft.url.as_deref() == Some(draft.external_id.as_str()) {
+        let renamed: Vec<Existing> = {
+            let mut statement = tx.prepare(&format!(
+                "{select} WHERE source_id = ?1 AND origin = 'fetch' AND url = ?2 AND external_id != ?2"
+            ))?;
+            let rows = statement.query_map(params![source_id, draft.external_id], map)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if renamed.len() == 1 {
+            let existing = renamed.into_iter().next().expect("1 件");
+            tx.execute(
+                "UPDATE entries SET external_id = ?2 WHERE id = ?1",
+                params![existing.id, draft.external_id],
+            )?;
+            return Ok(Some(existing));
+        }
+    }
+
     let candidates: Vec<(Existing, String)> = {
         let mut statement = tx.prepare(&format!(
             "SELECT {COLUMNS}, external_id FROM entries WHERE source_id = ?1 AND origin = 'legacy' AND title = ?2"
@@ -2115,6 +2136,93 @@ mod tests {
                 now() + Duration::days(30),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn entries_are_adopted_when_the_identity_changes_to_the_url() {
+        let mut store = Store::open_in_memory().unwrap();
+        let url = "https://example.com/news/1";
+        let with = |external_id: &str| EntryDraft {
+            external_id: external_id.into(),
+            url: Some(url.into()),
+            ..draft("1", "メンテナンスのお知らせ", "<p>本文</p>")
+        };
+        // 前は feed-rs が作ったハッシュで保存していた記事。
+        let report = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[with("7b1f2a9c0d3e4f58")],
+                None,
+                now(),
+            )
+            .unwrap();
+        assert_eq!(report.added.len(), 1);
+        let id = report.added[0].id;
+        store.set_read(id, true, now()).unwrap();
+        let before = revision(&store, id);
+
+        // 見分ける値が URL に変わっても、同じ記事として引き継ぐ (新着として増やさず、既読と版を保つ)。
+        let again = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[with(url)],
+                None,
+                now(),
+            )
+            .unwrap();
+        assert_eq!(again, ApplyReport::default());
+        assert_eq!(revision(&store, id), before);
+        let (count, read, external): (i64, bool, String) = store
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM entries), read_at IS NOT NULL, external_id
+                 FROM entries WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(read);
+        assert_eq!(external, url);
+
+        // 同じ URL の記事が 2 件あるときは、どちらとも決められないので引き継がない。
+        let other = EntryDraft {
+            external_id: "another".into(),
+            url: Some(url.into()),
+            ..draft("2", "別のお知らせ", "<p>本文</p>")
+        };
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[other],
+                None,
+                now(),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE entries SET external_id = 'hashed' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let added = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[with(url)],
+                None,
+                now(),
+            )
+            .unwrap();
+        assert_eq!(added.added.len(), 1);
     }
 
     #[test]

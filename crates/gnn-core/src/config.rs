@@ -310,26 +310,18 @@ pub struct Secrets {
 }
 
 impl Secrets {
-    /// `{{secret:名前}}` を値に置き換える。
-    pub fn resolve(&self, text: &str) -> Result<String> {
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(start) = rest.find("{{secret:") {
-            out.push_str(&rest[..start]);
-            let after = &rest[start + "{{secret:".len()..];
-            let end = after
-                .find("}}")
-                .with_context(|| format!("`{{{{secret:` が閉じていません: {text}"))?;
-            let name = after[..end].trim();
-            let value = self
-                .values
-                .get(name)
-                .with_context(|| format!("secrets.toml に `{name}` がありません"))?;
-            out.push_str(value);
-            rest = &after[end + 2..];
-        }
-        out.push_str(rest);
-        Ok(out)
+    /// `{{secret:名前}}` に入れる値。
+    ///
+    /// 置き換えるのは、取得の定義のテンプレートに書いた `{{secret:名前}}` の部分だけにする
+    /// (`gnn-fetch` のテンプレートの展開が呼ぶ)。展開したあとの文字列から `{{secret:` を探して置き換えると、
+    /// 取得先の応答から差し込んだ値 (変数・記事の URL など) に書かれた `{{secret:名前}}` まで秘密の値になり、
+    /// 取得先へ送ってしまう。
+    pub fn get(&self, name: &str) -> Result<&str> {
+        let name = name.trim();
+        self.values
+            .get(name)
+            .map(String::as_str)
+            .with_context(|| format!("secrets.toml に `{name}` がありません"))
     }
 }
 
@@ -1483,17 +1475,14 @@ kind = "feed"
     }
 
     #[test]
-    fn resolves_secret_placeholders() {
+    fn looks_up_secret_values_by_name() {
         let secrets = Secrets {
             values: BTreeMap::from([("cookie".to_string(), "sid=1".to_string())]),
         };
-        assert_eq!(
-            secrets.resolve("a={{secret:cookie}};b").unwrap(),
-            "a=sid=1;b"
-        );
-        assert_eq!(secrets.resolve("plain").unwrap(), "plain");
-        assert!(secrets.resolve("{{secret:missing}}").is_err());
-        assert!(secrets.resolve("{{secret:cookie").is_err());
+        assert_eq!(secrets.get("cookie").unwrap(), "sid=1");
+        assert_eq!(secrets.get(" cookie ").unwrap(), "sid=1");
+        let missing = secrets.get("missing").unwrap_err().to_string();
+        assert!(missing.contains("missing"), "{missing}");
     }
 
     // ---- write_atomic ----

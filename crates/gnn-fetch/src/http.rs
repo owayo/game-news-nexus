@@ -81,6 +81,11 @@ pub struct HttpFetcher {
     client: reqwest::Client,
     /// [`NetworkPolicy::PublicOnly`] の取得に使うクライアント。
     public_client: reqwest::Client,
+    /// 秘密の値を入れたヘッダを送る取得に使うクライアント。ホストの変わるリダイレクトで止める
+    /// (reqwest が落とすのは `Authorization`・`Cookie` などの既知のヘッダだけで、独自のヘッダは
+    /// リダイレクト先へそのまま送られるため)。
+    sensitive_client: reqwest::Client,
+    sensitive_public_client: reqwest::Client,
     hosts: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     secrets: Arc<Secrets>,
     options: HttpOptions,
@@ -88,9 +93,14 @@ pub struct HttpFetcher {
 
 impl HttpFetcher {
     pub fn new(options: HttpOptions, secrets: Secrets) -> Result<Self> {
+        // Cookie は 4 つのクライアントで共有する (クライアントごとに分かれると、秘密の値で認証して
+        // 受け取った Cookie が、ほかの取得に届かない)。
+        let jar: Arc<reqwest::cookie::Jar> = Arc::default();
         Ok(Self {
-            client: build_client(&options, NetworkPolicy::Any)?,
-            public_client: build_client(&options, NetworkPolicy::PublicOnly)?,
+            client: build_client(&options, NetworkPolicy::Any, &jar, false)?,
+            public_client: build_client(&options, NetworkPolicy::PublicOnly, &jar, false)?,
+            sensitive_client: build_client(&options, NetworkPolicy::Any, &jar, true)?,
+            sensitive_public_client: build_client(&options, NetworkPolicy::PublicOnly, &jar, true)?,
             hosts: Arc::default(),
             secrets: Arc::new(secrets),
             options,
@@ -103,20 +113,41 @@ impl HttpFetcher {
     /// ソースごとに分けて使う。あるソース (秘密の値で認証した手元の定義など) が受け取った
     /// Cookie を、ほかのソース (カタログの定義) が送ってしまわないようにするため。
     pub fn isolated(&self) -> Result<Self> {
+        let jar: Arc<reqwest::cookie::Jar> = Arc::default();
         Ok(Self {
-            client: build_client(&self.options, NetworkPolicy::Any)?,
-            public_client: build_client(&self.options, NetworkPolicy::PublicOnly)?,
+            client: build_client(&self.options, NetworkPolicy::Any, &jar, false)?,
+            public_client: build_client(&self.options, NetworkPolicy::PublicOnly, &jar, false)?,
+            sensitive_client: build_client(&self.options, NetworkPolicy::Any, &jar, true)?,
+            sensitive_public_client: build_client(
+                &self.options,
+                NetworkPolicy::PublicOnly,
+                &jar,
+                true,
+            )?,
             hosts: self.hosts.clone(),
             secrets: self.secrets.clone(),
             options: self.options.clone(),
         })
     }
 
+    /// `secrets.toml` の値。秘密の値を使ってよい取得で、ヘッダのテンプレートを展開するときに渡す
+    /// (送るヘッダはエンジンが展開し終えた値で、ここでは置き換えない)。
+    pub fn secrets(&self) -> &Secrets {
+        &self.secrets
+    }
+
     /// 制限に合うクライアント。画像の取得など、エンジンの外からも使う。
     pub fn client(&self, policy: NetworkPolicy) -> &reqwest::Client {
-        match policy {
-            NetworkPolicy::Any => &self.client,
-            NetworkPolicy::PublicOnly => &self.public_client,
+        self.client_for(policy, false)
+    }
+
+    /// 制限に合うクライアント。`sensitive` は秘密の値を入れたヘッダを送る取得。
+    fn client_for(&self, policy: NetworkPolicy, sensitive: bool) -> &reqwest::Client {
+        match (policy, sensitive) {
+            (NetworkPolicy::Any, false) => &self.client,
+            (NetworkPolicy::PublicOnly, false) => &self.public_client,
+            (NetworkPolicy::Any, true) => &self.sensitive_client,
+            (NetworkPolicy::PublicOnly, true) => &self.sensitive_public_client,
         }
     }
 
@@ -136,10 +167,12 @@ impl HttpFetcher {
         url: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<Fetched> {
-        self.send(policy, HttpMethod::Get, url, headers, None).await
+        self.send(policy, HttpMethod::Get, url, headers, None, false)
+            .await
     }
 
-    /// リクエストを送る。429 と 503 は 1 度だけ待って再試行する。
+    /// リクエストを送る。ヘッダは渡された値をそのまま送る (秘密の値は展開済み)。429 と 503 は 1 度だけ
+    /// 待って再試行する。
     pub async fn send(
         &self,
         policy: NetworkPolicy,
@@ -147,6 +180,7 @@ impl HttpFetcher {
         url: &str,
         headers: &BTreeMap<String, String>,
         body: Option<&str>,
+        sensitive: bool,
     ) -> Result<Fetched> {
         let url = Url::parse(url).with_context(|| format!("URL `{url}` を解釈できません"))?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -155,13 +189,12 @@ impl HttpFetcher {
         if policy == NetworkPolicy::PublicOnly {
             net::check_public_url(&url).map_err(|message| anyhow!(message))?;
         }
-        let client = self.client(policy);
+        let client = self.client_for(policy, sensitive);
         let mut header_map = HeaderMap::new();
         for (name, value) in headers {
-            let value = self.secrets.resolve(value)?;
             let name = HeaderName::from_bytes(name.as_bytes())
                 .with_context(|| format!("ヘッダ名 `{name}` が不正です"))?;
-            let value = HeaderValue::from_str(&value)
+            let value = HeaderValue::from_str(value)
                 .with_context(|| format!("ヘッダ `{name}` の値が不正です"))?;
             header_map.insert(name, value);
         }
@@ -261,7 +294,12 @@ pub async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<
     Ok(buffer.freeze())
 }
 
-fn build_client(options: &HttpOptions, policy: NetworkPolicy) -> Result<reqwest::Client> {
+fn build_client(
+    options: &HttpOptions,
+    policy: NetworkPolicy,
+    jar: &Arc<reqwest::cookie::Jar>,
+    sensitive: bool,
+) -> Result<reqwest::Client> {
     let mut headers = HeaderMap::new();
     headers.insert(
         reqwest::header::ACCEPT_LANGUAGE,
@@ -272,22 +310,31 @@ fn build_client(options: &HttpOptions, policy: NetworkPolicy) -> Result<reqwest:
         .default_headers(headers)
         .timeout(options.timeout)
         .connect_timeout(Duration::from_secs(15))
-        .cookie_store(true);
+        .cookie_provider(jar.clone());
+    let public = policy == NetworkPolicy::PublicOnly;
     let builder = match policy {
-        NetworkPolicy::Any => builder.redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS)),
+        NetworkPolicy::Any => builder,
         NetworkPolicy::PublicOnly => builder
             .no_proxy()
-            .dns_resolver(Arc::new(PublicResolver) as Arc<dyn reqwest::dns::Resolve>)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    return attempt.error(format!("リダイレクトが {MAX_REDIRECTS} 回を超えました"));
-                }
-                match net::check_public_url(attempt.url()) {
-                    Ok(()) => attempt.follow(),
-                    Err(message) => attempt.error(message),
-                }
-            })),
+            .dns_resolver(Arc::new(PublicResolver) as Arc<dyn reqwest::dns::Resolve>),
     };
+    let builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error(format!("リダイレクトが {MAX_REDIRECTS} 回を超えました"));
+        }
+        if public && let Err(message) = net::check_public_url(attempt.url()) {
+            return attempt.error(message);
+        }
+        // 秘密の値を入れたヘッダは、最初に送ったホストから持ち出さない。
+        if sensitive
+            && attempt.url().host_str() != attempt.previous().first().and_then(|url| url.host_str())
+        {
+            return attempt.error(
+                "秘密の値を入れたヘッダを送る取得が、別のホストへのリダイレクトを指しています",
+            );
+        }
+        attempt.follow()
+    }));
     builder.build().context("HTTP クライアントを作れません")
 }
 
@@ -341,7 +388,7 @@ pub fn decode(
     let label = forced
         .map(str::to_string)
         .or_else(|| content_type.and_then(charset_param))
-        .or_else(|| sniff_meta_charset(bytes));
+        .or_else(|| sniff_charset(bytes));
     if let Some(encoding) = label
         .as_deref()
         .and_then(|label| encoding_rs::Encoding::for_label(label.trim().as_bytes()))
@@ -375,11 +422,30 @@ fn charset_param(content_type: &str) -> Option<String> {
     })
 }
 
-fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
+/// 応答の中に書かれた文字コード。先頭の XML 宣言の `encoding` (フィードに多い) と、HTML の `charset`。
+fn sniff_charset(bytes: &[u8]) -> Option<String> {
     let head = &bytes[..bytes.len().min(4096)];
     let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    if let Some(label) = xml_declaration_encoding(&head) {
+        return Some(label);
+    }
     let index = head.find("charset=")?;
     let rest = head[index + "charset=".len()..].trim_start_matches(['"', '\'']);
+    let end = rest
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .unwrap_or(rest.len());
+    let label = &rest[..end];
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+/// 先頭の XML 宣言 (`<?xml version="1.0" encoding="shift_jis"?>`) に書かれた文字コード。
+/// 宣言の中だけを見る (文中の `encoding=` を文字コードとみなさない)。
+fn xml_declaration_encoding(head: &str) -> Option<String> {
+    let start = head.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    let declaration = start.strip_prefix("<?xml")?;
+    let declaration = &declaration[..declaration.find("?>").unwrap_or(declaration.len())];
+    let index = declaration.find("encoding=")?;
+    let rest = declaration[index + "encoding=".len()..].trim_start_matches(['"', '\'']);
     let end = rest
         .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
         .unwrap_or(rest.len());
@@ -390,6 +456,26 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_charset_in_an_xml_declaration() {
+        // フィードは文字コードを XML 宣言に書くことが多い (応答の charset がない)。
+        let xml = |text: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><rss><channel><title>{text}</title></channel></rss>"
+            )
+        };
+        let text = xml("お知らせ");
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(&text);
+        assert!(decode(&sjis, Some("text/xml"), None, None).contains("お知らせ"));
+        // 応答の charset と取得の定義の指定は、宣言より優先する。
+        let (euc, _, _) = encoding_rs::EUC_JP.encode(&text);
+        assert!(decode(&euc, Some("text/xml; charset=euc-jp"), None, None).contains("お知らせ"));
+        assert!(decode(&euc, Some("text/xml"), Some("euc-jp"), None).contains("お知らせ"));
+        // 宣言の外の `encoding=` は文字コードとみなさない。
+        let html = "<html><body>encoding=shift_jis</body></html>";
+        assert_eq!(decode(html.as_bytes(), None, None, None), html);
+    }
 
     #[test]
     fn decodes_by_header_meta_and_detection() {

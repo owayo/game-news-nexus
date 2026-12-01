@@ -5,6 +5,7 @@
 //! 本来の URL に戻す。元の Python 実装は正規表現と BeautifulSoup を収束するまで
 //! 繰り返していたが、ここでは 1 度の DOM 走査で同じ結果を作る。
 
+use ego_tree::iter::Edge;
 use scraper::{ElementRef, Html, Node};
 use url::Url;
 
@@ -82,7 +83,15 @@ impl CNode {
 struct Context {
     in_pre: bool,
     in_table_cell: bool,
+    /// 出力する要素の入れ子の深さ (タグを外した要素は数えない)。
+    depth: usize,
 }
+
+/// 出力する要素の入れ子の上限。これより深い要素は、構造を作らずに文字だけを取り出す。
+/// 変換・整理・書き出しは入れ子の深さだけ再帰するので、取得先のページ (第三者が書く) の入れ子が
+/// 深すぎてもスタックを使い切らないようにする (Rust のスタックあふれはプロセスごと止まる)。
+/// 記事の本文の入れ子はふつう数十段までなので、表示は変わらない。
+const MAX_DEPTH: usize = 128;
 
 /// 出力するブロック要素。
 const BLOCK_OUTPUT: &[&str] = &[
@@ -216,6 +225,9 @@ fn convert_element(
     if DROP.contains(&raw_name.as_str()) {
         return Vec::new();
     }
+    if context.depth >= MAX_DEPTH {
+        return flatten_text(element, options, context);
+    }
 
     let Some(name) = output_name(&raw_name) else {
         return convert_children(element, options, context);
@@ -237,6 +249,7 @@ fn convert_element(
     let child_context = Context {
         in_pre: context.in_pre || name == "pre",
         in_table_cell: context.in_table_cell || matches!(name, "td" | "th"),
+        depth: context.depth + 1,
     };
     let mut children = convert_children(element, options, child_context);
 
@@ -291,6 +304,36 @@ fn convert_element(
         attrs,
         children,
     }]
+}
+
+/// 入れ子の上限より深い要素の中身。文字だけを、書かれた順に 1 つにまとめる (再帰しない。捨てる要素の
+/// 中の文字は入れない)。
+fn flatten_text(
+    element: ElementRef<'_>,
+    options: &CleanOptions<'_>,
+    context: Context,
+) -> Vec<CNode> {
+    let mut text = String::new();
+    // 捨てる要素の中を読んでいるあいだは、その要素の ID (閉じたところで戻る)。
+    let mut skipping = None;
+    for edge in element.traverse() {
+        match edge {
+            Edge::Open(node) if skipping.is_none() => match node.value() {
+                Node::Text(chunk) => text.push_str(chunk),
+                Node::Element(child)
+                    if DROP.contains(&child.name().to_ascii_lowercase().as_str()) =>
+                {
+                    skipping = Some(node.id());
+                }
+                _ => {}
+            },
+            Edge::Close(node) if skipping == Some(node.id()) => skipping = None,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    push_text(&mut out, &text, options, context);
+    out
 }
 
 /// 遅延読み込みで本来の URL を持つ属性。
@@ -398,57 +441,57 @@ fn tidy_children(children: &mut Vec<CNode>, block: bool) {
         CNode::Text(_) => true,
     });
 
-    // ブロック要素の前後にある改行と空白を消す。
-    let mut index = 0;
-    while index < children.len() {
-        if children[index].is_blank_text() {
-            let touches_block = children.get(index + 1).is_some_and(CNode::is_block)
-                || index
+    // ブロック要素の前後にある改行と空白を消す。前から 1 つずつ決め、残すものをその場で前に詰める
+    // (`kept` より前が残したもの、`read` より後ろがまだ見ていないもの)。消すかどうかは、残した直前の要素と
+    // まだ見ていない後ろの要素で決める。1 つずつ Vec から消すと、改行が多い本文で要素の数の 2 乗の
+    // 時間がかかる。
+    let mut kept: usize = 0;
+    // 残した要素のうち、空白でない最後のものがブロックか。
+    let mut previous_is_block = false;
+    for read in 0..children.len() {
+        let child = &children[read];
+        let blank = child.is_blank_text();
+        let remove = if blank {
+            children.get(read + 1).is_some_and(CNode::is_block)
+                || kept
                     .checked_sub(1)
-                    .and_then(|prev| children.get(prev))
-                    .is_some_and(CNode::is_block);
-            if touches_block {
-                children.remove(index);
-                continue;
-            }
+                    .is_some_and(|last| children[last].is_block())
+        } else if child.is_br() {
+            next_meaningful_is_block(children, read + 1) || previous_is_block
+        } else {
+            false
+        };
+        if remove {
+            continue;
         }
-        if children[index].is_br() {
-            let before_block =
-                next_meaningful(children, index + 1).is_some_and(|next| children[next].is_block());
-            let after_block =
-                previous_meaningful(children, index).is_some_and(|prev| children[prev].is_block());
-            if before_block || after_block {
-                children.remove(index);
-                continue;
-            }
+        if !blank {
+            previous_is_block = children[read].is_block();
         }
-        index += 1;
+        children.swap(kept, read);
+        kept += 1;
     }
+    children.truncate(kept);
 
     // 連続した改行は 2 つまでにする (空行 1 行分)。
     let mut run = 0;
-    let mut index = 0;
-    while index < children.len() {
-        if children[index].is_br() {
+    children.retain(|child| {
+        if child.is_br() {
             run += 1;
-            if run > 2 {
-                children.remove(index);
-                continue;
-            }
-        } else if !children[index].is_blank_text() {
+            return run <= 2;
+        }
+        if !child.is_blank_text() {
             run = 0;
         }
-        index += 1;
-    }
+        true
+    });
 
     // ブロックの先頭と末尾の改行・空白を消す。
     if block {
-        while children
-            .first()
-            .is_some_and(|child| child.is_br() || child.is_blank_text())
-        {
-            children.remove(0);
-        }
+        let leading = children
+            .iter()
+            .take_while(|child| child.is_br() || child.is_blank_text())
+            .count();
+        children.drain(..leading);
         while children
             .last()
             .is_some_and(|child| child.is_br() || child.is_blank_text())
@@ -458,14 +501,13 @@ fn tidy_children(children: &mut Vec<CNode>, block: bool) {
     }
 }
 
-fn next_meaningful(children: &[CNode], from: usize) -> Option<usize> {
-    (from..children.len()).find(|&index| !children[index].is_blank_text())
-}
-
-fn previous_meaningful(children: &[CNode], before: usize) -> Option<usize> {
-    (0..before)
-        .rev()
-        .find(|&index| !children[index].is_blank_text())
+/// `from` から後ろで空白でない最初の要素がブロックか (なければ `false`)。改行ごとに呼ぶが、次の空白でない
+/// 要素で止まるので、並び全体でも要素の数に比例する時間で済む。
+fn next_meaningful_is_block(children: &[CNode], from: usize) -> bool {
+    children[from.min(children.len())..]
+        .iter()
+        .find(|child| !child.is_blank_text())
+        .is_some_and(CNode::is_block)
 }
 
 fn serialize(node: &CNode, out: &mut String) {
@@ -582,6 +624,40 @@ mod tests {
             html,
             "告知<br><br>本文&amp;詳細<table><tbody><tr><td>a\nb</td></tr></tbody></table>"
         );
+    }
+
+    #[test]
+    fn deep_nesting_is_flattened_instead_of_exhausting_the_stack() {
+        // 1 万段の入れ子。上限で止めずに再帰すると、テストのスレッドのスタック (2 MiB) を使い切って
+        // プロセスごと止まる。
+        let depth = 10_000;
+        let html = format!(
+            "{}本文<script>x</script><b>強調</b>{}",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+        let cleaned = tidy(&html);
+        assert_eq!(cleaned.matches("<div>").count(), MAX_DEPTH);
+        assert_eq!(cleaned.matches("</div>").count(), MAX_DEPTH);
+        let inner = format!(
+            "{}本文強調{}",
+            "<div>".repeat(MAX_DEPTH),
+            "</div>".repeat(MAX_DEPTH)
+        );
+        assert_eq!(
+            cleaned, inner,
+            "上限より深い要素は文字だけにし、捨てる要素の中身は入れない"
+        );
+    }
+
+    #[test]
+    fn many_breaks_collapse_in_one_pass() {
+        let html = format!(
+            "<p>a{}b</p>{}<p>c</p>",
+            "<br>".repeat(50_000),
+            "<br> ".repeat(50_000)
+        );
+        assert_eq!(tidy(&html), "<p>a<br><br>b</p><p>c</p>");
     }
 
     #[test]

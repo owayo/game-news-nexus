@@ -13,7 +13,7 @@
 //! 入る設定をレビューでき、通信の回数と流れが設定から読み取れるようにするため。
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -210,6 +210,20 @@ impl SourceConfig {
                     .any(|part| matches!(part, TemplatePart::Placeholder(Placeholder::Secret(_))))
             })
         })
+    }
+
+    /// 取得の定義に書かれた取得先のホスト (小文字)。秘密の値を入れたヘッダを送ってよい相手。
+    ///
+    /// URL のスキーム・ホスト・利用者情報への差し込みは検査で断っているので、テンプレートのままでも
+    /// ホストは読める。取得先の応答から決まる URL (詳細の `{{item.url}}`・次のページ) はここに入らない。
+    pub fn request_hosts(&self) -> BTreeSet<String> {
+        self.request_urls()
+            .into_iter()
+            .filter_map(|(_, url)| {
+                let url = url::Url::parse(url).ok()?;
+                Some(url.host_str()?.to_lowercase())
+            })
+            .collect()
     }
 
     /// 取得先の URL のテンプレート。フィールドの名前と組で返す。

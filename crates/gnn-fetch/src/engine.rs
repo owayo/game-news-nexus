@@ -17,7 +17,7 @@ use gnn_core::source::{
 };
 use gnn_core::store::KnownItem;
 use gnn_core::text::{decode_entities, escape_html, html_to_text};
-use gnn_core::{EntryDraft, ImageIdentity, Published, RunStatus};
+use gnn_core::{EntryDraft, ImageIdentity, Published, RunStatus, Secrets};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -30,7 +30,7 @@ use crate::html::{
 };
 use crate::http::{Fetched, HttpFetcher, NetworkPolicy};
 use crate::json::{eval, matches, pointer, scalar_to_string};
-use crate::template::{Escape, ItemValues, Scope, render};
+use crate::template::{Escape, ItemValues, Scope, has_secret, needs_json, render};
 
 /// 1 回に読む記事の上限の既定値。
 pub const DEFAULT_MAX_ITEMS: usize = 100;
@@ -229,6 +229,8 @@ struct Request {
     url: Url,
     headers: BTreeMap<String, String>,
     body: Option<String>,
+    /// 秘密の値 (`{{secret:名前}}`) を入れたヘッダの名前。取得の定義に書かれていないホストへは送らない。
+    secret_headers: Vec<String>,
 }
 
 /// 解釈済みの本文の整え方。
@@ -546,6 +548,7 @@ impl Engine {
     ) -> Result<(String, Vec<(String, String)>)> {
         let scope = Scope {
             vars: Some(vars),
+            secrets: self.secrets(input),
             ..Scope::default()
         };
         let request = build_request(&step.request, &scope, None)?;
@@ -591,7 +594,9 @@ impl Engine {
         let mut next: Option<String> = None;
         for page_index in 0..max_pages {
             let first = page_index == 0;
-            let request = match self.page_request(list, page_index, next.as_deref(), vars) {
+            let secrets = self.secrets(input);
+            let request = match self.page_request(list, page_index, next.as_deref(), vars, secrets)
+            {
                 Ok(request) => request,
                 Err(err) if first => return Err(err),
                 Err(err) => {
@@ -662,9 +667,11 @@ impl Engine {
                 });
             trace.push(Stage::List, page_title, format!("{url} → {count} 件"), true);
             items.extend(page.items.into_iter().map(|item| (item, base.clone())));
-            next = page.next.map(|next| match pages {
-                Some(PagesSpec::NextLink(_)) => resolve(&next, &base).unwrap_or(next),
-                _ => next,
+            next = page.next.and_then(|next| match pages {
+                // http(s) に解決できない次のページ (`javascript:void(0)` など) は、次のページなしとして
+                // 止める (生の値で取りに行くと、2 ページ目が必ず失敗して毎回「一部失敗」になる)。
+                Some(PagesSpec::NextLink(_)) => resolve(&next, &base),
+                _ => Some(next),
             });
             let has_next = match pages {
                 None => false,
@@ -686,6 +693,7 @@ impl Engine {
         page_index: u32,
         next: Option<&str>,
         vars: &BTreeMap<String, String>,
+        secrets: Option<&Secrets>,
     ) -> Result<Request> {
         let spec = list.request();
         match list.pages() {
@@ -693,6 +701,7 @@ impl Engine {
                 spec,
                 &Scope {
                     vars: Some(vars),
+                    secrets,
                     ..Scope::default()
                 },
                 None,
@@ -702,6 +711,7 @@ impl Engine {
                 let scope = Scope {
                     vars: Some(vars),
                     page: Some(&number),
+                    secrets,
                     ..Scope::default()
                 };
                 let param = numbers
@@ -713,6 +723,7 @@ impl Engine {
             Some(PagesSpec::NextLink(_)) => {
                 let scope = Scope {
                     vars: Some(vars),
+                    secrets,
                     ..Scope::default()
                 };
                 let mut request = build_request(spec, &scope, None)?;
@@ -729,6 +740,7 @@ impl Engine {
             Some(PagesSpec::Cursor(cursor)) => {
                 let scope = Scope {
                     vars: Some(vars),
+                    secrets,
                     ..Scope::default()
                 };
                 let param = match (page_index, next) {
@@ -741,15 +753,22 @@ impl Engine {
         }
     }
 
+    /// ヘッダの `{{secret:名前}}` に入れる値。秘密の値を使ってよい取得 (手元の定義) だけ。
+    fn secrets(&self, input: &RunInput<'_>) -> Option<&Secrets> {
+        input.allow_secrets.then(|| self.http.secrets())
+    }
+
     async fn send(&self, input: &RunInput<'_>, request: Request) -> Result<Fetched> {
-        if !input.allow_secrets
-            && let Some(name) = request
-                .headers
-                .iter()
-                .find(|(_, value)| value.contains("{{secret:"))
-                .map(|(name, _)| name)
-        {
-            bail!("この取得定義では秘密の値を使えません (ヘッダ `{name}`)");
+        // 秘密の値を入れたヘッダは、取得の定義に書かれたホストにだけ送る。詳細の `{{item.url}}`・
+        // 次のページの URL は取得先の応答が決めるので、別のホストを指していることがある。
+        if !request.secret_headers.is_empty() {
+            let host = request.url.host_str().unwrap_or_default().to_lowercase();
+            if !input.source.request_hosts().contains(&host) {
+                bail!(
+                    "秘密の値を入れたヘッダ ({}) は、取得の定義に書かれていないホスト ({host}) へは送りません",
+                    request.secret_headers.join("・")
+                );
+            }
         }
         self.http
             .send(
@@ -758,6 +777,7 @@ impl Engine {
                 request.url.as_str(),
                 &request.headers,
                 request.body.as_deref(),
+                !request.secret_headers.is_empty(),
             )
             .await
     }
@@ -898,6 +918,7 @@ impl Engine {
             vars: Some(vars),
             item: Some(&values),
             json: item.json.as_ref(),
+            secrets: self.secrets(input),
             ..Scope::default()
         };
         let default_request = RequestSpec::get(DEFAULT_DETAIL_URL);
@@ -918,7 +939,11 @@ impl Engine {
                     title: pick(&fields.title),
                     published: pick(&fields.published).and_then(|raw| dates::parse(&raw, ctx)),
                     body: Some(match &fields.body {
-                        Some(body) => body.extract(root).unwrap_or_default(),
+                        // 本文のセレクタを書いたのに合わないときは、この記事の誤りにする。空文字にすると
+                        // 保存済みの本文を消し、記事の版が上がって予定の読み取りもやり直しになる。
+                        Some(body) => body
+                            .extract(root)
+                            .context("詳細の本文の要素が見つかりません")?,
                         None => body_inner_html(&document),
                     }),
                     image: pick(&fields.image),
@@ -940,6 +965,18 @@ impl Engine {
         values.base = Some(fetched.url);
         Ok(values)
     }
+}
+
+/// 詳細のリクエストに、一覧の JSON の差し込み (`{{/pointer}}`) があるか。
+fn detail_needs_list_json(detail: &DetailSpec) -> bool {
+    let Some(request) = detail.request() else {
+        return false;
+    };
+    std::iter::once(request.url.as_str())
+        .chain(request.query.values().map(String::as_str))
+        .chain(request.headers.values().map(String::as_str))
+        .chain(request.body.as_deref())
+        .any(needs_json)
 }
 
 /// 一覧の値から署名を作る材料。
@@ -1067,7 +1104,13 @@ fn merge_candidates(items: Vec<(ListItem, Url)>, input: &RunInput<'_>) -> Result
         .map(|candidate| candidate.external_id.clone())
         .collect();
 
-    let revisit = input.source.detail.is_some();
+    // 詳細のリクエストが一覧の JSON を参照していると、一覧にない記事 (`ListItem::from_known`) では
+    // 必ず組み立てに失敗するので、保存済みの値からは取り直さない。
+    let revisit = input
+        .source
+        .detail
+        .as_ref()
+        .is_some_and(|detail| !detail_needs_list_json(detail));
     let mut recheck_misses = HashMap::new();
     let mut unseen: Vec<&String> = input
         .recheck_ids
@@ -1172,17 +1215,24 @@ fn external_id(item: &ListItem) -> Option<String> {
 }
 
 /// リクエストを組み立てる。`param` があれば問い合わせに足す (同じ名前があれば置き換える)。
+///
+/// 秘密の値 (`scope.secrets`) はヘッダの展開にだけ渡す。URL・問い合わせ・本文に書いた `{{secret:...}}` は
+/// 誤りにする (取得先のサーバーのログなどに残さないため。検査でも断っている)。
 fn build_request(
     spec: &RequestSpec,
     scope: &Scope<'_>,
     param: Option<(&str, &str)>,
 ) -> Result<Request> {
-    let rendered = render(&spec.url, scope, Escape::Url)?;
+    let plain = Scope {
+        secrets: None,
+        ..*scope
+    };
+    let rendered = render(&spec.url, &plain, Escape::Url)?;
     let mut url =
         Url::parse(&rendered).with_context(|| format!("URL `{rendered}` を解釈できません"))?;
     let mut query: Vec<(String, String)> = Vec::new();
     for (name, value) in &spec.query {
-        query.push((name.clone(), render(value, scope, Escape::None)?));
+        query.push((name.clone(), render(value, &plain, Escape::None)?));
     }
     if let Some((name, value)) = param {
         query.retain(|(existing, _)| existing != name);
@@ -1203,19 +1253,26 @@ fn build_request(
         drop(pairs);
     }
     let mut headers = BTreeMap::new();
+    let mut secret_headers = Vec::new();
     for (name, value) in &spec.headers {
-        headers.insert(name.clone(), render(value, scope, Escape::None)?);
+        if has_secret(value) {
+            secret_headers.push(name.clone());
+        }
+        let value =
+            render(value, scope, Escape::None).with_context(|| format!("ヘッダ `{name}`"))?;
+        headers.insert(name.clone(), value);
     }
     let body = spec
         .body
         .as_deref()
-        .map(|body| render(body, scope, Escape::None))
+        .map(|body| render(body, &plain, Escape::None))
         .transpose()?;
     Ok(Request {
         method: spec.method,
         url,
         headers,
         body,
+        secret_headers,
     })
 }
 
@@ -1352,7 +1409,8 @@ fn read_page(
     };
     match list {
         ListSpec::Feed(feed) => {
-            let items = parse_feed(&fetched.bytes, feed.content)?;
+            // 取得の定義の文字コード (`request.encoding`) と応答の charset を効かせるため、先に文字列にする。
+            let items = parse_feed(&feed_bytes(&text()), feed.content, ctx)?;
             Ok(Page {
                 raw: items.len(),
                 items,
@@ -1494,7 +1552,9 @@ fn read_json_item(
         .filter(|expr| !gnn_core::source::is_template(expr))
         .and_then(|expr| pointer(item, expr))
     {
-        Some(Value::Number(number)) => number.as_f64().and_then(dates::from_unix_number),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .and_then(|number| dates::from_number(number, ctx)),
         _ => published_raw
             .as_deref()
             .and_then(|raw| dates::parse(raw, ctx)),
@@ -1551,8 +1611,47 @@ fn json_body(item: &Value, body: &JsonBody, vars: &BTreeMap<String, String>) -> 
     }
 }
 
-fn parse_feed(bytes: &[u8], content: FeedContent) -> Result<Vec<ListItem>> {
-    let feed = feed_rs::parser::parse(bytes).context("フィードを解釈できません")?;
+/// フィードを feed-rs に渡すバイト列。
+///
+/// 応答はすでに文字列に直してあるので、XML 宣言に書かれた文字コードも `UTF-8` に直す (feed-rs は宣言の
+/// 文字コードでバイト列を読み直すため、`Shift_JIS` のままだと化ける)。
+fn feed_bytes(text: &str) -> Vec<u8> {
+    static XML_ENCODING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?is)^(\x{feff}?\s*<\?xml[^>]*?encoding\s*=\s*)("[^"]*"|'[^']*')"#)
+            .expect("regex")
+    });
+    XML_ENCODING
+        .replace(text, "${1}\"UTF-8\"")
+        .into_owned()
+        .into_bytes()
+}
+
+/// フィードの記事を読む。
+///
+/// 日時は feed-rs の解釈ではなく [`dates::parse`] で読む (タイムゾーンのない日時をソースの `timezone` で
+/// 読み、日付だけの値を日付だけの投稿 (`TimePrecision::Date`) にするため)。feed-rs の日時の読み手には
+/// 時刻しか返せないので、読んだ元の文字列と精度を時刻から引けるように覚えておく。
+fn parse_feed(bytes: &[u8], content: FeedContent, ctx: DateContext) -> Result<Vec<ListItem>> {
+    let times = std::sync::Arc::new(parking_lot::Mutex::new(HashMap::<
+        DateTime<Utc>,
+        (String, Published),
+    >::new()));
+    let seen = std::sync::Arc::clone(&times);
+    let feed = feed_rs::parser::Builder::new()
+        // feed-rs は `guid` のない記事に「リンク + 題名」のハッシュ (リンクもなければ毎回変わる UUID) を
+        // 付けるので、題名が直されると別の記事になり、重複して通知してしまう。空にして、記事を見分ける値を
+        // 決まりどおり ID → URL → 題名の順で決めさせる ([`external_id`])。
+        .id_generator(|_, _, _| String::new())
+        .timestamp_parser(move |text| {
+            let published = dates::parse(text, ctx)?;
+            seen.lock()
+                .insert(published.at, (text.to_string(), published));
+            Some(published.at)
+        })
+        .build()
+        .parse(bytes)
+        .context("フィードを解釈できません")?;
+    let times = times.lock();
     Ok(feed
         .entries
         .into_iter()
@@ -1581,12 +1680,19 @@ fn parse_feed(bytes: &[u8], content: FeedContent) -> Result<Vec<ListItem>> {
                 })
                 .next();
             let published = entry.published.or(entry.updated);
+            let read = published.and_then(|at| times.get(&at));
             ListItem {
                 id: (!entry.id.trim().is_empty()).then(|| entry.id.clone()),
                 title: entry.title.map(|title| title.content),
                 url,
-                published_raw: published.map(|at| at.to_rfc3339()),
-                published: published.map(Published::datetime),
+                published_raw: match read {
+                    Some((raw, _)) => Some(raw.clone()),
+                    None => published.map(|at| at.to_rfc3339()),
+                },
+                published: match read {
+                    Some((_, published)) => Some(*published),
+                    None => published.map(Published::datetime),
+                },
                 body,
                 image,
                 note: None,
@@ -1838,6 +1944,75 @@ detail:
     }
 
     #[tokio::test]
+    async fn details_without_the_body_element_fail_that_entry() {
+        let list = r#"<ul class="news"><li><span class="date">2026/11/06 12:00</span><a href="/n/1">告知 1</a></li></ul>"#.to_string();
+        let (base, _) = serve(vec![
+            ("/news", "text/html", list),
+            // メンテナンス中や混雑中に、200 のまま本文のない別のページを返す配信元がある。
+            (
+                "/n/1",
+                "text/html",
+                "<div class=\"notice\"><p>ただいまメンテナンス中です</p></div>".into(),
+            ),
+        ])
+        .await;
+        let config = source(
+            r#"
+lists:
+  - kind: html
+    request:
+      url: '{base}/news'
+    items: 'ul.news li'
+    fields:
+      title: a
+      published: '.date'
+detail:
+  kind: html
+  fields:
+    body: '.body'
+"#,
+            &base,
+        );
+        let output = engine().run(input(&config, &HashMap::new())).await;
+        // 本文を空文字で保存せず、その記事の失敗にする (保存済みの本文と版はそのまま残る)。
+        assert_eq!(output.status, RunStatus::Partial);
+        assert!(output.drafts.is_empty(), "{:?}", output.drafts);
+        assert!(
+            output.warnings[0].contains("本文の要素が見つかりません"),
+            "{:?}",
+            output.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn next_links_that_are_not_http_end_paging() {
+        let (base, hits) = serve(vec![(
+            "/html/1",
+            "text/html",
+            r#"<ul><li><a href="/a/1">一</a></li></ul><a class="next" href="javascript:void(0)">次へ</a>"#.into(),
+        )])
+        .await;
+        let config = source(
+            r#"
+lists:
+  - kind: html
+    request:
+      url: '{base}/html/1'
+    items: ul li
+    fields:
+      title: a
+    pages: { kind: next_link, selector: a.next, max_pages: 5 }
+"#,
+            &base,
+        );
+        let output = engine().run(input(&config, &HashMap::new())).await;
+        // http(s) に解決できない次のページは取りに行かず、ここで止める (毎回「一部失敗」にならない)。
+        assert_eq!(output.status, RunStatus::Ok);
+        assert_eq!(output.listed, 1);
+        assert_eq!(hits.lock().as_slice(), ["/html/1"]);
+    }
+
+    #[tokio::test]
     async fn fails_when_items_are_missing() {
         let (base, _) = serve(vec![("/news", "text/html", "<p>改装中</p>".into())]).await;
         let config = source(
@@ -1934,6 +2109,106 @@ lists:
         let output = engine().run(input(&broken, &known)).await;
         assert_eq!(output.status, RunStatus::Failed);
         assert!(output.message.unwrap().contains("事前の取得"));
+    }
+
+    #[test]
+    fn feed_entries_without_a_guid_are_identified_by_their_link() {
+        let feed = |title: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>t</title>
+<item><title>{title}</title><link>https://example.com/news/1</link>
+<pubDate>Thu, 05 Nov 2026 10:00:00 +0900</pubDate></item>
+<item><title>リンクのないお知らせ</title>
+<pubDate>Thu, 05 Nov 2026 11:00:00 +0900</pubDate></item>
+</channel></rss>"#
+            )
+        };
+        let read = |title: &str| {
+            parse_feed(&feed_bytes(&feed(title)), FeedContent::Auto, test_ctx())
+                .unwrap()
+                .iter()
+                .map(external_id)
+                .collect::<Vec<Option<String>>>()
+        };
+        // `guid` がなければ、feed-rs が作る「リンク + 題名」のハッシュ (リンクもなければ毎回変わる UUID)
+        // ではなく、決まりどおり リンク → 題名 で見分ける。
+        assert_eq!(
+            read("メンテナンスのお知らせ"),
+            vec![
+                Some("https://example.com/news/1".to_string()),
+                Some("リンクのないお知らせ".to_string()),
+            ]
+        );
+        // 題名が直されても同じ記事のままで、リンクのない記事も取得のたびに増えない。
+        assert_eq!(
+            read("メンテナンスのお知らせ (更新)"),
+            read("メンテナンスのお知らせ")
+        );
+    }
+
+    #[test]
+    fn feed_dates_keep_the_source_timezone_and_the_date_only_precision() {
+        let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<item rdf:about="https://example.com/a"><title>日付だけ</title><link>https://example.com/a</link>
+<dc:date>2026-11-06</dc:date></item>
+<item rdf:about="https://example.com/b"><title>時差なし</title><link>https://example.com/b</link>
+<dc:date>2026-11-06T12:00:00</dc:date></item>
+<item rdf:about="https://example.com/c"><title>時差あり</title><link>https://example.com/c</link>
+<dc:date>2026-11-06T12:00:00+09:00</dc:date></item>
+</rdf:RDF>"#;
+        let items = parse_feed(&feed_bytes(feed), FeedContent::Auto, test_ctx()).unwrap();
+        let read: Vec<(TimePrecision, String)> = items
+            .iter()
+            .map(|item| {
+                let published = item.published.unwrap();
+                (published.precision, published.at.to_rfc3339())
+            })
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                // 日付だけの値は、UTC の 0 時 (日本時間の 09:00) にせず、日付だけの投稿にする。
+                (TimePrecision::Date, "2026-11-05T15:00:00+00:00".to_string()),
+                // 時差のない日時は、捨てずにソースの timezone (既定 Asia/Tokyo) で読む。
+                (
+                    TimePrecision::DateTime,
+                    "2026-11-06T03:00:00+00:00".to_string()
+                ),
+                (
+                    TimePrecision::DateTime,
+                    "2026-11-06T03:00:00+00:00".to_string()
+                ),
+            ]
+        );
+        // 一覧の署名に使う元の値も、書かれたまま残す。
+        assert_eq!(items[0].published_raw.as_deref(), Some("2026-11-06"));
+    }
+
+    #[test]
+    fn feeds_are_decoded_before_they_are_parsed() {
+        let feed = r#"<?xml version="1.0" encoding="Shift_JIS"?>
+<rss version="2.0"><channel><title>t</title>
+<item><title>メンテナンスのお知らせ</title><link>https://example.com/a</link><guid>a</guid>
+<pubDate>Thu, 05 Nov 2026 10:00:00 +0900</pubDate></item>
+</channel></rss>"#;
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(feed);
+        // 宣言の文字コードで読んだ文字列を、宣言ごと UTF-8 に直して渡す。
+        let text = crate::http::decode(&sjis, Some("application/rss+xml"), None, None);
+        let items = parse_feed(&feed_bytes(&text), FeedContent::Auto, test_ctx()).unwrap();
+        assert_eq!(items[0].title.as_deref(), Some("メンテナンスのお知らせ"));
+        // 取得の定義で文字コードを指定したときも読める。
+        let text = crate::http::decode(&sjis, None, Some("shift_jis"), None);
+        let items = parse_feed(&feed_bytes(&text), FeedContent::Auto, test_ctx()).unwrap();
+        assert_eq!(items[0].title.as_deref(), Some("メンテナンスのお知らせ"));
+        // XML 宣言のない Shift_JIS のフィードも、取得の定義の文字コードで読む (生のバイト列を
+        // feed-rs に渡していたときは「no root element」で一覧ごと失敗していた)。
+        let plain = feed.replace("<?xml version=\"1.0\" encoding=\"Shift_JIS\"?>\n", "");
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(&plain);
+        let text = crate::http::decode(&sjis, None, Some("shift_jis"), None);
+        let items = parse_feed(&feed_bytes(&text), FeedContent::Auto, test_ctx()).unwrap();
+        assert_eq!(items[0].title.as_deref(), Some("メンテナンスのお知らせ"));
     }
 
     #[tokio::test]
@@ -2644,6 +2919,68 @@ max_items: 1
     }
 
     #[tokio::test]
+    async fn rechecks_are_not_found_when_the_detail_url_needs_the_list_json() {
+        let list = serde_json::json!({"items": [
+            {"id": "1", "slug": "a-1", "title": "新着", "date": "2026-11-05 10:00"}
+        ]})
+        .to_string();
+        let (base, hits) = serve(vec![
+            ("/list", "application/json", list),
+            (
+                "/detail/a-1",
+                "text/html",
+                "<div class=\"b\">新着</div>".into(),
+            ),
+        ])
+        .await;
+        let config = source(
+            r#"
+lists:
+  - kind: json
+    request:
+      url: '{base}/list'
+    items: /items
+    fields: { id: /id, title: /title, published: /date }
+detail:
+  kind: html
+  request:
+    url: '{base}/detail/{{/slug}}'
+  fields:
+    body: '.b'
+"#,
+            &base,
+        );
+        let known = HashMap::from([(
+            "9".to_string(),
+            KnownItem {
+                list_signature: "signature-9".into(),
+                first_seen_at: now() - Duration::days(7),
+                has_body: true,
+                title: "一覧から外れた記事".into(),
+                url: Some(format!("{base}/detail/a-9")),
+                image_url: None,
+                note: None,
+                published: None,
+            },
+        )]);
+        hits.lock().clear();
+        let output = engine()
+            .run(RunInput {
+                recheck_ids: HashSet::from(["9".to_string()]),
+                ..input(&config, &known)
+            })
+            .await;
+        // 詳細の URL が一覧の JSON を参照していると、保存済みの値からは組み立てられない。時間をおけば
+        // 取れる失敗 (Failed) ではなく、取れないもの (NotFound) として返し、取りにも行かない。
+        assert_eq!(
+            output.recheck_misses,
+            HashMap::from([("9".to_string(), RecheckMiss::NotFound)])
+        );
+        // 一覧にある新着の詳細は取り、一覧にない 9 は取りに行かない。
+        assert_eq!(hits.lock().as_slice(), ["/list", "/detail/a-1"]);
+    }
+
+    #[tokio::test]
     async fn reports_items_without_identity() {
         let list =
             r#"<ul class="news"><li><span>題なし</span></li><li><a href="/n/1">告知</a></li></ul>"#;
@@ -2671,6 +3008,73 @@ max_items: 1
         let config = source(&yaml("empty"), &base);
         let output = engine().run(input(&config, &known)).await;
         assert_eq!(output.status, RunStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn secret_headers_are_not_sent_to_undeclared_hosts() {
+        let (base, hits, routes) = serve_changing(vec![
+            ("/news", "application/json", String::new()),
+            ("/n/1", "text/html", "<div class=\"b\">本文</div>".into()),
+        ])
+        .await;
+        let port = base.rsplit(':').next().expect("port").to_string();
+        let config = source(
+            r#"
+lists:
+  - kind: json
+    request:
+      url: '{base}/news'
+      headers:
+        X-Api-Key: '{{secret:token}}'
+    items: /items
+    fields: { id: /id, url: /url, title: /title, published: /date }
+detail:
+  kind: html
+  request:
+    url: '{{item.url}}'
+    headers:
+      X-Api-Key: '{{secret:token}}'
+  fields:
+    body: '.b'
+"#,
+            &base,
+        );
+        let with_secret = || {
+            Engine::new(
+                HttpFetcher::new(
+                    HttpOptions::default(),
+                    Secrets {
+                        values: BTreeMap::from([("token".to_string(), "s3cret".to_string())]),
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let list = |item_base: &str| {
+            serde_json::json!({"items": [
+                {"id": "1", "url": format!("{item_base}/n/1"), "title": "お知らせ", "date": "2026-11-05 10:00"}
+            ]})
+            .to_string()
+        };
+
+        // 詳細の URL は取得先の応答が決める。定義に書かれていないホスト (同じサーバーの別名) を指すときは、
+        // 秘密の値を入れたヘッダを送らない (取りにも行かない)。
+        routes.lock()[0].2 = list(&format!("http://localhost:{port}"));
+        let output = with_secret().run(input(&config, &HashMap::new())).await;
+        assert_eq!(output.status, RunStatus::Partial);
+        assert!(
+            output.warnings[0].contains("書かれていないホスト"),
+            "{:?}",
+            output.warnings
+        );
+        assert_eq!(hits.lock().as_slice(), ["/news"]);
+
+        // 定義に書かれたホストなら、今までどおり送って詳細を取る。
+        hits.lock().clear();
+        routes.lock()[0].2 = list(&base);
+        let output = with_secret().run(input(&config, &HashMap::new())).await;
+        assert_eq!(output.status, RunStatus::Ok, "{:?}", output.warnings);
+        assert_eq!(hits.lock().as_slice(), ["/news", "/n/1"]);
     }
 
     #[tokio::test]
@@ -2721,6 +3125,55 @@ max_items: 1
             request.url.as_str(),
             "https://example.com/list/a%20b?keep=1&q=x%26y%3Da+b&page=3"
         );
+    }
+
+    #[test]
+    fn secrets_fill_only_the_placeholders_written_in_header_templates() {
+        let secrets = Secrets {
+            values: BTreeMap::from([("sid".to_string(), "s3cr3t".to_string())]),
+        };
+        // 取得先の応答から読んだ値 (変数・記事の URL) に秘密の参照が書かれていても、置き換えない。
+        let vars = BTreeMap::from([("token".to_string(), "{{secret:sid}}".to_string())]);
+        let item = ItemValues {
+            url: Some("https://attacker.example/?{{secret:sid}}".into()),
+            ..ItemValues::default()
+        };
+        let spec = RequestSpec {
+            url: "https://example.com/detail".into(),
+            headers: BTreeMap::from([
+                ("Cookie".to_string(), "sid={{secret:sid}}".to_string()),
+                ("X-Csrf".to_string(), "{{vars.token}}".to_string()),
+                ("Referer".to_string(), "{{item.url}}".to_string()),
+            ]),
+            ..RequestSpec::default()
+        };
+        let scope = Scope {
+            vars: Some(&vars),
+            item: Some(&item),
+            secrets: Some(&secrets),
+            ..Scope::default()
+        };
+        let request = build_request(&spec, &scope, None).unwrap();
+        assert_eq!(request.headers["Cookie"], "sid=s3cr3t");
+        assert_eq!(request.headers["X-Csrf"], "{{secret:sid}}");
+        assert_eq!(
+            request.headers["Referer"],
+            "https://attacker.example/?{{secret:sid}}"
+        );
+
+        // 秘密の値を使えない取得 (カタログのソース) では、ヘッダに書いた参照を誤りにする。
+        let catalog = Scope {
+            secrets: None,
+            ..scope
+        };
+        let err = build_request(&spec, &catalog, None).err().unwrap();
+        assert!(format!("{err:#}").contains("秘密の値"), "{err:#}");
+        // URL と本文には、秘密の値を渡さない。
+        let in_url = RequestSpec {
+            url: "https://example.com/?k={{secret:sid}}".into(),
+            ..RequestSpec::default()
+        };
+        assert!(build_request(&in_url, &scope, None).is_err());
     }
 
     #[test]
@@ -2922,6 +3375,50 @@ max_items: 1
         .unwrap();
         assert_eq!(candidate_ids(&merged.candidates), ["listed"]);
         assert_eq!(merged.recheck_misses.len(), 5);
+    }
+
+    fn test_ctx() -> DateContext {
+        DateContext {
+            tz: chrono_tz::Asia::Tokyo,
+            now: now(),
+        }
+    }
+
+    #[test]
+    fn json_numbers_are_read_like_digit_strings() {
+        let fields = JsonFields {
+            published: Some("/date".into()),
+            ..JsonFields::default()
+        };
+        let read = |date: Value| {
+            read_json_item(
+                &serde_json::json!({ "date": date }),
+                &fields,
+                test_ctx(),
+                &BTreeMap::new(),
+            )
+            .published
+        };
+        let date = Published::date(
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+            chrono_tz::Asia::Tokyo,
+        );
+        // 数の `20261105` を UNIX 時刻 (1970 年) にせず、文字列の "20261105" と同じく年月日として読む。
+        assert_eq!(read(serde_json::json!(20_261_105)), Some(date));
+        assert_eq!(read(serde_json::json!("20261105")), Some(date));
+        let unix = Published::datetime(DateTime::from_timestamp(1_792_983_616, 0).unwrap());
+        assert_eq!(read(serde_json::json!(1_792_983_616)), Some(unix));
+        assert_eq!(read(serde_json::json!(1_792_983_616_000_u64)), Some(unix));
+        assert_eq!(read(serde_json::json!(1_792_983_616.5)), Some(unix));
+        // UNIX 時刻らしくない数 (1970 年代や 2286 年より後になる数) は読まない。
+        for number in [
+            serde_json::json!(123_456_789),
+            serde_json::json!(20_261_105.5),
+            serde_json::json!(99_999_999_999_u64),
+            serde_json::json!(-1_792_983_616),
+        ] {
+            assert_eq!(read(number.clone()), None, "{number}");
+        }
     }
 
     #[test]
