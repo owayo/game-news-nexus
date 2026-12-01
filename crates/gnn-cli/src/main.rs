@@ -191,10 +191,73 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").trim_end().to_string()
 }
 
+/// `gnn try` で指定した ID のうち、試せないもの (指定した順。重ねて指定したものは 1 つ)。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MissingIds<'a> {
+    /// カタログにない ID (打ち間違いなど)。
+    unknown: Vec<&'a str>,
+    /// ファイルはあるが読めない (書式の誤り・より新しいアプリが要るなど) ソースの ID。
+    unreadable: Vec<&'a str>,
+}
+
+impl<'a> MissingIds<'a> {
+    fn find(catalog: &Catalog, ids: &'a [String]) -> Self {
+        // 読めなかったファイル (sources/<グループ>/<id>.yaml) の ID
+        let unreadable_ids: HashSet<&str> = catalog
+            .problems()
+            .iter()
+            .filter_map(|problem| source_id(&problem.path))
+            .chain(catalog.unavailable().iter().map(|entry| entry.id.as_str()))
+            .collect();
+        let mut missing = Self::default();
+        let mut seen = HashSet::new();
+        for id in ids.iter().map(String::as_str) {
+            if catalog.get(id).is_some() || !seen.insert(id) {
+                continue;
+            }
+            if unreadable_ids.contains(id) {
+                missing.unreadable.push(id);
+            } else {
+                missing.unknown.push(id);
+            }
+        }
+        missing
+    }
+
+    /// 試せない ID があれば、その説明。
+    fn message(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.unknown.is_empty() {
+            parts.push(format!(
+                "ID {} のソースはカタログにありません",
+                self.unknown.join(", ")
+            ));
+        }
+        if !self.unreadable.is_empty() {
+            parts.push(format!(
+                "ID {} のソースは読めないので試せません (上の問題を直してください)",
+                self.unreadable.join(", ")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("。"))
+    }
+}
+
+/// `sources/<グループ>/<id>.yaml` の ID。
+fn source_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("sources/")?;
+    let stem = rest
+        .strip_suffix(".yaml")
+        .or_else(|| rest.strip_suffix(".yml"))?;
+    let (_group, id) = stem.split_once('/')?;
+    (!id.contains('/')).then_some(id)
+}
+
 /// 実際のサイトから取得してみる。失敗がなければ `true`。
 ///
-/// 成人向けのソース (`adult: true`) は、`adult_consent` (`--adult-consent`) のときだけ試す。
-/// ID で指定していて印がなければ、通信する前に誤りにする。
+/// 指定した ID にカタログにないもの (打ち間違いなど) や読めないソースがあれば、通信する前に誤りにする
+/// (ほかの ID だけを試して通ったように見せない)。成人向けのソース (`adult: true`) は、`adult_consent`
+/// (`--adult-consent`) のときだけ試す。ID で指定していて印がなければ、通信する前に誤りにする。
 async fn try_sources(
     dir: &Path,
     ids: &[String],
@@ -204,6 +267,9 @@ async fn try_sources(
     let (catalog, _) = read_catalog(dir)?;
     for problem in catalog.problems() {
         report(&problem.path, &problem.message);
+    }
+    if let Some(message) = MissingIds::find(&catalog, ids).message() {
+        anyhow::bail!(message);
     }
     if !adult_consent {
         let named: Vec<&str> = catalog
@@ -225,7 +291,6 @@ async fn try_sources(
     )?);
     let known = HashMap::new();
     let mut ok = catalog.problems().is_empty();
-    let mut tried = 0;
     let mut skipped_adult = 0;
     for entry in catalog.entries() {
         let source = &entry.source;
@@ -236,7 +301,6 @@ async fn try_sources(
             skipped_adult += 1;
             continue;
         }
-        tried += 1;
         let started = std::time::Instant::now();
         let output = engine
             .run(RunInput {
@@ -333,9 +397,6 @@ async fn try_sources(
             "成人向けのソース {skipped_adult} 件は試していません (18 歳以上で、成人向けの内容を取得することに同意する場合は --adult-consent)"
         );
     }
-    if tried == 0 && skipped_adult == 0 && !ids.is_empty() {
-        anyhow::bail!("ID {} のソースはカタログにありません", ids.join(", "));
-    }
     Ok(ok)
 }
 
@@ -425,4 +486,104 @@ fn convert(input: &Path, out_dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GROUPS: &str = "groups:\n  - id: dmm\n    name: DMM GAMES\n";
+
+    const MIST: &str = r#"
+schema: 2
+min_app_version: '26.11.6'
+id: mist
+name: ミスト
+icon: 'https://example.com/icon.png'
+lists:
+  - kind: json
+    request:
+      url: 'https://example.com/api/news'
+    items: /articles
+    fields:
+      id: /id
+      title: /title
+"#;
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    /// 読めるソース (mist)・書式の誤ったソース (broken)・より新しいアプリが要るソース (later)。
+    fn catalog() -> Catalog {
+        let later = MIST
+            .replace("id: mist", "id: later")
+            .replace("'26.11.6'", "'99.1.100'");
+        Catalog::from_files(
+            [
+                ("groups.yaml", GROUPS.to_string()),
+                ("sources/dmm/mist.yaml", MIST.to_string()),
+                ("sources/dmm/broken.yaml", "id: [".to_string()),
+                ("sources/dmm/later.yaml", later),
+            ],
+            None,
+        )
+    }
+
+    #[test]
+    fn finds_ids_that_cannot_be_tried() {
+        let catalog = catalog();
+        assert_eq!(catalog.entries().len(), 1, "{:?}", catalog.problems());
+        let ids = ids(&["mist", "mitt", "broken", "mitt", "later"]);
+        let missing = MissingIds::find(&catalog, &ids);
+        assert_eq!(
+            missing,
+            MissingIds {
+                unknown: vec!["mitt"],
+                unreadable: vec!["broken", "later"],
+            }
+        );
+        let message = missing.message().unwrap();
+        assert!(
+            message.contains("ID mitt のソースはカタログにありません"),
+            "{message}"
+        );
+        assert!(
+            message.contains("ID broken, later のソースは読めないので試せません"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn known_ids_and_no_ids_can_be_tried() {
+        let catalog = catalog();
+        assert_eq!(MissingIds::find(&catalog, &ids(&["mist"])).message(), None);
+        assert_eq!(MissingIds::find(&catalog, &[]).message(), None);
+    }
+
+    #[test]
+    fn reads_the_id_from_the_source_path() {
+        assert_eq!(source_id("sources/dmm/mist.yaml"), Some("mist"));
+        assert_eq!(source_id("sources/dmm/mist.yml"), Some("mist"));
+        assert_eq!(source_id("sources/flat.yaml"), None);
+        assert_eq!(source_id("sources/a/b/c.yaml"), None);
+        assert_eq!(source_id("groups.yaml"), None);
+    }
+
+    /// 実在する ID と打ち間違えた ID を一緒に指定すると、実在する方を取得する前に誤りにする。
+    #[tokio::test]
+    async fn try_rejects_unknown_ids_before_fetching() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sources").join("dmm")).unwrap();
+        std::fs::write(dir.path().join("groups.yaml"), GROUPS).unwrap();
+        std::fs::write(
+            dir.path().join("sources").join("dmm").join("mist.yaml"),
+            MIST,
+        )
+        .unwrap();
+        let error = try_sources(dir.path(), &ids(&["mist", "mitt"]), 1, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "ID mitt のソースはカタログにありません");
+    }
 }
