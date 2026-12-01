@@ -161,10 +161,17 @@ impl NewsPage {
                     this.schedule_search(query, cx);
                 }
             }),
-            cx.subscribe(&app, |this, _, event, cx| match event {
+            cx.subscribe_in(&app, window, |this, _, event, window, cx| match event {
+                // 使うソースが変わったとき (off にした・成人向けの同意を切った・カタログから消えた) も
+                // 来るので、絞っているゲームを使わなくなっていれば絞り込みを外す (外すと読み直す)。
+                AppEvent::EntriesChanged => {
+                    if !this.drop_unavailable_filter(window, cx) {
+                        this.reload(cx);
+                    }
+                }
                 // 予定の表が変わった・予定の状態が変わる時刻が来たときも、上限の外の予定のある記事と
                 // 並びを決め直すために読み直す。
-                AppEvent::EntriesChanged | AppEvent::AgendaChanged => this.reload(cx),
+                AppEvent::AgendaChanged => this.reload(cx),
                 AppEvent::ReadChanged { ids, read } => {
                     // 未読だけの一覧でも、読んだ記事は次に読み直すまで残す (見ている行を消さない)。
                     let ids: HashSet<_> = ids.iter().copied().collect();
@@ -263,6 +270,26 @@ impl NewsPage {
         }
     }
 
+    /// 絞っているゲームを使わなくなっていれば (サイドバーに出ない: off にした・成人向けの同意を切って
+    /// 隠した・カタログから消えた)、絞り込みを外す。外したら `true` (読み直しも済んでいる)。
+    ///
+    /// 残すと、見出しは「すべてのお知らせ」なのに、使わないソース (隠した成人向けの版を含む) の記事の
+    /// 題名が一覧に出続ける。
+    fn drop_unavailable_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let unavailable = self.filter.as_deref().is_some_and(|id| {
+            let app = self.app.read(cx);
+            app.hides(id)
+                || !app
+                    .enabled_ids(Channel::News)
+                    .iter()
+                    .any(|shown| shown == id)
+        });
+        if unavailable {
+            self.set_filter(None, window, cx);
+        }
+        unavailable
+    }
+
     /// 開き直したウィンドウで、前に開いていた記事を選ぶ (既読にはしない)。
     pub fn restore(
         &mut self,
@@ -273,6 +300,7 @@ impl NewsPage {
         cx: &mut Context<Self>,
     ) {
         self.set_filter(filter, window, cx);
+        self.drop_unavailable_filter(window, cx);
         self.set_schedule_filter(schedule, cx);
         if let Some(id) = selected {
             self.selected = Some(id);
@@ -341,6 +369,9 @@ impl NewsPage {
         EntryQuery {
             channel: Channel::News,
             source_ids: Some(match &self.filter {
+                // 隠すソースの記事は、絞り込みが残っていても読まない (絞り込みは使うソースが変わったときに
+                // 外すが、念のため)。
+                Some(id) if app.hides(id) => Vec::new(),
                 Some(id) => vec![id.clone()],
                 None => app.enabled_ids(Channel::News),
             }),
@@ -1075,8 +1106,13 @@ impl NewsPage {
             .into_iter();
         let first = badges.next();
         let rest: Vec<String> = badges.map(|badge| badge.text).collect();
-        let time = format::list_time(entry.published, entry.first_seen_at, now);
-        let full_time = SharedString::from(format::full_time(entry.published, entry.first_seen_at));
+        let post_tz = source.map_or(chrono_tz::Asia::Tokyo, |source| source.post_timezone());
+        let time = format::list_time(entry.published, entry.first_seen_at, now, post_tz);
+        let full_time = SharedString::from(format::full_time(
+            entry.published,
+            entry.first_seen_at,
+            post_tz,
+        ));
         let show_source = self.filter.is_none();
 
         v_flex()

@@ -445,7 +445,8 @@ enum EditorTab {
 enum TestState {
     Idle,
     Running,
-    Done(Box<RunOutput>),
+    /// 結果と、試した定義の投稿日時の地域時刻 (日付だけの投稿の日付を出すのに使う)。
+    Done(Box<RunOutput>, chrono_tz::Tz),
 }
 
 pub struct SourceEditor {
@@ -1028,12 +1029,13 @@ impl SourceEditor {
             return;
         }
         self.test = TestState::Running;
+        let post_tz = config.post_timezone();
         let receiver = self.app.read(cx).services().test_fetch(config, false, 5);
         self.test_task = cx.spawn(async move |this, cx| {
             let output = receiver.await;
             let _ = this.update(cx, |this, cx| {
                 this.test = match output {
-                    Ok(output) => TestState::Done(Box::new(output)),
+                    Ok(output) => TestState::Done(Box::new(output), post_tz),
                     Err(_) => TestState::Idle,
                 };
                 cx.notify();
@@ -1377,9 +1379,9 @@ impl SourceEditor {
                     .child("取得しています…")
                     .into_any_element(),
             ),
-            TestState::Done(output) => {
+            TestState::Done(output, post_tz) => {
                 let _ = cx;
-                Some(RunResult::new((**output).clone()).into_any_element())
+                Some(RunResult::new((**output).clone(), *post_tz).into_any_element())
             }
         }
     }

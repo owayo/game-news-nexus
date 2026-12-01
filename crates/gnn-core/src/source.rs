@@ -188,6 +188,16 @@ impl SourceConfig {
             .collect()
     }
 
+    /// 投稿日時に地域時刻の明記がないときに使う地域時刻 (`timezone`、なければ・解釈できなければ
+    /// `Asia/Tokyo`)。日付だけの投稿 (`TimePrecision::Date`) は、この地域時刻のその日の 0 時を持つので、
+    /// 日付を出すときもこの地域時刻で読む。
+    pub fn post_timezone(&self) -> chrono_tz::Tz {
+        self.timezone
+            .as_deref()
+            .and_then(|name| name.parse().ok())
+            .unwrap_or(chrono_tz::Asia::Tokyo)
+    }
+
     /// 本文の日時に地域時刻の明記がないときに使う地域時刻。
     /// `schedule.timezone` → `timezone` → `Asia/Tokyo` の順に決める (解釈できない名前は飛ばす)。
     pub fn schedule_timezone(&self) -> chrono_tz::Tz {

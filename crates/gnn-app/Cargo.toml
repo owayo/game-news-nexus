@@ -50,6 +50,8 @@ windows = { workspace = true, features = ["Win32_Graphics_Imaging", "Win32_UI_Wi
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile.workspace = true
+# テストで、ストアを読めない状態を作る (gnn-core と同じ版)
+rusqlite.workspace = true
 
 [build-dependencies]
 embed-resource.workspace = true

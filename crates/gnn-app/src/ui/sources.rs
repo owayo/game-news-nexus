@@ -1124,7 +1124,7 @@ impl SourcesPage {
                     .into_any_element(),
             ),
             Some((id, TestState::Done(output))) if *id == config.id => {
-                Some(RunResult::new((**output).clone()).into_any_element())
+                Some(RunResult::new((**output).clone(), config.post_timezone()).into_any_element())
             }
             _ => None,
         };

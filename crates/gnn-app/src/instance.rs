@@ -27,12 +27,17 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::services::ServiceEvent;
 
 /// `--quit` で待つ時間の上限 (依頼を伝える時間を含む)。終わるときの後始末は普通 1 秒もかからない。
 pub const QUIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// ウィンドウを出す依頼に答えなかった最初の起動 (終わる途中) が終わるのを、後から起動したアプリが待つ
+/// 上限。最初の起動の後始末は長くても `SHUTDOWN_TIMEOUT` (3 秒) とログの書き切り (1 秒ほど)。
+pub const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// 依頼を送り直す時間。先のアプリが起動の途中なら、ポートのファイルを書くまで少し待つ。
 const DELIVERY_WINDOW: Duration = Duration::from_secs(3);
 /// 依頼を送り直す・ロックを調べ直す間隔。
@@ -257,6 +262,23 @@ pub fn acquire(lock_path: &Path, port_file: &Path) -> io::Result<Instance> {
     })
 }
 
+/// ロックが外れるまで最大 `wait` 待って、最初の起動になる。外れなければ [`Instance::Secondary`]。
+///
+/// ウィンドウを出す依頼に答えなかった最初の起動 (終わる途中) が、終わるのを待つのに使う。
+pub fn acquire_when_released(
+    lock_path: &Path,
+    port_file: &Path,
+    wait: Duration,
+) -> io::Result<Instance> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match acquire(lock_path, port_file)? {
+            Instance::Secondary if Instant::now() < deadline => std::thread::sleep(RETRY_INTERVAL),
+            instance => return Ok(instance),
+        }
+    }
+}
+
 /// 先に起動しているアプリにウィンドウを出すよう伝える。伝えられたら `true`。
 /// 先のアプリが起動の途中なら、ポートのファイルを書くまで少し待つ。
 pub fn ask_primary_to_show(port_file: &Path) -> bool {
@@ -408,16 +430,33 @@ fn time_left(deadline: Instant, limit: Duration) -> io::Result<Duration> {
     }
 }
 
+/// 終わり始めたか。トレイの「終了」・Ctrl+Q・残さない設定でウィンドウを閉じる・`--quit` のどの経路で
+/// 終わるときも立てる (app.rs の `quit` と後始末、`--quit` の依頼)。
+///
+/// 立ったあと、待ち受けのスレッドはウィンドウを出す依頼に答えない。終わる途中のこちらではウィンドウを
+/// 出せないので、答えると後から起動したアプリも終わってしまい、どちらも残らない。答えをもらえなかった
+/// 後から起動したアプリは、こちらが終わってロックが外れるのを待って最初の起動になる (main.rs)。
+#[derive(Clone, Default)]
+pub struct Quitting(Arc<AtomicBool>);
+
+impl Quitting {
+    /// 終わり始めたことにする。初めて立てたら `true`。
+    pub fn begin(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// 後から起動したアプリからの依頼を受け付ける。
-pub fn listen(listener: Listener, events: flume::Sender<ServiceEvent>) {
+pub fn listen(listener: Listener, events: flume::Sender<ServiceEvent>, quitting: Quitting) {
     let Listener { socket, token } = listener;
     let reply = format!("ok {}\n", std::process::id());
     std::thread::Builder::new()
         .name("gnn-instance".into())
         .spawn(move || {
-            // 終わるよう頼まれた後は、ウィンドウを出す依頼に答えない (後から起動したアプリは、
-            // こちらが終わってから最初の起動になる。main.rs)。
-            let mut quitting = false;
             for mut stream in socket.incoming().flatten() {
                 let _ = stream.set_write_timeout(Some(MESSAGE_TIMEOUT));
                 let Ok(line) = read_line(&mut stream, Instant::now() + MESSAGE_TIMEOUT) else {
@@ -428,12 +467,12 @@ pub fn listen(listener: Listener, events: flume::Sender<ServiceEvent>) {
                     continue;
                 };
                 let event = match request {
-                    Request::Show if quitting => continue,
+                    // 終わり始めた後は、ウィンドウを出す依頼に答えない ([`Quitting`])。
+                    Request::Show if quitting.is_set() => continue,
                     Request::Show => Some(ServiceEvent::ShowWindow),
-                    // 重ねて頼まれても、終わるのは 1 度だけ。
-                    Request::Quit if quitting => None,
+                    // 重ねて頼まれても (ほかの経路で終わり始めていても)、終わるのは 1 度だけ。
+                    Request::Quit if !quitting.begin() => None,
                     Request::Quit => {
-                        quitting = true;
                         tracing::info!("後から起動したアプリ (--quit) に頼まれたので終わります");
                         Some(ServiceEvent::Quit)
                     }
@@ -515,8 +554,6 @@ use process::Process;
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead as _, BufReader};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -545,7 +582,7 @@ mod tests {
             panic!("最初の起動は Primary");
         };
         let (sender, receiver) = flume::unbounded();
-        listen(listener, sender);
+        listen(listener, sender, Quitting::default());
         (lock, receiver)
     }
 
@@ -697,7 +734,7 @@ mod tests {
             panic!("子のプロセスは最初の起動");
         };
         let (sender, receiver) = flume::unbounded();
-        listen(listener, sender);
+        listen(listener, sender, Quitting::default());
         fs::write(dir.join("ready"), "").unwrap();
         assert!(matches!(
             receiver.recv_timeout(Duration::from_secs(30)),
@@ -861,6 +898,48 @@ mod tests {
             Ok(ServiceEvent::Quit)
         ));
         assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn show_is_refused_while_quitting_by_any_route_and_the_second_launch_takes_over() {
+        let paths = paths();
+        let Instance::Primary { lock, listener } = acquire(&paths.lock, &paths.port).unwrap()
+        else {
+            panic!("最初の起動は Primary");
+        };
+        let (sender, receiver) = flume::unbounded();
+        let quitting = Quitting::default();
+        listen(listener, sender, quitting.clone());
+        // トレイの「終了」や Ctrl+Q で終わり始めた (`--quit` の依頼ではない)。
+        assert!(quitting.begin());
+        assert!(!quitting.begin(), "立てるのは 1 度だけ");
+        // 答えると、後から起動したアプリも終わってしまい、どちらも残らない。
+        let endpoint = Endpoint::read(&paths.port).unwrap();
+        assert!(send(&endpoint, Request::Show, soon()).is_err());
+        // 終わり始めたあとの `--quit` には答えるが、重ねて終わらせない。
+        send(&endpoint, Request::Quit, soon()).unwrap();
+        assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+
+        // 後から起動したアプリは、最初の起動が終わってロックが外れるのを待って、最初の起動になる。
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(lock);
+        });
+        assert!(matches!(
+            acquire_when_released(&paths.lock, &paths.port, Duration::from_secs(10)).unwrap(),
+            Instance::Primary { .. }
+        ));
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn taking_over_gives_up_when_the_first_launch_does_not_end() {
+        let paths = paths();
+        let (_lock, _receiver) = start_primary(&paths);
+        assert!(matches!(
+            acquire_when_released(&paths.lock, &paths.port, Duration::from_millis(300)).unwrap(),
+            Instance::Secondary
+        ));
     }
 
     /// 改行を送らずに 1 バイトずつ送り続ける相手。

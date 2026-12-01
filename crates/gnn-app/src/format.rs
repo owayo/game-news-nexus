@@ -1,17 +1,22 @@
 //! 日時などの表示用の書式。
 
 use chrono::{DateTime, Datelike as _, Local, NaiveDate, TimeZone, Utc};
+use chrono_tz::Tz;
 use gnn_core::{Published, TimePrecision};
 
 /// 一覧に出す日時。今日と昨日は「今日 05:00」「昨日 15:40」、それより前は日付だけ (今年なら
 /// 「11/06」、前の年なら「2025/11/06」)。日付だけの記事に時刻を補わず、投稿日時が分からない記事は
 /// 取得した日を「取得 11/13」と出す。
+///
+/// `post_tz` はソースの投稿日時の地域時刻 (`SourceConfig::post_timezone`)。日付だけの投稿はその地域時刻の
+/// 0 時を持つので、日付はその地域時刻で読む (端末の地域時刻に直すと、ソースより西の端末では前の日になる)。
 pub fn list_time(
     published: Option<Published>,
     first_seen_at: DateTime<Utc>,
     now: DateTime<Utc>,
+    post_tz: Tz,
 ) -> String {
-    list_time_in(published, first_seen_at, now, &Local)
+    list_time_in(published, first_seen_at, now, &Local, post_tz)
 }
 
 fn list_time_in<Z: TimeZone>(
@@ -19,6 +24,7 @@ fn list_time_in<Z: TimeZone>(
     first_seen_at: DateTime<Utc>,
     now: DateTime<Utc>,
     tz: &Z,
+    post_tz: Tz,
 ) -> String
 where
     Z::Offset: std::fmt::Display,
@@ -41,13 +47,19 @@ where
         }
     };
     match published {
-        Some(Published { at, precision }) => {
+        Some(Published {
+            at,
+            precision: TimePrecision::Date,
+        }) => {
+            let date = at.with_timezone(&post_tz).date_naive();
+            day(date).map_or_else(|| date_text(date), str::to_string)
+        }
+        Some(Published { at, .. }) => {
             let local = at.with_timezone(tz);
             let date = local.date_naive();
-            match (day(date), precision) {
-                (Some(day), TimePrecision::Date) => day.to_string(),
-                (Some(day), _) => format!("{day} {}", local.format("%H:%M")),
-                (None, _) => date_text(date),
+            match day(date) {
+                Some(day) => format!("{day} {}", local.format("%H:%M")),
+                None => date_text(date),
             }
         }
         None => {
@@ -60,13 +72,20 @@ where
     }
 }
 
-/// 本文の見出しに出す日時。
-pub fn full_time(published: Option<Published>, first_seen_at: DateTime<Utc>) -> String {
+/// 本文の見出しに出す日時。日付だけの投稿は、ソースの投稿日時の地域時刻 (`post_tz`) の日付 ([`list_time`])。
+pub fn full_time(
+    published: Option<Published>,
+    first_seen_at: DateTime<Utc>,
+    post_tz: Tz,
+) -> String {
     match published {
         Some(Published {
             at,
             precision: TimePrecision::Date,
-        }) => at.with_timezone(&Local).format("%Y年%m月%d日").to_string(),
+        }) => at
+            .with_timezone(&post_tz)
+            .format("%Y年%m月%d日")
+            .to_string(),
         Some(Published { at, .. }) => at
             .with_timezone(&Local)
             .format("%Y年%m月%d日 %H:%M")
@@ -173,7 +192,8 @@ mod tests {
                 precision: TimePrecision::Date,
             })
         };
-        let time = |published| list_time_in(published, now, now, &jst);
+        let tokyo = chrono_tz::Asia::Tokyo;
+        let time = |published| list_time_in(published, now, now, &jst, tokyo);
         assert_eq!(time(datetime(at(2026, 11, 13, 5, 0))), "今日 05:00");
         assert_eq!(time(datetime(at(2026, 11, 12, 15, 40))), "昨日 15:40");
         assert_eq!(time(datetime(at(2026, 11, 6, 9, 0))), "11/06");
@@ -181,7 +201,7 @@ mod tests {
         assert_eq!(time(date(at(2026, 11, 13, 0, 0))), "今日");
         assert_eq!(time(date(at(2026, 11, 6, 0, 0))), "11/06");
         assert_eq!(
-            list_time_in(None, at(2026, 11, 10, 8, 0), now, &jst),
+            list_time_in(None, at(2026, 11, 10, 8, 0), now, &jst, tokyo),
             "取得 11/10"
         );
         assert_eq!(
@@ -191,5 +211,40 @@ mod tests {
         assert_eq!(interval(30), "30 分ごと");
         assert_eq!(interval(90), "90 分ごと");
         assert_eq!(interval(1440), "24 時間ごと");
+    }
+
+    #[test]
+    fn date_only_posts_keep_the_date_of_the_source_timezone() {
+        // 日付だけの投稿は、ソースの地域時刻のその日の 0 時を持つ。ソースより西の端末の地域時刻に直すと
+        // 前の日になってしまう。
+        let london = FixedOffset::east_opt(0).unwrap();
+        let tokyo = chrono_tz::Asia::Tokyo;
+        let sydney = chrono_tz::Australia::Sydney;
+        let midnight = |tz: chrono_tz::Tz, y, m, d| {
+            Some(Published::date(
+                NaiveDate::from_ymd_opt(y, m, d).unwrap(),
+                tz,
+            ))
+        };
+        let now = Utc.with_ymd_and_hms(2026, 11, 13, 12, 0, 0).unwrap();
+        // ロンドンの端末で、日本のソースの 11/13 の投稿 (11/12 15:00Z)。
+        assert_eq!(
+            list_time_in(midnight(tokyo, 2026, 11, 13), now, now, &london, tokyo),
+            "今日"
+        );
+        assert_eq!(
+            list_time_in(midnight(tokyo, 2026, 11, 10), now, now, &london, tokyo),
+            "11/10"
+        );
+        // 日本時間の端末で、シドニーのソースの 11/10 の投稿 (11/9 13:00Z = 日本時間の 11/9 22:00)。
+        let jst = FixedOffset::east_opt(9 * 3600).unwrap();
+        assert_eq!(
+            list_time_in(midnight(sydney, 2026, 11, 10), now, now, &jst, sydney),
+            "11/10"
+        );
+        assert_eq!(
+            full_time(midnight(sydney, 2026, 11, 10), now, sydney),
+            "2026年11月10日"
+        );
     }
 }

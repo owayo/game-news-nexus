@@ -13,6 +13,7 @@ use gpui_kit::{
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::http_client::{CachingHttpClient, ImageLoader};
+use crate::instance::Quitting;
 use crate::services::{AddedEntry, SHUTDOWN_TIMEOUT, ServiceEvent, Services, StartupNotes};
 use crate::shortcut;
 use crate::state::{AppEvent, AppState};
@@ -31,7 +32,7 @@ struct TrayHolder(Tray);
 impl Global for TrayHolder {}
 
 /// 終わるときの後始末。1 度だけ行う。終了の操作 (トレイの「終了」・Ctrl+Q・`--quit`・
-/// 残さない設定でウィンドウを閉じる) は、どれも `cx.quit()` からここに来る。
+/// 残さない設定でウィンドウを閉じる) は、どれも [`quit`] (`cx.quit()`) からここに来る。
 ///
 /// 定期取得と予定の読み取りを止め、取得の通信を取り消し、ストアへの書き込みが済むのを待って
 /// ストアを閉じてから ([`Services::shutdown`]、長くても [`SHUTDOWN_TIMEOUT`])、ログを書き切る
@@ -46,13 +47,15 @@ struct CleanupTargets {
     services: Services,
     /// 落とすと、溜まっているログを書き切ってから書き込みのスレッドを止める。
     log_guard: Option<WorkerGuard>,
+    quitting: Quitting,
 }
 
 impl Cleanup {
-    fn new(services: Services, log_guard: Option<WorkerGuard>) -> Self {
+    fn new(services: Services, log_guard: Option<WorkerGuard>, quitting: Quitting) -> Self {
         Self(Rc::new(RefCell::new(Some(CleanupTargets {
             services,
             log_guard,
+            quitting,
         }))))
     }
 
@@ -61,12 +64,31 @@ impl Cleanup {
         if let Some(CleanupTargets {
             services,
             log_guard,
+            quitting,
         }) = taken
         {
+            // [`quit`] を通らない終わり方 (macOS の Dock の「終了」・OS の終了など) でも、後から起動した
+            // アプリのウィンドウを出す依頼に答えないようにする。
+            quitting.begin();
             services.shutdown(SHUTDOWN_TIMEOUT);
             drop(log_guard);
         }
     }
+}
+
+/// 終わり始めたことを、後から起動したアプリとの待ち受けに伝えるための印 ([`Quitting`])。
+struct QuitFlag(Quitting);
+
+impl Global for QuitFlag {}
+
+/// アプリを終える。終了の操作 (トレイの「終了」・Ctrl+Q・`--quit`・残さない設定でウィンドウを閉じる) は
+/// どれもここを通す。先に終わり始めたことにしてから `cx.quit()` を呼ぶ (終わる途中のこちらに、後から
+/// 起動したアプリがウィンドウを出させて、どちらも残らなくなるのを防ぐ)。
+fn quit(cx: &mut App) {
+    if let Some(flag) = cx.try_global::<QuitFlag>() {
+        flag.0.begin();
+    }
+    cx.quit();
 }
 
 pub fn run(
@@ -75,8 +97,9 @@ pub fn run(
     start_hidden: bool,
     notes: StartupNotes,
     log_guard: Option<WorkerGuard>,
+    quitting: Quitting,
 ) {
-    let cleanup = Cleanup::new(services.clone(), log_guard);
+    let cleanup = Cleanup::new(services.clone(), log_guard, quitting.clone());
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     #[cfg(target_os = "macos")]
     let application = {
@@ -112,7 +135,8 @@ pub fn run(
         cx.set_http_client(images.clone());
         cx.set_global(ImageLoader(images.clone()));
         bind_keys(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_global(QuitFlag(quitting));
+        cx.on_action(|_: &Quit, cx| quit(cx));
         cx.set_global(MainWindow::default());
         #[cfg(target_os = "macos")]
         {
@@ -192,7 +216,7 @@ pub fn run(
             while let Ok(event) = events.recv_async().await {
                 cx.update(|cx| match event {
                     ServiceEvent::ShowWindow => open_main_window(cx),
-                    ServiceEvent::Quit => cx.quit(),
+                    ServiceEvent::Quit => quit(cx),
                     // gpui が覚えている失敗した画像・古い画像を読み直させる。
                     ServiceEvent::ImagesCached { available, changed } => {
                         images.reload_cached(&available, &changed, cx)
@@ -219,7 +243,7 @@ pub fn run(
 /// 「ウィンドウを閉じても残る」を切っていればアプリを終える。
 pub fn close_main_window(window: &mut Window, cx: &mut App) {
     if quits_on_close(cx) {
-        cx.quit();
+        quit(cx);
     } else {
         window.remove_window();
     }
@@ -265,7 +289,7 @@ pub fn open_main_window(cx: &mut App) {
         window.set_window_title("Game News Nexus");
         window.on_window_should_close(cx, |_, cx| {
             if quits_on_close(cx) {
-                cx.quit();
+                quit(cx);
             }
             true
         });

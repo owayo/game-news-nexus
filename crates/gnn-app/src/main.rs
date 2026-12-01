@@ -146,8 +146,13 @@ fn run(mode: Mode) -> Result<ExitCode> {
                 tracing::info!("すでに起動しているため、そちらのウィンドウを出します");
                 return Ok(ExitCode::SUCCESS);
             }
-            // 起動中のアプリが終わる途中 (--quit やトレイの「終了」の直後) だったなら、こちらが最初の起動になる。
-            match instance::acquire(&lock_file, &port_file)? {
+            // 起動中のアプリが終わる途中 (--quit・トレイの「終了」・Ctrl+Q などの直後。終わり始めたアプリは
+            // ウィンドウを出す依頼に答えない) だったなら、終わってロックが外れるのを待って最初の起動になる。
+            match instance::acquire_when_released(
+                &lock_file,
+                &port_file,
+                instance::TAKEOVER_TIMEOUT,
+            )? {
                 Instance::Primary { lock, listener } => (lock, listener),
                 Instance::Secondary => {
                     tracing::warn!(
@@ -160,11 +165,12 @@ fn run(mode: Mode) -> Result<ExitCode> {
     };
 
     let (sender, receiver) = flume::unbounded();
-    instance::listen(listener, sender.clone());
+    let quitting = instance::Quitting::default();
+    instance::listen(listener, sender.clone(), quitting.clone());
     let (services, notes) = Services::start(paths, sender)?;
     let hidden = hidden || services.settings().start_in_tray;
     tracing::info!("起動しました (トレイのみ: {hidden})");
-    app::run(services, receiver, hidden, notes, log_guard);
+    app::run(services, receiver, hidden, notes, log_guard, quitting);
     // ロックは離さずに終わり、プロセスが終わるときに OS が外す (macOS は run から戻らずに終わる)。
     // `--quit` は、ロックが外れたらプロセスが終わったとみなす。
     std::mem::forget(instance_lock);

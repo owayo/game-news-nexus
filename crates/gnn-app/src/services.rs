@@ -1182,33 +1182,42 @@ impl Services {
                 let shared = self.0.shared.read();
                 (shared.settings.clone(), shared.resolved.clone())
             };
-            let states = self
-                .blocking(|store| store.source_states())
-                .await
-                .unwrap_or_default();
-            let now = Utc::now();
-            let due: Vec<ResolvedSource> = sources
-                .into_iter()
-                .filter(|source| source.enabled)
-                .filter(|source| {
-                    if startup && settings.fetch_on_startup {
-                        return true;
+            // 取得の状況を読めないときは、この回は取得しない。空とみなすと、すべてのソースを「一度も取得して
+            // いない」として毎回取り直し、取得の記録も書けないまま間隔も延びない。
+            match self.blocking(|store| store.source_states()).await {
+                Ok(states) => {
+                    let now = Utc::now();
+                    let due: Vec<ResolvedSource> = sources
+                        .into_iter()
+                        .filter(|source| source.enabled)
+                        .filter(|source| {
+                            if startup && settings.fetch_on_startup {
+                                return true;
+                            }
+                            let interval =
+                                Duration::minutes(settings.interval_for(&source.config).into());
+                            let state = states.get(source.id());
+                            // 失敗が続くソースは間隔を延ばす (最大 8 倍)。
+                            let backoff =
+                                state.map_or(1, |state| 1i32 << state.consecutive_failures.min(3));
+                            match state.and_then(|state| state.last_attempt_at) {
+                                None => true,
+                                Some(last) => {
+                                    now - last + Duration::seconds(30) >= interval * backoff
+                                }
+                            }
+                        })
+                        .collect();
+                    startup = false;
+                    if !due.is_empty() {
+                        self.run_cycle(due.into_iter().map(FetchJob::from).collect())
+                            .await;
                     }
-                    let interval = Duration::minutes(settings.interval_for(&source.config).into());
-                    let state = states.get(source.id());
-                    // 失敗が続くソースは間隔を延ばす (最大 8 倍)。
-                    let backoff =
-                        state.map_or(1, |state| 1i32 << state.consecutive_failures.min(3));
-                    match state.and_then(|state| state.last_attempt_at) {
-                        None => true,
-                        Some(last) => now - last + Duration::seconds(30) >= interval * backoff,
-                    }
-                })
-                .collect();
-            startup = false;
-            if !due.is_empty() {
-                self.run_cycle(due.into_iter().map(FetchJob::from).collect())
-                    .await;
+                }
+                Err(err) if is_stopped(&err) => {}
+                Err(err) => {
+                    tracing::warn!("取得の状況を読めないため、今回の取得を見送ります: {err:#}");
+                }
             }
             tokio::select! {
                 biased;
@@ -1350,56 +1359,73 @@ impl Services {
         });
         let started_at = Utc::now();
         let source_id = source.id.clone();
-        let known = self
+        // 保存済みの記事を読めないときは、通信せずに取得の失敗にする (空とみなすと、すべての記事を新しい
+        // 記事として詳細まで取り直す。失敗として記録できれば、次の取得までの間隔も延びる)。
+        let known = match self
             .blocking(move |store| store.known_items(&source_id))
             .await
-            .unwrap_or_default();
-        // 詳細ページから本文を取るソースは、予定の時間が近いメンテナンスの記事の本文を取り直す
-        // (1 週間前の予告に当日足された完了・延長の追記を拾うため)。
-        let recheck_ids = if source.detail.is_some() {
-            let mut ids = self.recheck_ids(&source.id, started_at).await;
-            ids.extend(extra_recheck);
-            ids
-        } else {
-            HashSet::new()
-        };
-        let (network, allow_secrets) = fetch_permissions(resolved);
-        let engine = self.isolated_engine();
-        let run = engine.run(RunInput {
-            source,
-            known: &known,
-            max_age_days: settings.max_age_for(source),
-            now: started_at,
-            recheck: Duration::hours(RECHECK_HOURS),
-            recheck_ids,
-            limit: None,
-            network,
-            allow_secrets,
-            trace: false,
-        });
-        // 取得中にソースが外れたら (成人向けのソースを使うのをやめたなど)、通信を取り消す。
-        let run = async {
-            tokio::select! {
-                biased;
-                () = self.source_removed(&source.id) => None,
-                output = tokio::time::timeout(FETCH_TIMEOUT, run) => Some(output),
-            }
-        };
-        let output = match self.unless_stopped(run).await {
-            None => {
+        {
+            Ok(known) => Ok(known),
+            Err(err) if is_stopped(&err) => {
                 tracing::info!(source = %source.id, "終了するため、取得を取り消しました");
                 return None;
             }
-            Some(None) => {
-                tracing::info!(source = %source.id, "取得中にソースが外されたため、取得を取り消しました");
-                return None;
+            Err(err) => Err(err),
+        };
+        let output = match &known {
+            Ok(known) => {
+                // 詳細ページから本文を取るソースは、予定の時間が近いメンテナンスの記事の本文を取り直す
+                // (1 週間前の予告に当日足された完了・延長の追記を拾うため)。
+                let recheck_ids = if source.detail.is_some() {
+                    let mut ids = self.recheck_ids(&source.id, started_at).await;
+                    ids.extend(extra_recheck);
+                    ids
+                } else {
+                    HashSet::new()
+                };
+                let (network, allow_secrets) = fetch_permissions(resolved);
+                let engine = self.isolated_engine();
+                let run = engine.run(RunInput {
+                    source,
+                    known,
+                    max_age_days: settings.max_age_for(source),
+                    now: started_at,
+                    recheck: Duration::hours(RECHECK_HOURS),
+                    recheck_ids,
+                    limit: None,
+                    network,
+                    allow_secrets,
+                    trace: false,
+                });
+                // 取得中にソースが外れたら (成人向けのソースを使うのをやめたなど)、通信を取り消す。
+                let run = async {
+                    tokio::select! {
+                        biased;
+                        () = self.source_removed(&source.id) => None,
+                        output = tokio::time::timeout(FETCH_TIMEOUT, run) => Some(output),
+                    }
+                };
+                match self.unless_stopped(run).await {
+                    None => {
+                        tracing::info!(source = %source.id, "終了するため、取得を取り消しました");
+                        return None;
+                    }
+                    Some(None) => {
+                        tracing::info!(source = %source.id, "取得中にソースが外されたため、取得を取り消しました");
+                        return None;
+                    }
+                    Some(Some(Ok(output))) => output,
+                    Some(Some(Err(_))) => RunOutput::failed(
+                        anyhow::anyhow!(
+                            "{} 秒たっても終わらないため止めました",
+                            FETCH_TIMEOUT.as_secs()
+                        ),
+                        Vec::new(),
+                    ),
+                }
             }
-            Some(Some(Ok(output))) => output,
-            Some(Some(Err(_))) => RunOutput::failed(
-                anyhow::anyhow!(
-                    "{} 秒たっても終わらないため止めました",
-                    FETCH_TIMEOUT.as_secs()
-                ),
+            Err(err) => RunOutput::failed(
+                anyhow::anyhow!("保存済みの記事を読めないため、取得しませんでした: {err:#}"),
                 Vec::new(),
             ),
         };
@@ -1515,7 +1541,8 @@ impl Services {
             .send(ServiceEvent::FetchFinished(summary.clone()));
         // 新着の通知に使う。初めて取得したソース (保存済みの記事がない) の記事は知らせない
         // (on にしたばかりのゲームや、成人向けの版に切り替えたばかりの版の記事を、まとめて知らせない)。
-        let added = if known.is_empty() {
+        let first_fetch = !known.as_ref().is_ok_and(|known| !known.is_empty());
+        let added = if first_fetch {
             Vec::new()
         } else {
             report
@@ -3696,6 +3723,55 @@ mod tests {
             event,
             ServiceEvent::FetchFinished(_) | ServiceEvent::CycleFinished { .. }
         )));
+    }
+
+    #[test]
+    fn unreadable_saved_entries_skip_the_network_and_count_as_a_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, services, events) = offline_services();
+        // 取りに来たら数えるだけのサーバー。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        {
+            let hits = hits.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+        }
+        add_local_feed(&services, "broken", port);
+        // 保存済みの記事を読めない状態にする (取得の記録は書ける)。
+        rusqlite::Connection::open(services.paths().database_file())
+            .unwrap()
+            .execute_batch("ALTER TABLE entries RENAME TO entries_gone")
+            .unwrap();
+
+        services.fetch_now(Some(vec!["broken".into()]));
+        wait_until(|| {
+            events
+                .try_iter()
+                .any(|event| matches!(event, ServiceEvent::CycleFinished { .. }))
+        });
+        // 空とみなして全件を取り直さない (通信しない)。失敗として記録し、次の取得までの間隔を延ばす。
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let state = services
+            .with_store(|store| store.source_states())
+            .unwrap()
+            .remove("broken")
+            .expect("取得の記録");
+        assert_eq!(state.last_status, Some(RunStatus::Failed));
+        assert_eq!(state.consecutive_failures, 1);
+        assert!(
+            state
+                .last_message
+                .as_deref()
+                .is_some_and(|message| message.contains("保存済みの記事を読めない")),
+            "{:?}",
+            state.last_message
+        );
     }
 
     #[test]

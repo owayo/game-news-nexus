@@ -463,6 +463,7 @@ impl Render for ArticleView {
         let source = app.source(&summary.source_id);
         let name = source.map_or(summary.source_id.clone(), |source| source.name.clone());
         let icon = source.and_then(|source| source.icon.clone());
+        let post_tz = source.map_or(chrono_tz::Asia::Tokyo, |source| source.post_timezone());
         let now = Utc::now();
         let badges = app
             .agenda()
@@ -521,7 +522,11 @@ impl Render for ArticleView {
                             .child(SourceAvatar::new(name.clone(), icon).small())
                             .child(div().font_medium().text_color(theme.foreground).child(name))
                             .child("·")
-                            .child(format::full_time(summary.published, summary.first_seen_at)),
+                            .child(format::full_time(
+                                summary.published,
+                                summary.first_seen_at,
+                                post_tz,
+                            )),
                     )
                     .child(
                         div()

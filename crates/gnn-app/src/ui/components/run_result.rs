@@ -14,11 +14,13 @@ use crate::ui::theme::Palette;
 #[derive(IntoElement)]
 pub struct RunResult {
     output: gnn_fetch::RunOutput,
+    /// 試したソースの投稿日時の地域時刻 (日付だけの投稿の日付を出すのに使う)。
+    post_tz: chrono_tz::Tz,
 }
 
 impl RunResult {
-    pub fn new(output: gnn_fetch::RunOutput) -> Self {
-        Self { output }
+    pub fn new(output: gnn_fetch::RunOutput, post_tz: chrono_tz::Tz) -> Self {
+        Self { output, post_tz }
     }
 }
 
@@ -27,6 +29,7 @@ impl RenderOnce for RunResult {
         let theme = cx.theme().clone();
         let palette = Palette::of(cx);
         let output = self.output;
+        let post_tz = self.post_tz;
         let headline = match output.status {
             RunStatus::Failed => format!("失敗: {}", output.message.clone().unwrap_or_default()),
             _ => format!(
@@ -81,7 +84,7 @@ impl RenderOnce for RunResult {
                 "{}{}{}",
                 draft
                     .published
-                    .map(|published| crate::format::full_time(Some(published), now))
+                    .map(|published| crate::format::full_time(Some(published), now, post_tz))
                     .unwrap_or_else(|| "日時なし".into()),
                 if draft.image_url.is_some() {
                     " · 画像あり"
