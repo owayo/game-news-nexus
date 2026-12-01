@@ -199,9 +199,10 @@ jobs:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
 
+      # タグは refs/tags/ を付けて指す。名前だけだと、同じ名前のブランチがあるときにブランチを取る
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare-release.outputs.tag }}
+          ref: refs/tags/${{ needs.prepare-release.outputs.tag }}
           persist-credentials: false
 
       # ビルドのキャッシュ (rust-cache・辞書の actions/cache) は使わない。配布物を作るジョブがキャッシュを読むと、
