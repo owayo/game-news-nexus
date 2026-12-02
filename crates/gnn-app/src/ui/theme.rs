@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use gnn_core::ThemePreference;
 use gnn_core::agenda::Tone;
+use gnn_core::schedule::PeriodKind;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry, ThemeSet};
 use gpui_kit::{App, Hsla, rgb};
 
@@ -106,12 +107,71 @@ impl Palette {
             (Tone::Muted, true) => pair(0xB8ADBE, 0x2B2531),
         }
     }
+
+    /// 種類だけを出す予定ラベルの文字色と背景色。開始や終了を伝えるバッジには状態の配色を使う。
+    pub fn schedule_chip(&self, tone: Tone, kind: Option<PeriodKind>) -> (Hsla, Hsla) {
+        let (light, dark) = match (tone, kind) {
+            (Tone::Muted, Some(PeriodKind::Broadcast)) => {
+                ((0x203E8A, 0xDFEAFF), (0xC6DCFF, 0x263D63))
+            }
+            (Tone::Muted, Some(PeriodKind::Campaign)) => {
+                ((0x693807, 0xFCE8C8), (0xFFD69B, 0x49361D))
+            }
+            (Tone::Muted, Some(PeriodKind::Event)) => ((0x145346, 0xD7F2E6), (0xA9EAD6, 0x21483F)),
+            (Tone::Muted, Some(PeriodKind::Gacha)) => ((0x592B82, 0xF0E1FF), (0xE8CCFF, 0x492F61)),
+            _ => return self.tone(tone),
+        };
+        let (foreground, background) = if self.dark { dark } else { light };
+        (rgb(foreground).into(), rgb(background).into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::Rgba;
     use gpui_kit::component::ThemeConfigColors;
+
+    #[test]
+    fn schedule_labels_have_distinct_readable_colors_in_both_themes() {
+        let luminance = |color: Hsla| {
+            let Rgba { r, g, b, .. } = color.into();
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let kinds = [
+            PeriodKind::Broadcast,
+            PeriodKind::Campaign,
+            PeriodKind::Event,
+            PeriodKind::Gacha,
+        ];
+        for dark in [false, true] {
+            let palette = Palette::for_mode(dark);
+            let colors = kinds.map(|kind| palette.schedule_chip(Tone::Muted, Some(kind)));
+            for (index, (foreground, background)) in colors.into_iter().enumerate() {
+                assert!(
+                    colors[..index]
+                        .iter()
+                        .all(|(_, other)| *other != background)
+                );
+                let fg = luminance(foreground);
+                let bg = luminance(background);
+                let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(ratio >= 7.0, "{:?} dark={dark}: {ratio:.2}", kinds[index]);
+            }
+            for tone in [Tone::Starting, Tone::Ending] {
+                for kind in kinds {
+                    assert_eq!(palette.schedule_chip(tone, Some(kind)), palette.tone(tone));
+                }
+            }
+        }
+    }
 
     #[test]
     fn theme_file_has_light_and_dark() {

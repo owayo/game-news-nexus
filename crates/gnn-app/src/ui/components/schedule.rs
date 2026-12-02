@@ -1,6 +1,6 @@
 //! 予定の表示: チップ・サイドバーの印・記事の「読み取った予定」のカード。
 //!
-//! 文言と色合いは `gnn_core::agenda` が予定の表と今の時刻から決める。ここは見た目だけを持つ。
+//! 文言と予定の状態は `gnn_core::agenda` が決める。色とアイコンは状態や種類に合わせる。
 
 use chrono::{DateTime, Local, Utc};
 use gnn_core::agenda::{self, AgendaDetail, SourceMark, SourceSchedule, Tone};
@@ -51,7 +51,7 @@ impl ScheduleChip {
 
 impl RenderOnce for ScheduleChip {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (fg, bg) = Palette::of(cx).tone(self.badge.tone);
+        let (fg, bg) = Palette::of(cx).schedule_chip(self.badge.tone, self.badge.period_kind);
         let icon = if self.badge.period_kind == Some(PeriodKind::Gacha) {
             svg()
                 .data(include_bytes!("../../../assets/ui/gacha.svg"))
@@ -60,12 +60,17 @@ impl RenderOnce for ScheduleChip {
                 .text_color(fg)
                 .into_any_element()
         } else {
-            let icon = if self.badge.period_kind == Some(PeriodKind::Broadcast) {
-                IconName::SquarePlay
-            } else {
-                tone_icon(self.badge.tone)
+            let icon = match (self.badge.period_kind, self.badge.tone) {
+                (Some(PeriodKind::Broadcast), _) => IconName::SquarePlay,
+                (Some(PeriodKind::Campaign), Tone::Muted) => IconName::Megaphone,
+                (Some(PeriodKind::Event), Tone::Muted) => IconName::CalendarDays,
+                (_, tone) => tone_icon(tone),
             };
-            Icon::new(icon).xsmall().flex_none().into_any_element()
+            Icon::new(icon)
+                .xsmall()
+                .flex_none()
+                .text_color(fg)
+                .into_any_element()
         };
         let detail = SharedString::from(self.badge.detail);
         h_flex()
