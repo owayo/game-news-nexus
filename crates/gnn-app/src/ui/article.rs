@@ -32,6 +32,8 @@ use crate::services::image_sources;
 use crate::state::{AppEvent, AppState};
 use crate::ui::components::{EmptyState, ScheduleCard, ScheduleChip, SourceAvatar, open_web_url};
 
+mod images;
+
 /// 本文の段の最大幅 (日本語でおよそ 44 文字)。
 const COLUMN_MAX_WIDTH: f32 = 704.;
 
@@ -78,7 +80,7 @@ pub struct ArticleView {
     opening: Option<i64>,
     loaded: Option<Loaded>,
     /// 検索語の印を付けた本文。本文と検索語が同じなら作り直さない。
-    marked: SharedString,
+    marked: Vec<images::Part>,
     query: String,
     /// 読んでいる間に取得で変わった本文 (「更新を見る」で差し替える)。
     pending: Option<Loaded>,
@@ -122,7 +124,7 @@ impl ArticleView {
             id: None,
             opening: None,
             loaded: None,
-            marked: SharedString::default(),
+            marked: Vec::new(),
             query: String::new(),
             pending: None,
             back_label: None,
@@ -171,7 +173,7 @@ impl ArticleView {
             self.id = Some(id);
             self.loaded = None;
             self.pending = None;
-            self.marked = SharedString::default();
+            self.marked.clear();
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
         self.opening = Some(id);
@@ -185,7 +187,7 @@ impl ArticleView {
         self.loaded = None;
         self.pending = None;
         self.hidden = false;
-        self.marked = SharedString::default();
+        self.marked.clear();
         self.task = Task::ready(());
         cx.notify();
     }
@@ -196,7 +198,7 @@ impl ArticleView {
         self.loaded = None;
         self.pending = None;
         self.hidden = true;
-        self.marked = SharedString::default();
+        self.marked.clear();
         cx.notify();
     }
 
@@ -227,9 +229,8 @@ impl ArticleView {
         self.marked = self
             .loaded
             .as_ref()
-            .map(|loaded| mark_html(&loaded.html, &self.query))
-            .unwrap_or_default()
-            .into();
+            .map(|loaded| images::parts(&mark_html(&loaded.html, &self.query)))
+            .unwrap_or_default();
     }
 
     /// 記事を読む。開いたばかり (`opening`) なら、画像を読み直させ、読み込めたら `Opened` を知らせる。
@@ -486,21 +487,31 @@ impl Render for ArticleView {
                 .description("元の記事を開いて読んでください。")
                 .into_any_element()
         } else {
-            TextView::html(
-                ElementId::NamedInteger("article".into(), summary.id as u64),
-                self.marked.clone(),
-            )
-            .scrollable(false)
-            .selectable(true)
-            .on_link_click(|url, _, _, cx| {
-                if url.starts_with("mailto:") {
-                    cx.open_url(url);
-                } else {
-                    open_web_url(url, cx);
-                }
-            })
-            .w_full()
-            .into_any_element()
+            v_flex()
+                .id(ElementId::NamedInteger("article".into(), summary.id as u64))
+                .w_full()
+                .gap_2()
+                .children(self.marked.iter().enumerate().map(|(index, part)| {
+                    match part {
+                        images::Part::Html(html) => TextView::html(
+                            ElementId::NamedInteger("article-text".into(), index as u64),
+                            html.clone(),
+                        )
+                        .scrollable(false)
+                        .selectable(true)
+                        .on_link_click(|url, _, _, cx| {
+                            if url.starts_with("mailto:") {
+                                cx.open_url(url);
+                            } else {
+                                open_web_url(url, cx);
+                            }
+                        })
+                        .w_full()
+                        .into_any_element(),
+                        images::Part::Image(image) => image.render(index, cx).into_any_element(),
+                    }
+                }))
+                .into_any_element()
         };
 
         let column = v_flex()
