@@ -144,6 +144,8 @@ pub struct EntrySummary {
     pub first_seen_at: DateTime<Utc>,
     pub sort_at: DateTime<Utc>,
     pub read: bool,
+    /// 記事から読み取った期間の種類。今日・明日の予定を読む範囲にはよらない。
+    pub period_kinds: Vec<crate::schedule::PeriodKind>,
 }
 
 /// 保存済みの記事。

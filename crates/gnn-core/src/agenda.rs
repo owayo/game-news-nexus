@@ -1779,6 +1779,7 @@ impl Agenda {
     pub fn list_badges<Z: TimeZone>(
         &self,
         entry_id: i64,
+        period_kinds: &[PeriodKind],
         now: DateTime<Utc>,
         days: &Days,
         tz: &Z,
@@ -1788,17 +1789,13 @@ impl Agenda {
             .iter()
             .filter_map(|badge| badge.period_kind)
             .collect();
-        let clock = Clock::new(now, tz);
-        badges.extend(self.of_entry(entry_id).filter_map(|item| {
-            let AgendaDetail::Period(period) = &item.detail else {
-                return None;
-            };
-            let period = &period.period;
-            (counts_for_agenda(period.kind) && kinds.insert(period.kind)).then(|| Badge {
-                text: period_kind_text(period.kind).to_string(),
+        badges.extend(period_kinds.iter().copied().filter_map(|kind| {
+            let name = period_kind_text(kind);
+            (counts_for_agenda(kind) && kinds.insert(kind)).then(|| Badge {
+                text: name.to_string(),
                 tone: Tone::Muted,
-                period_kind: Some(period.kind),
-                detail: period_badge_detail(period, &clock, now),
+                period_kind: Some(kind),
+                detail: name.to_string(),
             })
         }));
         badges
@@ -2538,28 +2535,18 @@ mod tests {
 
     #[test]
     fn list_keeps_period_labels_outside_today_and_tomorrow() {
-        let agenda = Agenda::new(vec![
-            item(
-                1,
-                "game",
-                period(PeriodKind::Gacha, at(11, 24, 19, 0), Slot::Unspecified),
-            ),
-            item(
-                1,
-                "game",
-                period(PeriodKind::Gacha, at(11, 25, 19, 0), Slot::Unspecified),
-            ),
-            item(
-                1,
-                "game",
-                period(PeriodKind::Broadcast, at(12, 4, 21, 0), Slot::Unspecified),
-            ),
-        ]);
+        let agenda = Agenda::new(Vec::new());
         let now = jst(12, 2, 12, 0);
         let tz = tokyo();
         let days = Days::at(now, &tz);
         assert!(agenda.badges(1, now, &days, &tz).is_empty());
-        let badges = agenda.list_badges(1, now, &days, &tz);
+        let badges = agenda.list_badges(
+            1,
+            &[PeriodKind::Gacha, PeriodKind::Gacha, PeriodKind::Broadcast],
+            now,
+            &days,
+            &tz,
+        );
         assert_eq!(
             badges
                 .iter()
@@ -2567,7 +2554,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["ガチャ", "配信"]
         );
-        assert!(badges[0].detail.contains("11/24"));
         assert!(agenda.day_entries(Day::Today, now, &days, &tz).is_empty());
     }
 

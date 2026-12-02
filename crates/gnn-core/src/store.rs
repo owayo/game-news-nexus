@@ -1277,8 +1277,11 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-const SUMMARY_COLUMNS: &str = "id, source_id, channel, title, url, image_url, note, published_at, published_precision, first_seen_at, sort_at, read_at";
-const SUMMARY_COLUMN_COUNT: usize = 12;
+const SUMMARY_COLUMNS: &str = "id, source_id, channel, title, url, image_url, note, published_at,
+    published_precision, first_seen_at, sort_at, read_at,
+    (SELECT json_group_array(DISTINCT i.period_kind ORDER BY i.item_index) FROM schedule_items i
+     WHERE i.entry_id = entries.id AND i.period_kind IS NOT NULL)";
+const SUMMARY_COLUMN_COUNT: usize = 13;
 
 /// 一覧の絞り込み条件 (`limit` を除く) を、`entries` の SQL の条件と値にする。一致する記事がないと
 /// 決まれば (ソースや ID の指定が空) `None`。[`Store::query`] と [`Store::mark_read_matching`] で
@@ -1338,6 +1341,7 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<EntrySummary> {
         first_seen_at: from_unix(row.get(9)?),
         sort_at: from_unix(row.get(10)?),
         read: row.get::<_, Option<i64>>(11)?.is_some(),
+        period_kinds: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or_default(),
     })
 }
 
@@ -3404,6 +3408,15 @@ mod tests {
             &item.detail,
             AgendaDetail::Period(row) if row.period.label.as_deref() == Some("ハロウィン")
         )));
+        let far_from = now() + chrono::Duration::days(365);
+        assert!(
+            store
+                .agenda(None, far_from, far_from + chrono::Duration::days(2))
+                .unwrap()
+                .is_empty()
+        );
+        let entries = store.query(&EntryQuery::channel(Channel::News)).unwrap();
+        assert_eq!(entries[0].period_kinds, [PeriodKind::Event]);
     }
 
     #[test]
