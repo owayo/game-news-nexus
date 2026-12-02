@@ -94,22 +94,16 @@ pub(crate) fn noun_sense(text: &str) -> NounSense {
         .iter()
         .filter_map(|word| text.rfind(word).map(|at| at + word.len()))
         .max();
-    let kind = lexicon::period_kind(text);
-    let kind_at = kind.and_then(|_| last_kind_word_end(text));
     let maint_end = maint_at.max(update_at);
-    let target = match (maint_end, kind_at) {
-        (Some(m), Some(k)) if k > m => TargetKind::Other {
-            kind: kind.unwrap(),
-            generic: lexicon::is_generic_kind(text, kind.unwrap()),
+    let target = match (maint_end, lexicon::period_kind_with_end(text)) {
+        (maint, Some((end, kind))) if maint.is_none_or(|at| end > at) => TargetKind::Other {
+            kind,
+            generic: lexicon::is_generic_kind(text, kind),
         },
         (Some(_), _) => TargetKind::Maint {
             update: maint_at.is_none(),
         },
-        (None, Some(_)) => TargetKind::Other {
-            kind: kind.unwrap(),
-            generic: lexicon::is_generic_kind(text, kind.unwrap()),
-        },
-        (None, None) => match lexicon::time_role(text) {
+        (None, _) => match lexicon::time_role(text) {
             Some(role) => TargetKind::Role(role),
             None => TargetKind::None,
         },
@@ -118,63 +112,6 @@ pub(crate) fn noun_sense(text: &str) -> NounSense {
         kind: target,
         reference,
     }
-}
-
-fn last_kind_word_end(text: &str) -> Option<usize> {
-    // `period_kind` と同じ語の、最後の出現の終わり。
-    let words = [
-        "ガチャ",
-        "召喚",
-        "跳躍",
-        "祈願",
-        "調律",
-        "スカウト",
-        "ピックアップ",
-        "変調",
-        "イベント",
-        "開催",
-        "解放",
-        "開放",
-        "公開",
-        "総力戦",
-        "討伐",
-        "ランキング",
-        "レイド",
-        "大会",
-        "キャンペーン",
-        "ミッション",
-        "ログインボーナス",
-        "ログボ",
-        "投票",
-        "販売",
-        "ショップ",
-        "パック",
-        "セール",
-        "商品",
-        "価格",
-        "購入",
-        "発売",
-        "SALE",
-        "受け取り",
-        "受取",
-        "受け取",
-        "配布",
-        "補填",
-        "補てん",
-        "補償",
-        "お詫び",
-        "交換",
-        "プレゼント",
-        "報酬",
-        "シリアルコード",
-        "使用期限",
-        "有効期限",
-        "有効期間",
-    ];
-    words
-        .iter()
-        .filter_map(|word| text.rfind(word).map(|at| at + word.len()))
-        .max()
 }
 
 /// 形態素解析の読みから、節ごとの読みを作る。

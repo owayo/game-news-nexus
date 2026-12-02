@@ -54,9 +54,8 @@ pub(crate) fn action_of(lemma: &str) -> Option<Action> {
             Action::Plan
         }
         "変更" | "更新" => Action::Change,
-        "開催" | "開放" | "公開" | "実装" | "登場" | "追加" | "配信" | "解放" | "開始予定" => {
-            Action::Hold
-        }
+        "開催" | "開放" | "公開" | "実装" | "登場" | "追加" | "配信" | "放送" | "解放"
+        | "開始予定" => Action::Hold,
         "販売" | "発売" | "再販" | "販売開始" => Action::Sell,
         "配布"
         | "付与"
@@ -274,6 +273,11 @@ pub(crate) fn actions_in(text: &str) -> Vec<Action> {
 
 /// メンテナンスではない対象の種類 (名詞句の後ろの語ほど優先する)。
 pub(crate) fn period_kind(text: &str) -> Option<PeriodKind> {
+    period_kind_with_end(text).map(|(_, kind)| kind)
+}
+
+/// 種類と、それを決めた語の末尾の位置。
+pub(crate) fn period_kind_with_end(text: &str) -> Option<(usize, PeriodKind)> {
     const WORDS: &[(&str, PeriodKind)] = &[
         ("ガチャ", PeriodKind::Gacha),
         ("召喚", PeriodKind::Gacha),
@@ -293,6 +297,17 @@ pub(crate) fn period_kind(text: &str) -> Option<PeriodKind> {
         ("ランキング", PeriodKind::Event),
         ("レイド", PeriodKind::Event),
         ("大会", PeriodKind::Event),
+        ("予告番組", PeriodKind::Broadcast),
+        ("公式番組", PeriodKind::Broadcast),
+        ("特別番組", PeriodKind::Broadcast),
+        ("特番", PeriodKind::Broadcast),
+        ("生番組", PeriodKind::Broadcast),
+        ("生放送", PeriodKind::Broadcast),
+        ("生配信", PeriodKind::Broadcast),
+        ("ライブ配信", PeriodKind::Broadcast),
+        ("配信番組", PeriodKind::Broadcast),
+        ("番組配信", PeriodKind::Broadcast),
+        ("放送日時", PeriodKind::Broadcast),
         ("キャンペーン", PeriodKind::Campaign),
         ("ミッション", PeriodKind::Campaign),
         ("ログインボーナス", PeriodKind::Campaign),
@@ -333,7 +348,7 @@ pub(crate) fn period_kind(text: &str) -> Option<PeriodKind> {
             }
         }
     }
-    best.map(|(_, kind)| kind)
+    best
 }
 
 /// 種類の強さ。「開催」だけで決めたイベントは、見出しなどの手がかりで上書きしてよい。

@@ -1102,7 +1102,7 @@ impl NewsPage {
         let now = Utc::now();
         let mut badges = app
             .agenda()
-            .badges(id, now, &AppState::days(now), &Local)
+            .list_badges(id, now, &AppState::days(now), &Local)
             .into_iter();
         let first = badges.next();
         let rest: Vec<String> = badges.map(|badge| badge.text).collect();

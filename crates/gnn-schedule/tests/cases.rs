@@ -10,6 +10,61 @@ use gnn_core::schedule::{Certainty, Disposition, PeriodKind, Scope, Slot, When, 
 use pretty_assertions::assert_eq;
 
 #[test]
+fn broadcasts_have_their_own_schedule_kind() {
+    for (title, body, start) in [
+        (
+            "次回アップデートの予告番組",
+            "新バージョンの予告番組は11月13日 20:30 (JST)から公式チャンネルにて配信されます。",
+            "2026-11-13 20:30",
+        ),
+        (
+            "周年記念生放送のお知らせ",
+            "最新情報をお届けします。\n▼配信日時\n11月14日（土）19:00～予定",
+            "2026-11-14 19:00",
+        ),
+        (
+            "今月のお知らせ",
+            "11月15日 18:00より公式生放送を行います。",
+            "2026-11-15 18:00",
+        ),
+        (
+            "「冒険者の集い」配信情報",
+            "公式生放送「冒険者の集い」の配信が決まりました。\n▼配信日時\n11月16日（月）19:30～予定",
+            "2026-11-16 19:30",
+        ),
+    ] {
+        let schedule = read(title, body);
+        let broadcasts = periods(&schedule, PeriodKind::Broadcast);
+        assert_eq!(broadcasts.len(), 1, "{title}: {}", describe(&schedule));
+        assert_eq!(instant(&broadcasts[0].window.start), Some(jst(start)));
+        assert_eq!(broadcasts[0].window.end, Slot::Unspecified);
+    }
+}
+
+#[test]
+fn distributing_game_content_is_not_a_broadcast() {
+    let schedule = read(
+        "新ストーリー配信のお知らせ",
+        "▼配信日時\n11月12日 12:00から新ストーリーを配信します。\n11月13日 12:00から特典アイテムを配布します。",
+    );
+    assert!(periods(&schedule, PeriodKind::Broadcast).is_empty());
+}
+
+#[test]
+fn repeated_broadcast_time_in_title_and_body_is_one_schedule() {
+    let schedule = read(
+        "公式生放送を11月13日 20:30から配信",
+        "公式生放送は11月13日 20:30からチャンネルで配信します。",
+    );
+    let broadcasts = periods(&schedule, PeriodKind::Broadcast);
+    assert_eq!(broadcasts.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(&broadcasts[0].window.start),
+        Some(jst("2026-11-13 20:30"))
+    );
+}
+
+#[test]
 fn case01_heading_and_value_line_with_unrelated_dates() {
     let schedule = read(
         "メンテナンスのお知らせ",

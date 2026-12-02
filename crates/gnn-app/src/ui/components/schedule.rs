@@ -60,10 +60,12 @@ impl RenderOnce for ScheduleChip {
                 .text_color(fg)
                 .into_any_element()
         } else {
-            Icon::new(tone_icon(self.badge.tone))
-                .xsmall()
-                .flex_none()
-                .into_any_element()
+            let icon = if self.badge.period_kind == Some(PeriodKind::Broadcast) {
+                IconName::SquarePlay
+            } else {
+                tone_icon(self.badge.tone)
+            };
+            Icon::new(icon).xsmall().flex_none().into_any_element()
         };
         let detail = SharedString::from(self.badge.detail);
         h_flex()
@@ -317,7 +319,11 @@ impl ScheduleCard {
                         lines.push(last.clone());
                     }
                     ItemView {
-                        icon: IconName::CalendarDays,
+                        icon: if period.period.kind == PeriodKind::Broadcast {
+                            IconName::SquarePlay
+                        } else {
+                            IconName::CalendarDays
+                        },
                         title: match &period.period.label {
                             Some(label) => format!("{kind} ({label})"),
                             None => kind.to_string(),

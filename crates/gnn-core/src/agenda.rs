@@ -662,12 +662,12 @@ pub enum Priority {
 
 /// 期間の種類のうち、「今日・明日の予定」に数えるもの。
 ///
-/// イベント・ガチャ・キャンペーンは始まりと終わりの節目を数える。販売・受け取り (補填を含む)・
+/// イベント・配信・ガチャ・キャンペーンは始まりと終わりの節目を数える。販売・受け取り (補填を含む)・
 /// そのほかの期限は、メンテナンスの記事にも多く書かれ、数えると一覧の上が埋まるので数えない。
 pub fn counts_for_agenda(kind: PeriodKind) -> bool {
     matches!(
         kind,
-        PeriodKind::Event | PeriodKind::Gacha | PeriodKind::Campaign
+        PeriodKind::Event | PeriodKind::Broadcast | PeriodKind::Gacha | PeriodKind::Campaign
     )
 }
 
@@ -965,6 +965,7 @@ pub fn disposition_text(disposition: Disposition) -> &'static str {
 pub fn period_kind_text(kind: PeriodKind) -> &'static str {
     match kind {
         PeriodKind::Event => "イベント",
+        PeriodKind::Broadcast => "配信",
         PeriodKind::Gacha => "ガチャ",
         PeriodKind::Campaign => "キャンペーン",
         PeriodKind::Sale => "販売",
@@ -1208,9 +1209,7 @@ pub fn period_badge<Z: TimeZone>(
         })
         .min_by_key(|(day, milestone, _, _)| (*day, *milestone == Milestone::End));
     let (_, milestone, range, day) = found?;
-    Some(milestone_badge(
-        period, milestone, range, day, &clock, now, tz,
-    ))
+    Some(milestone_badge(period, milestone, range, day, &clock, now))
 }
 
 /// 期間の節目 1 つのバッジ (「ガチャ 今日 23:59 まで」)。`day` は「今日」「明日」。
@@ -1221,7 +1220,6 @@ fn milestone_badge<Z: TimeZone>(
     day: &str,
     clock: &Clock<'_, Z>,
     now: DateTime<Utc>,
-    tz: &Z,
 ) -> Badge {
     let kind = period_kind_text(period.kind);
     let edge = match milestone {
@@ -1242,6 +1240,23 @@ fn milestone_badge<Z: TimeZone>(
     if is_extended(&period.changes) {
         text.push_str(" (延長)");
     }
+    Badge {
+        text,
+        tone: match milestone {
+            Milestone::Start => Tone::Starting,
+            Milestone::End => Tone::Ending,
+        },
+        period_kind: Some(period.kind),
+        detail: period_badge_detail(period, clock, now),
+    }
+}
+
+fn period_badge_detail<Z: TimeZone>(
+    period: &Period,
+    clock: &Clock<'_, Z>,
+    now: DateTime<Utc>,
+) -> String {
+    let kind = period_kind_text(period.kind);
     let mut detail = vec![match &period.label {
         Some(name) => format!("{kind}: {name}"),
         None => kind.to_string(),
@@ -1253,17 +1268,9 @@ fn milestone_badge<Z: TimeZone>(
         period
             .changes
             .iter()
-            .map(|change| change_text(change, now, tz)),
+            .map(|change| change_text(change, now, clock.tz)),
     );
-    Badge {
-        text,
-        tone: match milestone {
-            Milestone::Start => Tone::Starting,
-            Milestone::End => Tone::Ending,
-        },
-        period_kind: Some(period.kind),
-        detail: detail.join("\n"),
-    }
+    detail.join("\n")
 }
 
 // ---- 今日・明日の予定の画面 ----
@@ -1495,7 +1502,6 @@ impl Agenda {
                     day.label(),
                     &clock,
                     now,
-                    tz,
                 ),
                 when: clock.window(&period.window),
                 maintenance: false,
@@ -1767,6 +1773,35 @@ impl Agenda {
             .chain(periods.into_iter().map(|(_, badge)| badge))
             .filter(|badge| seen.insert(badge.text.clone()))
             .collect()
+    }
+
+    /// お知らせ一覧では、節目が今日・明日以外の種類にもラベルを出す。
+    pub fn list_badges<Z: TimeZone>(
+        &self,
+        entry_id: i64,
+        now: DateTime<Utc>,
+        days: &Days,
+        tz: &Z,
+    ) -> Vec<Badge> {
+        let mut badges = self.badges(entry_id, now, days, tz);
+        let mut kinds: HashSet<_> = badges
+            .iter()
+            .filter_map(|badge| badge.period_kind)
+            .collect();
+        let clock = Clock::new(now, tz);
+        badges.extend(self.of_entry(entry_id).filter_map(|item| {
+            let AgendaDetail::Period(period) = &item.detail else {
+                return None;
+            };
+            let period = &period.period;
+            (counts_for_agenda(period.kind) && kinds.insert(period.kind)).then(|| Badge {
+                text: period_kind_text(period.kind).to_string(),
+                tone: Tone::Muted,
+                period_kind: Some(period.kind),
+                detail: period_badge_detail(period, &clock, now),
+            })
+        }));
+        badges
     }
 
     /// ソースごとのサイドバーの印。今メンテナンスの予定の時間内か実施中と報告されていれば「今」、
@@ -2475,6 +2510,65 @@ mod tests {
             )),
         );
         assert_eq!(item_priority(&overdue, now, &days), Priority::Today);
+    }
+
+    #[test]
+    fn broadcast_start_moves_from_tomorrow_to_today() {
+        let agenda = Agenda::new(vec![item(
+            1,
+            "game",
+            period(PeriodKind::Broadcast, at(11, 13, 21, 0), Slot::Unspecified),
+        )]);
+        let tz = tokyo();
+        for (now, day, expected) in [
+            (jst(11, 12, 23, 59), Day::Tomorrow, "配信 明日 21:00 から"),
+            (jst(11, 13, 0, 0), Day::Today, "配信 今日 21:00 から"),
+        ] {
+            let days = Days::at(now, &tz);
+            let entries = agenda.day_entries(day, now, &days, &tz);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].badge.text, expected);
+            assert_eq!(agenda.badges(1, now, &days, &tz)[0].text, expected);
+            assert_eq!(
+                agenda.filter_entries(ScheduleFilter::Starts(day), now, &days),
+                vec![1]
+            );
+        }
+    }
+
+    #[test]
+    fn list_keeps_period_labels_outside_today_and_tomorrow() {
+        let agenda = Agenda::new(vec![
+            item(
+                1,
+                "game",
+                period(PeriodKind::Gacha, at(11, 24, 19, 0), Slot::Unspecified),
+            ),
+            item(
+                1,
+                "game",
+                period(PeriodKind::Gacha, at(11, 25, 19, 0), Slot::Unspecified),
+            ),
+            item(
+                1,
+                "game",
+                period(PeriodKind::Broadcast, at(12, 4, 21, 0), Slot::Unspecified),
+            ),
+        ]);
+        let now = jst(12, 2, 12, 0);
+        let tz = tokyo();
+        let days = Days::at(now, &tz);
+        assert!(agenda.badges(1, now, &days, &tz).is_empty());
+        let badges = agenda.list_badges(1, now, &days, &tz);
+        assert_eq!(
+            badges
+                .iter()
+                .map(|badge| badge.text.as_str())
+                .collect::<Vec<_>>(),
+            ["ガチャ", "配信"]
+        );
+        assert!(badges[0].detail.contains("11/24"));
+        assert!(agenda.day_entries(Day::Today, now, &days, &tz).is_empty());
     }
 
     #[test]

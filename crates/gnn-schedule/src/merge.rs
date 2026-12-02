@@ -29,8 +29,8 @@ use std::cmp::Reverse;
 
 use chrono::NaiveDate;
 use gnn_core::schedule::{
-    Certainty, Change, Disposition, Evidence, Maintenance, Note, Ongoing, Period, Schedule, Scope,
-    Slot as CoreSlot, TimeValue, When, Window, Zone,
+    Certainty, Change, Disposition, Evidence, Maintenance, Note, Ongoing, Period, PeriodKind,
+    Schedule, Scope, Slot as CoreSlot, TimeValue, When, Window, Zone,
 };
 
 use crate::facts::{
@@ -1247,7 +1247,11 @@ fn build_periods(
                         .all(|(a, b)| same_change(a, b)))
         };
         if let Some(existing) = out.iter_mut().find(|period| {
-            period.kind == fact.kind && period.window == window && same_changes(period)
+            let same_window = period.window == window
+                || (fact.kind == PeriodKind::Broadcast
+                    && same_value(&period.window.start, &window.start)
+                    && same_value(&period.window.end, &window.end));
+            period.kind == fact.kind && same_window && same_changes(period)
         }) {
             for item in fact.evidence {
                 if !existing.evidence.contains(&item) && existing.evidence.len() < 4 {

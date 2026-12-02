@@ -235,6 +235,8 @@ pub struct Period {
 pub enum PeriodKind {
     /// イベントの開催期間。
     Event,
+    /// 予告番組や生放送の配信。
+    Broadcast,
     /// ガチャ (召喚・跳躍などを含む) の期間。
     Gacha,
     /// キャンペーンの期間。

@@ -313,10 +313,25 @@ pub(crate) fn collect(
     let article_mentions_maint = lexicon::has_maintenance(article.title)
         || lexicon::has_maintenance(article.body_text)
         || lexicon::has_maintenance(&body.raw);
+    let announces_broadcast = article.title.contains("配信")
+        && ["生放送", "生配信", "ライブ配信"]
+            .iter()
+            .any(|word| body.raw.contains(word));
     let senses: Vec<Option<Sense>> = body
         .lines
         .iter()
-        .map(|line| (line.kind == LineKind::Heading).then(|| sense(line.heading_text())))
+        .map(|line| {
+            (line.kind == LineKind::Heading).then(|| {
+                let mut heading = sense(line.heading_text());
+                if announces_broadcast && heading.label == "配信日時" {
+                    heading.noun.kind = TargetKind::Other {
+                        kind: PeriodKind::Broadcast,
+                        generic: false,
+                    };
+                }
+                heading
+            })
+        })
         .collect();
 
     let mut reader = Reader {
@@ -1509,7 +1524,7 @@ impl Reader<'_> {
         }
         Some(PeriodFact {
             kind,
-            label: self.period_label(heading_senses, Some(&reading.target_text)),
+            label: self.period_label(kind, heading_senses, Some(&reading.target_text)),
             window: after,
             before: false,
             after: true,
@@ -1608,7 +1623,7 @@ impl Reader<'_> {
                 if window.is_empty() {
                     continue;
                 }
-                let label = self.period_label(heading_senses, Some(&reading.target_text));
+                let label = self.period_label(kind, heading_senses, Some(&reading.target_text));
                 // `販売期間を9月24日11:59まで延長しました` は延長 (前の終わりは書かれていない)。
                 // 延長の文脈の変更 (`◼イベント開催期間の延長対応` の下の `期間を…に変更しました`) も延長。
                 let extension = reading.action == Some(Action::Extend)
@@ -1652,6 +1667,7 @@ impl Reader<'_> {
     /// 期間の名前 (見出し → 題名)。
     fn period_label(
         &self,
+        kind: PeriodKind,
         heading_senses: &[(usize, &Sense)],
         target_text: Option<&str>,
     ) -> Option<String> {
@@ -1667,7 +1683,9 @@ impl Reader<'_> {
         {
             return Some(name);
         }
-        self.title_label.clone()
+        self.title_label.clone().filter(|_| {
+            self.title_period != Some(PeriodKind::Broadcast) || kind == PeriodKind::Broadcast
+        })
     }
 
     /// 「項目名:値」・見出しの値の行の日時。
@@ -1879,7 +1897,7 @@ impl Reader<'_> {
                     if window.is_empty() {
                         continue;
                     }
-                    let label = self.period_label(heading_senses, None);
+                    let label = self.period_label(kind, heading_senses, None);
                     self.collected.periods.push(PeriodFact {
                         kind,
                         label,
@@ -2394,6 +2412,8 @@ fn is_generic_label(text: &str) -> bool {
         || [
             "期間",
             "開催期間",
+            "配信日時",
+            "放送日時",
             "販売期間",
             "受け取り期間",
             "受取期間",

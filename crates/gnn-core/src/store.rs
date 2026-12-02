@@ -2001,6 +2001,7 @@ fn disposition_str(disposition: Disposition) -> &'static str {
 fn period_kind_str(kind: PeriodKind) -> &'static str {
     match kind {
         PeriodKind::Event => "event",
+        PeriodKind::Broadcast => "broadcast",
         PeriodKind::Gacha => "gacha",
         PeriodKind::Campaign => "campaign",
         PeriodKind::Sale => "sale",
