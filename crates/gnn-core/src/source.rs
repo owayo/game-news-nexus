@@ -29,6 +29,8 @@ pub const MAX_LISTS: usize = 10;
 pub const MAX_PREPARE: usize = 5;
 /// ページ送りで読むページ数の上限。設定ではこれより大きくできない。
 pub const MAX_PAGES: u32 = 10;
+/// ニュースを自動取得する間隔の下限 (分)。
+pub const MIN_INTERVAL_MINUTES: u32 = 60;
 /// 取得する期間 (`max_age_days`) の上限 (約 100 年)。取得のときに今の時刻から引くので、日時の範囲を
 /// 超える値で止まらないようにする。
 pub const MAX_AGE_DAYS: u32 = 36_500;
@@ -110,6 +112,7 @@ pub struct SourceConfig {
     pub schedule: ScheduleSpec,
     /// 取得間隔 (分) の目安。省略時はアプリ設定の既定値。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = MIN_INTERVAL_MINUTES))]
     pub interval_minutes: Option<u32>,
     /// これより古い記事は取り込まない (日)。省略時はアプリ設定の既定値。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1648,8 +1651,14 @@ impl Checker {
                 self.push(field, format!("タイムゾーン `{tz}` を解釈できません"));
             }
         }
-        if source.interval_minutes == Some(0) {
-            self.push("interval_minutes", "1 分以上にしてください");
+        if source
+            .interval_minutes
+            .is_some_and(|minutes| minutes < MIN_INTERVAL_MINUTES)
+        {
+            self.push(
+                "interval_minutes",
+                format!("{MIN_INTERVAL_MINUTES} 分以上にしてください"),
+            );
         }
         if source.max_items == Some(0) {
             self.push("max_items", "1 件以上にしてください");
@@ -2099,7 +2108,7 @@ schema: 2
 id: Bad Id
 name: ' '
 timezone: Mars/Base
-interval_minutes: 0
+interval_minutes: 59
 lists:
   - kind: json
     request:

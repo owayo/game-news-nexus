@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use chrono::{Local, Utc};
 use gnn_core::catalog::{CATALOG_REPOSITORY, ProblemKind};
 use gnn_core::config::{PickupSettings, PickupTopic};
+use gnn_core::source::MIN_INTERVAL_MINUTES;
 use gnn_core::{AppSettings, ThemePreference};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::StyledExt as _;
@@ -33,9 +34,8 @@ use crate::ui::components::{AppLogo, Card, PageHeader, SettingRow, open_web_url,
 use crate::ui::news_hero::topic_label;
 
 /// 取得の間隔の選択肢 (分)。ほかの値は「カスタム」で分を入れる。
-const INTERVALS: [(u32, &str); 6] = [
-    (30, "30 分"),
-    (60, "1 時間"),
+const INTERVALS: [(u32, &str); 5] = [
+    (MIN_INTERVAL_MINUTES, "1 時間"),
     (180, "3 時間"),
     (360, "6 時間"),
     (720, "12 時間"),
@@ -80,7 +80,7 @@ impl NumberField {
 
     fn write(self, settings: &mut AppSettings, value: u64) -> Result<(), &'static str> {
         match self {
-            NumberField::Interval if value >= 1 => {
+            NumberField::Interval if value >= u64::from(MIN_INTERVAL_MINUTES) => {
                 settings.interval_minutes = value.min(24 * 60) as u32
             }
             NumberField::MaxAge => settings.max_age_days = value.min(3650) as u32,
@@ -95,7 +95,7 @@ impl NumberField {
                     .ok_or("1〜300 秒にしてください")?;
                 settings.pickup.interval_seconds = seconds;
             }
-            NumberField::Interval => return Err("1 分以上にしてください"),
+            NumberField::Interval => return Err("60 分以上にしてください"),
             NumberField::Concurrency => return Err("1〜16 にしてください"),
         }
         Ok(())
@@ -789,7 +789,7 @@ impl Render for SettingsPage {
             .divided()
             .child(
                 SettingRow::new("取得の間隔", self.render_interval(cx))
-                    .description("ソースごとの指定がなければこの間隔で取得します。失敗が続くソースは間隔を延ばします。")
+                    .description("ソースごとの指定がなければこの間隔で取得します。最短は 1 時間です。失敗が続くソースは間隔を延ばします。")
                     .error(self.error_of(NumberField::Interval))
                     .stacked(stacked),
             )
@@ -1033,9 +1033,16 @@ mod tests {
     fn interval_choices_cover_the_common_values() {
         assert_eq!(interval_label(60), Some("1 時間"));
         assert_eq!(interval_label(1440), Some("24 時間"));
-        assert_eq!(interval_label(45), None);
+        assert_eq!(interval_label(30), None);
+        assert_eq!(interval_label(90), None);
         let mut settings = AppSettings::default();
+        NumberField::Interval.write(&mut settings, 90).unwrap();
+        assert_eq!(settings.interval_minutes, 90);
         assert!(NumberField::Interval.write(&mut settings, 0).is_err());
+        assert!(NumberField::Interval.write(&mut settings, 59).is_err());
+        assert_eq!(settings.interval_minutes, 90);
+        NumberField::Interval.write(&mut settings, 60).unwrap();
+        assert_eq!(settings.interval_minutes, 60);
         assert!(NumberField::Interval.write(&mut settings, 5000).is_ok());
         assert_eq!(settings.interval_minutes, 24 * 60);
     }

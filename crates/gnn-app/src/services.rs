@@ -1237,9 +1237,7 @@ impl Services {
                                 state.map_or(1, |state| 1i32 << state.consecutive_failures.min(3));
                             match state.and_then(|state| state.last_attempt_at) {
                                 None => true,
-                                Some(last) => {
-                                    now - last + Duration::seconds(30) >= interval * backoff
-                                }
+                                Some(last) => now - last >= interval * backoff,
                             }
                         })
                         .collect();
@@ -2100,7 +2098,7 @@ impl Services {
         }
         let interval = Duration::minutes(self.settings().interval_for(&source.config).into());
         let backoff = interval * (1i32 << state.consecutive_failures.min(3));
-        let next = state.last_attempt_at? + backoff - Duration::seconds(30);
+        let next = state.last_attempt_at? + backoff;
         (next - Utc::now()).to_std().ok()
     }
 

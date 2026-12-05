@@ -387,7 +387,7 @@ const SCHEDULE: &[FieldDef] = &[
     field(
         "interval_minutes",
         "取得間隔 (分)",
-        "空欄ならアプリ設定の既定値。",
+        "60 分以上。空欄ならアプリ設定の既定値。",
         FieldKind::Number,
     ),
     field(
@@ -1858,7 +1858,7 @@ detail:
         set(
             &mut draft,
             "interval_minutes",
-            parse_input("15", FieldKind::Number).unwrap(),
+            parse_input("60", FieldKind::Number).unwrap(),
         );
         set(
             &mut draft,
@@ -1870,7 +1870,13 @@ detail:
             .unwrap(),
         );
         let config = parse_draft(&draft).unwrap();
-        assert_eq!(config.interval_minutes, Some(15));
+        assert_eq!(config.interval_minutes, Some(60));
+        assert!(
+            config
+                .validate()
+                .iter()
+                .all(|issue| issue.field != "interval_minutes")
+        );
         assert_eq!(
             config.lists[0].pages().map(|pages| pages.max_pages()),
             Some(3)

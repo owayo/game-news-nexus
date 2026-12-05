@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agenda::{Day, ScheduleFilter};
 use crate::catalog::Catalog;
-use crate::source::{Channel, SourceConfig};
+use crate::source::{Channel, MIN_INTERVAL_MINUTES, SourceConfig};
 use crate::source_v1;
 use crate::subscription::{Subscription, Subscriptions};
 
@@ -258,7 +258,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            interval_minutes: 60,
+            interval_minutes: MIN_INTERVAL_MINUTES,
             max_age_days: 60,
             retention_days: 365,
             fetch_on_startup: true,
@@ -286,7 +286,7 @@ impl AppSettings {
         source
             .interval_minutes
             .unwrap_or(self.interval_minutes)
-            .max(1)
+            .max(MIN_INTERVAL_MINUTES)
     }
 
     /// 取得する期間 (日)。0 なら期間で絞らない。
@@ -454,12 +454,17 @@ impl ConfigStore {
         values.remove("catalog");
         // 以前の版の設定。アプリ本体の更新は常に確認する。
         values.remove("notify_app_updates");
-        values
+        let mut settings: AppSettings = values
             .try_into()
-            .with_context(|| format!("{} の書式が誤っています", path.display()))
+            .with_context(|| format!("{} の書式が誤っています", path.display()))?;
+        settings.interval_minutes = settings.interval_minutes.max(MIN_INTERVAL_MINUTES);
+        Ok(settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        if settings.interval_minutes < MIN_INTERVAL_MINUTES {
+            bail!("取得間隔は {MIN_INTERVAL_MINUTES} 分以上にしてください");
+        }
         write_toml(&self.paths.settings_file(), settings, SETTINGS_HEADER)
     }
 
@@ -1327,7 +1332,7 @@ mod tests {
         assert_eq!(store.load_settings().unwrap(), AppSettings::default());
 
         let settings = AppSettings {
-            interval_minutes: 15,
+            interval_minutes: 90,
             theme: ThemePreference::Dark,
             ..AppSettings::default()
         };
@@ -1335,10 +1340,19 @@ mod tests {
         assert_eq!(store.load_settings().unwrap(), settings);
 
         let mut source = crate::templates::blank(crate::ListKind::Feed, "b".into());
-        source.interval_minutes = Some(5);
-        assert_eq!(settings.interval_for(&source), 5);
+        source.interval_minutes = Some(59);
+        assert_eq!(settings.interval_for(&source), 60);
+        source.interval_minutes = Some(61);
+        assert_eq!(settings.interval_for(&source), 61);
         source.interval_minutes = None;
-        assert_eq!(settings.interval_for(&source), 15);
+        assert_eq!(settings.interval_for(&source), 90);
+
+        let too_short = AppSettings {
+            interval_minutes: 59,
+            ..settings.clone()
+        };
+        assert!(store.save_settings(&too_short).is_err());
+        assert_eq!(store.load_settings().unwrap(), settings);
     }
 
     #[test]
@@ -1375,7 +1389,7 @@ mod tests {
         )
         .unwrap();
         let settings = store.load_settings().unwrap();
-        assert_eq!(settings.interval_minutes, 37);
+        assert_eq!(settings.interval_minutes, 60);
         store.save_settings(&settings).unwrap();
         let saved: toml::Table =
             toml::from_str(&fs::read_to_string(store.paths().settings_file()).unwrap()).unwrap();
