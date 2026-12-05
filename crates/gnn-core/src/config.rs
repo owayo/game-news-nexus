@@ -8,6 +8,7 @@
 //!   sources/<id>.yaml    手元の取得定義 (カタログと同じ形式。同じ ID ならカタログを置き換える)
 //! data/
 //!   catalog.json         取り込んだカタログの控え
+//!   notified-version     最後に更新を通知したアプリの版
 //! ```
 //!
 //! 書き出すファイル (ここのファイルと旧形式の `game_info.jsonl`) は `write_atomic` で書く。書き込みごとに
@@ -232,7 +233,7 @@ pub struct AppSettings {
     pub start_in_tray: bool,
     /// ウィンドウを閉じてもトレイに残り、定期取得を続ける。
     pub close_to_tray: bool,
-    /// 新着を Windows の通知で知らせる。
+    /// 新着記事を OS の通知で知らせる。
     pub notify_new_entries: bool,
     /// 今日・明日の日付が本文にある記事を一覧の上に出す。
     pub prioritize_today: bool,
@@ -451,6 +452,8 @@ impl ConfigStore {
         };
         // 保存済みの取得先は読み飛ばす。カタログの取得先はアプリで固定する。
         values.remove("catalog");
+        // 以前の版の設定。アプリ本体の更新は常に確認する。
+        values.remove("notify_app_updates");
         values
             .try_into()
             .with_context(|| format!("{} の書式が誤っています", path.display()))
@@ -458,6 +461,23 @@ impl ConfigStore {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
         write_toml(&self.paths.settings_file(), settings, SETTINGS_HEADER)
+    }
+
+    fn notified_version_file(&self) -> PathBuf {
+        self.paths.data_dir().join("notified-version")
+    }
+
+    pub fn load_notified_version(&self) -> Result<Option<String>> {
+        let path = self.notified_version_file();
+        match fs::read_to_string(&path) {
+            Ok(version) => Ok(Some(version)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("{} を読めません", path.display())),
+        }
+    }
+
+    pub fn save_notified_version(&self, version: &str) -> Result<()> {
+        write_atomic(&self.notified_version_file(), version.as_bytes())
     }
 
     /// 購読を読む。ファイルがなければ `None` (初めての起動)。

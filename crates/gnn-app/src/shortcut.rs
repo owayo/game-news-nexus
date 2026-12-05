@@ -2,8 +2,8 @@
 //!
 //! Windows は、パッケージ化していないデスクトップアプリのトースト通知を、同じ
 //! AppUserModelID を持つスタートメニューのショートカットがあるときにだけ表示する
-//! (レジストリに AppUserModelID を登録するだけでは表示されない)。そこで通知を使う設定の
-//! とき、この実行ファイルを指すショートカットを `%APPDATA%\Microsoft\Windows\Start Menu\Programs`
+//! (レジストリに AppUserModelID を登録するだけでは表示されない)。そこでアプリの起動時に、
+//! この実行ファイルを指すショートカットを `%APPDATA%\Microsoft\Windows\Start Menu\Programs`
 //! に作る。すでに同じ実行ファイルを指していれば何もしない。
 //!
 //! macOS の通知センターはアプリのバンドル (Info.plist の `CFBundleIdentifier`) で通知の出し手を
@@ -20,10 +20,9 @@ pub const APP_NAME: &str = "Game News Nexus";
 /// 設定画面の、通知を使うかの文言。
 #[cfg(target_os = "macos")]
 pub const NOTIFY_SETTING_LABEL: &str =
-    "新着を macOS の通知で知らせる (初めて知らせるときに許可を求めます)";
+    "新着記事を macOS の通知で知らせる (初めて知らせるときに許可を求めます)";
 #[cfg(not(target_os = "macos"))]
-pub const NOTIFY_SETTING_LABEL: &str =
-    "新着を Windows の通知で知らせる (スタートメニューに登録します)";
+pub const NOTIFY_SETTING_LABEL: &str = "新着記事を Windows の通知で知らせる";
 
 /// ショートカットを用意する。作った・作り直したら `true`。
 pub fn ensure_start_menu_shortcut() -> Result<bool> {

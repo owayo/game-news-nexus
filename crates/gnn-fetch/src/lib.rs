@@ -3,6 +3,7 @@
 //! 取得定義 (`gnn_core::SourceConfig`) に従って HTTP で記事を集め、本文を整える。
 //! カタログ (game-news-nexus-config) の取り込みも受け持つ。保存と画面は扱わない。
 
+pub mod app_update;
 pub mod catalog;
 pub mod clean;
 pub mod dates;

@@ -383,6 +383,7 @@ impl AnalysisContext {
 
 struct Shared {
     settings: AppSettings,
+    last_notified_version: Option<String>,
     catalog: Arc<Catalog>,
     catalog_status: CatalogStatus,
     /// 固定のカタログから返された ETag。
@@ -527,8 +528,13 @@ impl Services {
             secrets,
         )?;
 
+        let last_notified_version = config.load_notified_version().unwrap_or_else(|err| {
+            tracing::warn!("前回通知したアプリの版を読めません: {err:#}");
+            None
+        });
         let mut shared = Shared {
             settings,
+            last_notified_version,
             catalog: Arc::new(catalog),
             catalog_status,
             catalog_etag,
@@ -617,6 +623,35 @@ impl Services {
             }
         });
         receiver
+    }
+
+    pub fn check_app_update(&self) -> oneshot::Receiver<Result<Option<String>>> {
+        let (sender, receiver) = oneshot::channel();
+        let services = self.clone();
+        self.spawn(async move {
+            let check = gnn_fetch::app_update::available_version(services.0.engine.http());
+            if let Some(result) = services.unless_stopped(check).await {
+                let _ = sender.send(result);
+            }
+        });
+        receiver
+    }
+
+    /// 通知する版を記録し、今回知らせるときだけ true を返す。保存に失敗しても起動中は覚えておく。
+    pub fn mark_app_update_notified(&self, version: &str) -> bool {
+        let mut shared = self.0.shared.write();
+        if shared
+            .last_notified_version
+            .as_deref()
+            .is_some_and(|last| !gnn_core::source::compare_versions(version, last).is_gt())
+        {
+            return false;
+        }
+        shared.last_notified_version = Some(version.to_owned());
+        if let Err(err) = self.0.config.save_notified_version(version) {
+            tracing::warn!("通知したアプリの版を保存できません: {err:#}");
+        }
+        true
     }
 
     pub fn events(&self) -> flume::Sender<ServiceEvent> {
@@ -3335,6 +3370,36 @@ mod tests {
             .catalog_offline
             .store(true, std::sync::atomic::Ordering::Relaxed);
         (dir, services, receiver)
+    }
+
+    #[test]
+    fn app_updates_ignore_legacy_opt_out_and_notify_once_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(dir.path().to_owned());
+        paths.ensure().unwrap();
+        let old_settings = "notify_new_entries = false\nnotify_app_updates = false\n";
+        std::fs::write(paths.settings_file(), old_settings).unwrap();
+        let (sender, _events) = flume::unbounded();
+        let start = || Services::start(paths.clone(), sender.clone()).unwrap().0;
+        let services = start();
+        assert!(services.mark_app_update_notified("26.9.999"));
+        assert_eq!(
+            std::fs::read_to_string(paths.settings_file()).unwrap(),
+            old_settings
+        );
+        drop(services);
+
+        let services = start();
+        assert!(!services.mark_app_update_notified("26.9.999"));
+        assert!(!services.mark_app_update_notified("26.9.100"));
+        assert!(!services.settings().notify_new_entries);
+        assert!(services.mark_app_update_notified("26.10.100"));
+        services.save_settings(services.settings()).unwrap();
+        assert!(
+            !std::fs::read_to_string(paths.settings_file())
+                .unwrap()
+                .contains("notify_app_updates")
+        );
     }
 
     #[test]

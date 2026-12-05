@@ -28,7 +28,7 @@ use gpui_kit::{
     div, px,
 };
 
-use crate::state::AppState;
+use crate::state::{AppState, AppUpdateStatus};
 use crate::ui::components::{AppLogo, Card, PageHeader, SettingRow, open_web_url, segmented};
 use crate::ui::news_hero::topic_label;
 
@@ -345,6 +345,51 @@ impl SettingsPage {
                         )
                     }),
             )
+    }
+
+    fn app_update_row(&self, stacked: bool, cx: &mut Context<Self>) -> SettingRow {
+        let status = &self.app.read(cx).app_update;
+        let current = env!("CARGO_PKG_VERSION");
+        let description = match status {
+            AppUpdateStatus::UpToDate => format!("{current} は最新のバージョンです。"),
+            AppUpdateStatus::Available(version) => {
+                format!("バージョン {current} を使用中です。{version} に更新できます。")
+            }
+            _ => format!("使用中のバージョンは {current} です。"),
+        };
+        let actions = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .when(matches!(status, AppUpdateStatus::Available(_)), |row| {
+                row.child(
+                    Button::new("app-release-page")
+                        .small()
+                        .outline()
+                        .icon(IconName::ExternalLink)
+                        .label("配布ページを開く")
+                        .on_click(|_, _, cx| open_web_url(gnn_fetch::app_update::RELEASE_PAGE, cx)),
+                )
+            })
+            .child(
+                Button::new("check-app-update")
+                    .small()
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .label("今すぐ確認")
+                    .loading(matches!(status, AppUpdateStatus::Checking))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |app, cx| app.check_app_update(cx));
+                    })),
+            );
+        SettingRow::new("アプリのバージョン", actions)
+            .description(description)
+            .error(match status {
+                AppUpdateStatus::Failed(message) => {
+                    Some(format!("更新を確認できませんでした。{message}"))
+                }
+                _ => None,
+            })
+            .stacked(stacked)
     }
 
     /// カタログの取り込みの状況と操作。
@@ -813,7 +858,8 @@ impl Render for SettingsPage {
                     ),
                 )
                 .stacked(stacked),
-            );
+            )
+            .child(self.app_update_row(stacked, cx));
 
         let storage = Card::new()
             .title("記事の保存")

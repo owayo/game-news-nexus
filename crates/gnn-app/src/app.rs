@@ -119,9 +119,7 @@ pub fn run(
         gpui_kit::init(cx);
         crate::ui::theme::install(cx);
         cx.set_app_identity(shortcut::APP_ID, shortcut::APP_NAME);
-        if services.settings().notify_new_entries {
-            shortcut::ensure_in_background();
-        }
+        shortcut::ensure_in_background();
         // ウィンドウを閉じても終わらず、トレイから終了するまで取得を続ける。
         cx.set_quit_mode(QuitMode::Explicit);
         let images = CachingHttpClient::new(
@@ -184,6 +182,10 @@ pub fn run(
         }
 
         cx.on_system_notification_response(|response, cx| {
+            if response.tag.as_str() == APP_UPDATE_TAG {
+                crate::ui::components::open_web_url(gnn_fetch::app_update::RELEASE_PAGE, cx);
+                return;
+            }
             open_main_window(cx);
             if let Some((channel, id)) = parse_tag(&response.tag) {
                 reveal(id, channel, cx);
@@ -412,6 +414,17 @@ fn notify_new_entries(added: &[AddedEntry], cx: &mut App) {
         tag: format!("gnn/{}/{}", first.channel.as_str(), first.entry_id).into(),
         title,
         body: lines.join("\n").into(),
+        actions: Vec::new(),
+    });
+}
+
+const APP_UPDATE_TAG: &str = "gnn/app-update";
+
+pub fn notify_app_update(version: &str, cx: &mut App) {
+    cx.show_system_notification(SystemNotification {
+        tag: APP_UPDATE_TAG.into(),
+        title: format!("Game News Nexus {version} を公開しました").into(),
+        body: "クリックするとダウンロードページを開きます。".into(),
         actions: Vec::new(),
     });
 }

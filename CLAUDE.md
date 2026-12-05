@@ -453,6 +453,11 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 
 ### 配布物とリリース
 
+- アプリの更新確認は `gnn_fetch::app_update` が GitHub Releases の `releases/latest` から正式版のタグを読み、
+  実行中の版と数値で比べる。画面を使う起動だけで、起動時・24 時間ごと・設定からの手動操作で確認する。
+  アプリの更新確認と OS 通知は新着記事の通知設定にかかわらず行う。最後に通知した版はデータの
+  `notified-version` に保存し、再起動後の再通知を防ぐ。
+
 - アプリの ID は変えない。macOS の bundle id・インストーラーの AppId・Windows の AppUserModelID (`shortcut.rs` の
   `APP_ID`) は、どれも `io.github.owayo.game-news-nexus`。ショートカットの名前・AppUserModelID・自動起動の登録名
   (`shortcut.rs`・`autostart.rs`) は `packaging/windows/game-news-nexus.iss` と、LaunchAgent の `LABEL` とアプリ名は

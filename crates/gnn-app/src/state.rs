@@ -47,6 +47,18 @@ const CLOCK_MIN_WAIT: StdDuration = StdDuration::from_millis(500);
 /// 待った時間よりこれ以上時刻が進んでいたら、スリープから戻ったとみなす。
 const RESUME_SLACK: Duration = Duration::seconds(30);
 
+const APP_UPDATE_INTERVAL: StdDuration = StdDuration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Default)]
+pub enum AppUpdateStatus {
+    #[default]
+    Unchecked,
+    Checking,
+    UpToDate,
+    Available(String),
+    Failed(String),
+}
+
 /// 画面へ知らせる変化。
 #[derive(Debug, Clone)]
 pub enum AppEvent {
@@ -64,6 +76,7 @@ pub enum AppEvent {
 pub struct AppState {
     services: Services,
     settings: AppSettings,
+    pub app_update: AppUpdateStatus,
     /// 使うソース。off のものも含む。
     sources: Vec<ResolvedSource>,
     /// 使わない成人向けのソース。記事を開く・通知するときにも隠す。
@@ -105,6 +118,7 @@ impl AppState {
         let state = cx.new(|cx| {
             let mut state = Self {
                 settings: services.settings(),
+                app_update: AppUpdateStatus::default(),
                 sources: services.sources(),
                 hidden: services.hidden_sources(),
                 catalog: services.catalog(),
@@ -129,6 +143,12 @@ impl AppState {
             };
             state.refresh_counts(cx);
             state.reload_agenda(cx);
+            cx.spawn(async move |this, cx| {
+                while this.update(cx, Self::check_app_update).is_ok() {
+                    cx.background_executor().timer(APP_UPDATE_INTERVAL).await;
+                }
+            })
+            .detach();
             state
         });
         // スリープから戻ったら、新着がなくても予定の状態 (メンテ中かなど) を計算し直す。
@@ -576,6 +596,35 @@ impl AppState {
         self.settings = settings;
         cx.notify();
         Ok(())
+    }
+
+    pub fn check_app_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.app_update, AppUpdateStatus::Checking) {
+            return;
+        }
+        self.app_update = AppUpdateStatus::Checking;
+        cx.notify();
+        let result = self.services.check_app_update();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = result.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.app_update = match result {
+                    Ok(Some(version)) => {
+                        if this.services.mark_app_update_notified(&version) {
+                            crate::app::notify_app_update(&version, cx);
+                        }
+                        AppUpdateStatus::Available(version)
+                    }
+                    Ok(None) => AppUpdateStatus::UpToDate,
+                    Err(err) => {
+                        tracing::warn!("アプリの更新を確認できません: {err:#}");
+                        AppUpdateStatus::Failed(err.to_string())
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// ソースの購読の ID。一般向けの版の代わりに使う成人向けの版は、一般向けの版の購読を使う
