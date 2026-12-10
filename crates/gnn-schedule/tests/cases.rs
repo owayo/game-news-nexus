@@ -794,6 +794,198 @@ fn case41_possible_dates_are_not_plans() {
 }
 
 #[test]
+fn case42_a_lead_sentence_gives_the_next_value_line_its_target() {
+    // `下記の日程にて…実施いたします。` のように後ろの行の時を指す文 (前置きの文) の次の日時だけの行は、
+    // 項目名がなくても、その文の対象の時。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "いつもご利用いただきありがとうございます。\n下記の日程にて、定期メンテナンスを実施いたします。\n\n11月12日（木）14:00 ～ 18:00終了予定\n\nご不便をおかけしますが、よろしくお願いいたします。",
+        context("2026-11-10 12:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(maintenance.disposition, Disposition::Scheduled);
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-12 14:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-12 18:00"))
+    );
+    // 年は投稿日時から補ったもの。
+    assert_eq!(
+        certainty(&maintenance.planned.start),
+        Some(Certainty::Inferred)
+    );
+    assert_eq!(maintenance.actual.start, Slot::Unspecified);
+    // 書き方が違っても同じ時間帯。
+    for body in [
+        // 空行を挟まない。
+        "以下の日時でメンテナンスを行います。\n11月12日(木) 14:00～18:00",
+        // `以下のとおり` と箇条書きの値。
+        "以下のとおりメンテナンスを実施いたします。\n・11月12日(木) 14:00～18:00",
+        // 日付だけの行と時刻だけの行。
+        "下記の日程でメンテナンスを行います。\n\n11月12日(木)\n14:00～18:00",
+        // 前置きの文に書いた日付と、空行の後の時刻だけの行。
+        "11月12日(木)に以下の時間帯でメンテナンスを実施いたします。\n\n14:00～18:00",
+        // 値の行に続けて書いた挨拶 (`<br>` で 1 つの段落になる)。
+        "以下の日時にてメンテナンスを実施いたします。\n11月12日(木) 14:00～18:00終了予定\nご不便をおかけしますが、ご理解のほどお願いいたします。",
+    ] {
+        let schedule = read_with("メンテナンスのお知らせ", body, context("2026-11-10 12:00"));
+        let maintenance = only(&schedule);
+        assert_eq!(
+            instant(&maintenance.planned.start),
+            Some(jst("2026-11-12 14:00")),
+            "{body}: {}",
+            describe(&schedule)
+        );
+        assert_eq!(
+            instant(&maintenance.planned.end),
+            Some(jst("2026-11-12 18:00")),
+            "{body}: {}",
+            describe(&schedule)
+        );
+    }
+    // 前置きの文に書いた対象の名前は、値の行の時間帯にも付く。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "以下の日時にてiOS版のメンテナンスを実施いたします。\n\n11月12日(木) 14:00～18:00",
+        context("2026-11-10 12:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(maintenance.scope, named("iOS版"), "{}", describe(&schedule));
+    assert_eq!(
+        instant(&maintenance.planned.start),
+        Some(jst("2026-11-12 14:00"))
+    );
+    // 過去の報告の値の行は実際の時間帯。
+    let schedule = read_with(
+        "メンテナンス完了のお知らせ",
+        "以下の日時にてメンテナンスを実施いたしました。\n\n11月12日(木) 14:00～18:00",
+        context("2026-11-12 18:30"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(maintenance.disposition, Disposition::Completed);
+    assert_eq!(
+        instant(&maintenance.actual.start),
+        Some(jst("2026-11-12 14:00")),
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.actual.end),
+        Some(jst("2026-11-12 18:00"))
+    );
+    // 終わりを述べる前置きの値の行の時刻は、終わり。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "現在実施中のメンテナンスにつきまして、以下の日時に終了を予定しております。\n\n11月12日(木) 18:00終了予定",
+        context("2026-11-12 15:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(maintenance.planned.start, Slot::Unspecified);
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-12 18:00")),
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn case43_lines_a_lead_sentence_does_not_govern_are_not_its_times() {
+    // 前置きの文が治めない行の日時は、前置きの対象の時にしない (ありもしない予定を作らない)。
+    let untimed = |title: &str, body: &str| {
+        let schedule = read_with(title, body, context("2026-11-10 12:00"));
+        let maintenance = only(&schedule);
+        assert!(
+            maintenance.planned.start == Slot::Unspecified
+                && maintenance.planned.end == Slot::Unspecified
+                && maintenance.actual.start == Slot::Unspecified
+                && maintenance.actual.end == Slot::Unspecified,
+            "{body}: {}",
+            describe(&schedule)
+        );
+    };
+    for body in [
+        // 後ろの行の時を指す語がない (次の行の日時が何の時かは書かれていない)。
+        "メンテナンスを実施いたします。\n\n11月12日(木) 14:00～18:00",
+        // 前置きの文と値の行のあいだに、ほかの文がある。
+        "以下の日時にてメンテナンスを実施いたします。\nご不便をおかけします。\n\n11月12日(木) 14:00～18:00",
+        // 区切り線をまたぐ。
+        "以下の日時にてメンテナンスを実施いたします。\n----------\n11月12日(木) 14:00～18:00",
+        // 値の行が別のもの (予備日) を名指ししている。
+        "以下の日程でメンテナンスを実施いたします。\n\n11月13日(金) 予備日",
+        // 実施が決まっていない。
+        "以下の日時にてメンテナンスを実施する可能性がございます。\n\n11月12日(木) 14:00～18:00",
+        // 時刻だけの値の日付が、前置きの節に書かれていない (同じ文のほかの節の日付は使わず、投稿日も入れない)。
+        "11月5日にお知らせしたとおり、以下の時間帯でメンテナンスを実施いたします。\n\n14:00～18:00",
+    ] {
+        untimed("メンテナンスのお知らせ", body);
+    }
+    // 見出しの下の行は、見出しが治める。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "以下の日時にてメンテナンスを実施いたします。\n\n■お詫び\n11月26日(木) 23:59まで",
+        context("2026-11-10 12:00"),
+    );
+    assert_eq!(
+        only(&schedule).planned.end,
+        Slot::Unspecified,
+        "{}",
+        describe(&schedule)
+    );
+    // 前置きの文が受け持つのは 1 つの予定まで。続く日時の行 (受け取りの期限など) は前置きの時にしない。
+    let schedule = read_with(
+        "メンテナンスのお知らせ",
+        "以下の日時にてメンテナンスを実施いたします。\n11月12日(木) 14:00～18:00\n11月26日(木) 23:59まで",
+        context("2026-11-10 12:00"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-12 18:00")),
+        "{}",
+        describe(&schedule)
+    );
+    // 表のセルは、行と列の意味を読めないので前置きの値にしない。
+    let schedule = read_html_with(
+        "メンテナンスのお知らせ",
+        "<p>以下の日時にてメンテナンスを実施いたします。</p><table><tr><td>11月12日(木) 14:00～18:00</td><td>全サーバー</td></tr></table>",
+        context("2026-11-10 12:00"),
+    );
+    assert_eq!(
+        only(&schedule).planned.start,
+        Slot::Unspecified,
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn case44_a_lead_sentence_for_a_period() {
+    // 期間 (イベントなど) の前置きの文も同じ。
+    let schedule = read_with(
+        "イベント「星祭り」開催のお知らせ",
+        "以下の期間で、イベント「星祭り」を開催いたします。\n\n11月12日(木)16:00 ～ 11月26日(木)14:59",
+        context("2026-11-10 12:00"),
+    );
+    let events = periods(&schedule, PeriodKind::Event);
+    assert_eq!(events.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(&events[0].window.start),
+        Some(jst("2026-11-12 16:00"))
+    );
+    assert_eq!(
+        instant(&events[0].window.end),
+        Some(jst("2026-11-26 14:59"))
+    );
+    assert!(schedule.maintenance.is_empty(), "{}", describe(&schedule));
+}
+
+#[test]
 fn case38_a_spaced_time_label_is_read() {
     // 日本語のお知らせは、項目名の見た目をそろえるために中に空白を入れることがある (`日 時：`)。
     // 項目名に対象の語 (`メンテナンス`) がなくても、題名がメンテナンスなら時間帯として読む。

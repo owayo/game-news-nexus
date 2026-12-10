@@ -65,6 +65,20 @@ pub(crate) struct Reading {
     /// 対象の分からない名詞が主語・目的語として書かれている (`審査が完了し` `対応を実施`)。
     /// その節は書かれた名詞について述べているので、見出しや前の文の対象を受け継がない。
     pub foreign_subject: bool,
+    /// 後ろの行に書いた時を指す語 (`以下の日時にて` `下記日程で` `以下のとおり`)。述語に係る名詞か、
+    /// 対象の名詞を修飾する名詞から読む (比べるための正規表現だけの読みでは読まない)。
+    pub cataphora: Option<Cataphora>,
+}
+
+/// 後ろの行に書いた時を指す語。前置きの文 (`下記の日程にて、メンテナンスを実施いたします。`) の次の
+/// 日時だけの行 (`11月12日(木)14:00 ~ 18:00終了予定`) は、その文の対象の時。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cataphora {
+    /// 指す語 (`以下の日時` `下記日程` `以下のとおり`)。
+    pub phrase: String,
+    /// 指す時の役割。語の役割 (`以下の日時` は時間帯) を助詞で決め直す (`以下の日時まで` は終わり、
+    /// `以下の日時より` は始まり)。
+    pub role: TimeRole,
 }
 
 /// 節の関係 (結び付けで使う分だけ)。
@@ -348,6 +362,14 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
                 scope_text.push_str(&chunk.bare);
             }
         }
+        // 後ろの行に書いた時を指す語。`以下の日時にて` は述語に係り、`以下のとおりメンテナンスを` の
+        // `とおり` は対象の名詞に係る。
+        let cataphora = clause
+            .args
+            .iter()
+            .copied()
+            .chain(target.map_or_else(Vec::new, |chunk| parse.modifiers(chunk)))
+            .find_map(|chunk| cataphora_of(parse, chunk));
         out.push(Reading {
             target,
             target_text,
@@ -370,6 +392,7 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
             nominal: false,
             phrase_head,
             foreign_subject,
+            cataphora,
         });
     }
     // 述語のない名詞句 (見出し・題名・値の行) の、メンテナンスの名詞。
@@ -431,11 +454,37 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
                 nominal: true,
                 phrase_head: false,
                 foreign_subject: false,
+                cataphora: None,
             });
         }
     }
     let _ = text;
     out
+}
+
+/// 名詞の塊が、後ろの行に書いた時を指す語か (`以下の` `下記の` `次の` が `の` で係る時の名詞 (`以下の日時`)、
+/// `下記日程` のような 1 語、`以下のとおり`)。
+fn cataphora_of(parse: &Parse, chunk: usize) -> Option<Cataphora> {
+    let noun = &parse.chunks[chunk];
+    if noun.kind != ChunkKind::Noun {
+        return None;
+    }
+    let pointer = parse
+        .modifiers(chunk)
+        .into_iter()
+        .map(|modifier| &parse.chunks[modifier])
+        .find(|modifier| modifier.kind == ChunkKind::Noun && modifier.marker() == Marker::No);
+    let phrase = match pointer {
+        Some(pointer) => format!("{}の{}", pointer.bare, noun.bare),
+        None => noun.bare.clone(),
+    };
+    let role = lexicon::cataphoric_role(&phrase)?;
+    let role = match noun.marker() {
+        Marker::Made | Marker::Madeni | Marker::Upto => TimeRole::End,
+        Marker::Yori | Marker::Kara => TimeRole::Start,
+        _ => role,
+    };
+    Some(Cataphora { phrase, role })
 }
 
 /// 名詞を修飾する名詞を、修飾の修飾までたどってつなぐ (`iOS版・Android版の` の `iOS版` と `Android版`)。
@@ -599,6 +648,7 @@ pub(crate) fn baseline(text: &str, span: Range<usize>, temporals: &[Temporal]) -
             nominal: false,
             phrase_head: false,
             foreign_subject: false,
+            cataphora: None,
         });
     }
     if inside.is_empty()
@@ -628,6 +678,7 @@ pub(crate) fn baseline(text: &str, span: Range<usize>, temporals: &[Temporal]) -
             nominal: false,
             phrase_head: false,
             foreign_subject: false,
+            cataphora: None,
         });
     }
     out

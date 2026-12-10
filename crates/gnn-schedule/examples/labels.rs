@@ -8,6 +8,9 @@
 //! 読み取り (`Extractor::extract`) → 同じソースの記事の突き合わせ (`reconcile`) → 予定の表
 //! (`agenda::build_items`) → ある時刻のバッジ・今日の予定・件数、という順でアプリと同じものを出す。
 //! 記事ごとに 3 つの時刻で見る: 投稿の直後 (投稿日時 + 1 分)、予定の開始の 1 分後、予定の終わりの 1 時間後。
+//! 予定の表は、アプリと同じく、その時刻の前後 (`agenda::LOAD_BEHIND`・`LOAD_AHEAD`) に関わる時刻の範囲が
+//! 重なる行だけを読み込む (`Store::agenda`)。日時が 1 つもない行 (時を読めなかったメンテナンス) は
+//! 読み込まないので、アプリと同じくバッジも出ない。
 //!
 //! - ソースごとの本文の地域時刻とサーバー時間はカタログから引く (`schedule.timezone`・
 //!   `schedule.server_timezone`)。
@@ -27,7 +30,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use chrono_tz::Tz;
-use gnn_core::agenda::{Agenda, Day, Days, Resolution, SourceSchedule, build_items};
+use gnn_core::agenda::{
+    self, Agenda, AgendaItem, Day, Days, Resolution, SourceSchedule, build_items,
+};
 use gnn_core::catalog::{Catalog, read_dir};
 use gnn_core::schedule::{Schedule, Slot, TimeValue, When};
 use gnn_core::{Published, TimePrecision};
@@ -124,7 +129,7 @@ fn main() {
             })
             .collect();
         let resolutions = reconcile_source(&articles);
-        let agenda = Agenda::new(build_items(source_id, &articles, &resolutions));
+        let items = build_items(source_id, &articles, &resolutions);
         for (row, article) in rows.iter().zip(&articles) {
             if let Some(ids) = &ids
                 && !ids.contains(&row.id)
@@ -154,7 +159,7 @@ fn main() {
                 }
                 println!("  --- ここまで ---");
             }
-            let labels = label_views(row, &article.schedule, &resolved, &agenda);
+            let labels = label_views(row, &article.schedule, &resolved, &items);
             print_labels(&labels);
             out.push(json!({
                 "id": row.id,
@@ -228,16 +233,33 @@ fn label_times(
     times
 }
 
+/// アプリがある時刻に画面へ読み込む予定の表 (`Store::agenda` と同じ条件: 関わる時刻の範囲が
+/// `[now - LOAD_BEHIND, now + LOAD_AHEAD)` と重なる行。日時が 1 つもない行は読み込まない)。
+fn loaded_agenda(items: &[AgendaItem], now: DateTime<Utc>) -> Agenda {
+    let from = now - agenda::LOAD_BEHIND;
+    let to = now + agenda::LOAD_AHEAD;
+    Agenda::new(
+        items
+            .iter()
+            .filter(|item| {
+                agenda::span(&item.detail).is_some_and(|(start, end)| start < to && end >= from)
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 /// 時刻ごとのラベル (バッジ・今日の予定のまとまり・件数)。
 fn label_views(
     row: &Row,
     schedule: &Schedule,
     resolved: &[&Resolution],
-    agenda: &Agenda,
+    items: &[AgendaItem],
 ) -> Vec<(&'static str, Value)> {
     label_times(row, schedule, resolved)
         .into_iter()
         .map(|(name, now)| {
+            let agenda = loaded_agenda(items, now);
             let days = Days::at(now, &TOKYO);
             let badges: Vec<Value> = agenda
                 .badges(row.id, now, &days, &TOKYO)

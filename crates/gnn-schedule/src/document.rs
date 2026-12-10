@@ -48,6 +48,8 @@ pub(crate) struct Line {
     pub label: Option<(Range<usize>, Range<usize>)>,
     /// 見出しの直後に並ぶ値の行か (その見出しの行)。
     pub value_of: Option<usize>,
+    /// 表のセルの行 (行と列の番号)。
+    pub cell: Option<(usize, usize)>,
 }
 
 impl Line {
@@ -129,6 +131,7 @@ pub(crate) fn title(title: &str) -> Document {
         region: 0,
         label: None,
         value_of: None,
+        cell: None,
     });
     document.regions.push(Region::default());
     document
@@ -420,6 +423,7 @@ fn new_line(raw: &str, range: Range<usize>, kind: LineKind, line: &RawLine) -> L
         region: 0,
         label: None,
         value_of: None,
+        cell: line.cell,
     }
 }
 

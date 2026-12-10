@@ -184,6 +184,101 @@ pub(crate) fn time_role(text: &str) -> Option<TimeRole> {
     None
 }
 
+/// 後ろの行を指す語 (`以下の日時` の `以下の`)。
+const POINTERS: &[&str] = &["以下の", "下記の", "次の", "以下", "下記"];
+
+/// 後ろの行に書いた時を指すときの時の名詞 (`以下の日時` の `日時`)。`予定` だけの名詞 (`以下の予定`) は
+/// 時ではなく予定の中身を指すことがあるので入れない。
+const CATAPHORIC_NOUNS: &[&str] = &[
+    "日時",
+    "日程",
+    "期間",
+    "時間帯",
+    "時間",
+    "時刻",
+    "スケジュール",
+    "日付",
+    "予定日",
+    "実施日",
+];
+
+/// 後ろの行に書いた時を指す語 (`以下の日時` `下記の日程` `下記日程` `次の日時` `以下のとおり`) の「時」の役割。
+/// 前置きの文 (`下記の日程にて、メンテナンスを実施いたします。`) の次の日時だけの行は、その文の対象の時。
+/// 指すのが時ではない語 (`以下の内容` `以下の期限` `次のメンテナンス`) は読まない。`以下のとおり` は何を
+/// 指すかを語では決められないので時間帯とし、続く行が日時だけの値のときにだけ使う (`facts`)。
+pub(crate) fn cataphoric_role(phrase: &str) -> Option<TimeRole> {
+    let rest = POINTERS
+        .iter()
+        .find_map(|pointer| phrase.strip_prefix(pointer))?;
+    if matches!(rest, "とおり" | "通り") {
+        return Some(TimeRole::Window);
+    }
+    if !CATAPHORIC_NOUNS.iter().any(|noun| rest.ends_with(noun)) {
+        return None;
+    }
+    time_role(rest)
+        .filter(|role| matches!(role, TimeRole::Window | TimeRole::Start | TimeRole::End))
+}
+
+/// 文が後ろの行に書いた時を指す語を含むか (形態素解析の前に、読む文を選ぶため。`以下の開催期間` のように
+/// 間に語を挟むこともあるので、指す語の後ろの数文字に時の名詞があるかで見る)。
+pub(crate) fn mentions_cataphora(text: &str) -> bool {
+    POINTERS.iter().any(|pointer| {
+        text.match_indices(pointer).any(|(at, _)| {
+            let head: String = text[at + pointer.len()..].chars().take(8).collect();
+            ["とおり", "通り"]
+                .iter()
+                .chain(CATAPHORIC_NOUNS)
+                .any(|noun| head.contains(noun))
+        })
+    })
+}
+
+/// 前置きの文の値の行 (`11月12日(木)14:00 ~ 18:00終了予定`) の、日時を除いた残りの時の役割。残りが値に添える
+/// 語 (`終了予定` `(予定)` `頃` `まで` など) と記号だけでなければ `None` (値の行ではない。`予備日` `イベント開催`
+/// のような語は、前置きの対象の時ではないことを示しうる)。役割は、終わりの語 (`終了` `完了` `まで`) だけなら
+/// 終わり、始まりの語 (`開始` `より` `から`) だけなら始まり、ほかは決めない (`Some(None)`)。
+pub(crate) fn value_rest_role(rest: &str) -> Option<Option<TimeRole>> {
+    const WORDS: &[(&str, Option<TimeRole>)] = &[
+        ("終了予定", Some(TimeRole::End)),
+        ("完了予定", Some(TimeRole::End)),
+        ("開始予定", Some(TimeRole::Start)),
+        ("終了未定", None),
+        ("終了", Some(TimeRole::End)),
+        ("完了", Some(TimeRole::End)),
+        ("開始", Some(TimeRole::Start)),
+        ("予定", None),
+        ("未定", None),
+        ("頃", None),
+        ("ごろ", None),
+        ("まで", Some(TimeRole::End)),
+        ("迄", Some(TimeRole::End)),
+        ("より", Some(TimeRole::Start)),
+        ("から", Some(TimeRole::Start)),
+        ("日本時間", None),
+        ("です", None),
+    ];
+    let mut rest: String = rest
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !"・•･‐-*◦()[]【】「」『』、,:~※".contains(*ch))
+        .collect();
+    let mut roles: Vec<TimeRole> = Vec::new();
+    'words: while !rest.is_empty() {
+        for (word, role) in WORDS {
+            if let Some(after) = rest.strip_prefix(word) {
+                roles.extend(*role);
+                rest = after.to_string();
+                continue 'words;
+            }
+        }
+        return None;
+    }
+    Some(match roles.first() {
+        Some(first) if roles.iter().all(|role| role == first) => Some(*first),
+        _ => None,
+    })
+}
+
 /// 「項目名 値」の項目名になる語か (期間・日時などで終わる短い語)。
 pub(crate) fn is_time_label(label: &str) -> bool {
     let label = label.trim();
@@ -472,6 +567,45 @@ mod tests {
         assert_eq!(
             actions_in("メンテナンス延長終了"),
             vec![Action::Extend, Action::End]
+        );
+    }
+
+    #[test]
+    fn reads_words_that_point_to_times_below() {
+        assert_eq!(cataphoric_role("以下の日時"), Some(TimeRole::Window));
+        assert_eq!(cataphoric_role("下記日程"), Some(TimeRole::Window));
+        assert_eq!(cataphoric_role("次の時間帯"), Some(TimeRole::Window));
+        assert_eq!(cataphoric_role("以下のとおり"), Some(TimeRole::Window));
+        assert_eq!(cataphoric_role("下記の終了日時"), Some(TimeRole::End));
+        // 時ではないもの・予定の中身を指しうるものは読まない。
+        assert_eq!(cataphoric_role("以下の内容"), None);
+        assert_eq!(cataphoric_role("以下の期限"), None);
+        assert_eq!(cataphoric_role("以下の予定"), None);
+        assert_eq!(cataphoric_role("次のメンテナンス"), None);
+        assert_eq!(cataphoric_role("日時"), None);
+        assert!(mentions_cataphora(
+            "以下の期間で、イベントを開催いたします。"
+        ));
+        assert!(mentions_cataphora("下記の開催期間にて行います。"));
+        assert!(!mentions_cataphora("以下の不具合を修正いたしました。"));
+    }
+
+    #[test]
+    fn reads_words_beside_a_value() {
+        assert_eq!(value_rest_role(""), Some(None));
+        assert_eq!(value_rest_role("終了予定"), Some(Some(TimeRole::End)));
+        assert_eq!(value_rest_role(" (予定)"), Some(None));
+        assert_eq!(value_rest_role("頃まで"), Some(Some(TimeRole::End)));
+        assert_eq!(value_rest_role("より"), Some(Some(TimeRole::Start)));
+        assert_eq!(value_rest_role("・"), Some(None));
+        // 始まりと終わりの語が両方あれば決めない。
+        assert_eq!(value_rest_role("開始 終了予定"), Some(None));
+        // ほかのものを名指しする語があれば値の行ではない。
+        assert_eq!(value_rest_role(" 予備日"), None);
+        assert_eq!(value_rest_role(" イベント開催"), None);
+        assert_eq!(
+            value_rest_role(" ※終了時間は前後する場合がございます"),
+            None
         );
     }
 

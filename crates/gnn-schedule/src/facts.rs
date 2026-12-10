@@ -5,6 +5,9 @@
 //!    `16:00に終了いたしました` は実際の終わり、`11/12に予定していたメンテナンスを中止` は中止した予定)。
 //! 2. 「項目名 + 値」の行と見出しの値の行: 項目名・見出しの意味から (`受取期限：…` は受け取りの期限、
 //!    `▼メンテナンス日程` の下の値はメンテナンスの時間帯)。節の読みが別の対象に結び付けた日時は使わない。
+//! 3. 前置きの文の値の行: 後ろの行の時を指す文 (`下記の日程にて、メンテナンスを実施いたします。`) の次の
+//!    日時だけの行 (`11月12日(木)14:00 ~ 18:00終了予定`) は、項目名の値の行と同じく、その文の対象の時
+//!    ([`Lead`])。
 //!
 //! 対象を書いていない節 (`終了は17:00を予定しております`) は、同じ段落の直前の対象、見出しの対象、
 //! 題名の対象の順に受け継ぐ。
@@ -254,6 +257,8 @@ struct Sense {
     label: String,
     /// 見出しそのものの対象の一覧 (`・SPクラウド版` の行の見出しは一覧ではない)。
     names: Vec<Option<String>>,
+    /// 期間の名前 (前置きの文の値の行のために、前置きの文の対象から決めたもの。見出し・項目名では `None`)。
+    period_name: Option<String>,
 }
 
 fn sense(text: &str) -> Sense {
@@ -272,6 +277,7 @@ fn sense(text: &str) -> Sense {
         after,
         label: text.to_string(),
         names: lexicon::scope_names(text),
+        period_name: None,
     }
 }
 
@@ -350,6 +356,7 @@ pub(crate) fn collect(
             .any(|word| article.title.contains(word)),
         title_extension: article.title.contains("延長"),
         carry: None,
+        lead: None,
     };
 
     // 題名。
@@ -426,7 +433,7 @@ pub(crate) fn debug(article: &crate::Article<'_>, analyzer: &mut Analyzer) -> St
                 out.push_str(&clause::debug::render(&parse));
                 for reading in reading::from_parse(&parse, span.clone(), text) {
                     out.push_str(&format!(
-                        "  読み 対象{:?} {:?} 種類{:?} 役割{:?} 動作{:?} 否定{} {:?} {:?} {:?} 時{:?} 受け{:?} 名詞{}
+                        "  読み 対象{:?} {:?} 種類{:?} 役割{:?} 動作{:?} 否定{} {:?} {:?} {:?} 時{:?} 受け{:?} 名詞{} 後ろの時{:?}
 ",
                         reading.target,
                         reading.target_text,
@@ -439,7 +446,11 @@ pub(crate) fn debug(article: &crate::Article<'_>, analyzer: &mut Analyzer) -> St
                         reading.relation,
                         reading.times,
                         reading.governor_action,
-                        reading.nominal
+                        reading.nominal,
+                        reading
+                            .cataphora
+                            .as_ref()
+                            .map(|cataphora| (&cataphora.phrase, cataphora.role))
                     ));
                 }
             }
@@ -596,6 +607,120 @@ impl Carry {
     }
 }
 
+/// 後ろの行に時を書く前置きの文 (`下記の日程にて、メンテナンスを実施いたします。`)。続く日時だけの行
+/// (`11月12日(木)14:00 ~ 18:00終了予定`) を、項目名の値の行と同じく、その文の対象の時として読む。
+/// 時を指す語 (`以下の日時` `下記日程` `以下のとおり`) のない文 (`メンテナンスを実施いたします。`) は
+/// 前置きにしない (次の行の日時が何の時かは書かれていない)。
+///
+/// 前置きが受け持つのは 1 つの予定まで。値の行を 1 つ読んだら閉じる。メンテナンスは、日付だけの行
+/// (`12月10日(木)`) の次の時刻の行 (`10:30~16:00`) までを 1 つの予定として待つ。
+#[derive(Debug, Clone)]
+struct Lead {
+    /// 値の行を読む意味 (前置きの文の対象・指す時の役割・動作・対象の名前。項目名は時を指す語)。
+    sense: Sense,
+    /// 前置きの文か、最後に値として読んだ単位の最後の行。
+    last_line: usize,
+    /// 値の行の日付のない時刻 (`10:30~16:00`) に使う日付。前置きの節がその予定に係らせた日付
+    /// (`12月10日(木)に以下の時間帯で` の 12月10日) か、前に読んだ日付だけの値の行の日付。同じ単位の
+    /// ほかの節の日付 (`11月30日にお知らせしたとおり、`) は使わない。
+    date: Option<NaiveDate>,
+}
+
+impl Lead {
+    /// 次の単位 `unit` が値の行になりうる位置か。空行だけを挟んで続く (区切り線・見出し・追記の印を挟まない)、
+    /// 同じ区画・同じ見出しの下の行で、見出しの値の行でも「項目名:値」の行でもない (それらは見出し・項目名が
+    /// 治める) もの。
+    fn reaches(&self, document: &Document, unit: &Unit) -> bool {
+        let first = unit.lines[0];
+        if first <= self.last_line {
+            return false;
+        }
+        let last = &document.lines[self.last_line];
+        let next = &document.lines[first];
+        document.lines[self.last_line + 1..first]
+            .iter()
+            .all(|line| line.kind == LineKind::Blank)
+            && next.region == last.region
+            && next.headings == last.headings
+            && next.value_of.is_none()
+            && next.label.is_none()
+            && matches!(next.kind, LineKind::Plain | LineKind::Item)
+    }
+}
+
+/// 前置きの文の値の行 (単位の最初の行)。
+#[derive(Debug, Clone, Copy)]
+struct LeadLine {
+    /// 値の行の終わり (単位の文字列の位置。単位は値の行から始まる)。
+    len: usize,
+    /// 行の語が決める時の役割 (`18:00終了予定` は終わり、`10:30より` は始まり)。
+    role: Option<TimeRole>,
+    /// 日付のない時刻 (`10:30~16:00`) がある。前置きの日付がなければ読まない (投稿日の時刻にしない)。
+    needs_date: bool,
+}
+
+/// 単位の最初の行が前置きの文の値の行か。日時で始まり `。` を含まない (文ではない) 行で、日時を除いた残りが
+/// 値に添える語 (`終了予定` `(予定)` `頃` など) だけのもの (`11月12日 予備日` `12月24日(木)まで イベント開催` は
+/// 前置きの対象の時ではない)。表のセル・一部だけの取り消し線・繰り返しの時刻の行は読まない。単位が次の行まで
+/// つないでいても (`<br>` で続く段落)、日時がこの行の中だけにあるなら、この行を値の行とする。
+fn lead_line(document: &Document, unit: &Unit, temporals: &[Temporal]) -> Option<LeadLine> {
+    let line = &document.lines[unit.lines[0]];
+    if line.cell.is_some() || (!line.struck && !line.struck_spans.is_empty()) {
+        return None;
+    }
+    let len = line.norm.text.len();
+    let text = unit.norm.text.get(..len)?;
+    if temporals.is_empty()
+        || !temporal::starts_with_temporal(text)
+        || text.contains('。')
+        || temporals
+            .iter()
+            .any(|temporal| temporal.span.end > len || temporal.recurring)
+    {
+        return None;
+    }
+    let mut rest = String::new();
+    let mut at = 0;
+    for temporal in temporals {
+        if temporal.span.start > at {
+            rest.push_str(&text[at..temporal.span.start]);
+        }
+        at = at.max(temporal.span.end);
+    }
+    rest.push_str(&text[at..]);
+    let role = lexicon::value_rest_role(&rest)?;
+    let dateless = |point: &temporal::Point| point.date.is_none() && point.time.is_some();
+    let needs_date = temporals.iter().any(|temporal| match &temporal.kind {
+        TemporalKind::Point(point) => dateless(point),
+        TemporalKind::Range {
+            start: Some(start), ..
+        } => dateless(start),
+        TemporalKind::Range {
+            start: None,
+            end: RangeEnd::Point(end),
+            ..
+        } => dateless(end),
+        _ => false,
+    });
+    Some(LeadLine {
+        len,
+        role,
+        needs_date,
+    })
+}
+
+/// 前置きの節がその予定に係らせた日付 (`12月10日(木)に以下の時間帯で` の 12月10日)。
+fn clause_date(reading: &Reading, resolved: &[ResolvedTemporal]) -> Option<NaiveDate> {
+    reading.times.iter().rev().find_map(|&(index, _)| {
+        let value = resolved.get(index)?;
+        value
+            .end
+            .value()
+            .or(value.start.value())
+            .map(|local| local.date)
+    })
+}
+
 struct Reader<'r> {
     resolver: &'r mut Resolver,
     collected: &'r mut Collected,
@@ -616,6 +741,8 @@ struct Reader<'r> {
     title_extension: bool,
     /// 直前の本文の単位で確定した日付。
     carry: Option<Carry>,
+    /// 続く値の行を待っている前置きの文。
+    lead: Option<Lead>,
 }
 
 impl Reader<'_> {
@@ -637,12 +764,25 @@ impl Reader<'_> {
             .flatten()
             .map_or(self.resolver.reference, |local| local.date);
         let struck = unit.lines.iter().all(|&line| document.lines[line].struck);
-        // 続けて書かれた前の単位の日付 (`11月12日(木)` の次の行の `14:00~17:00`)。
-        let carried = self
-            .carry
+        let temporals = temporal::scan(text);
+        let carry = self.carry.take();
+        // 前置きの文 (`下記の日程にて、…実施いたします。`) の値の行か。ほかの単位が来たら前置きを捨てる。
+        let lead = self
+            .lead
             .take()
-            .filter(|carry| field == Field::Body && carry.reaches(document, unit))
-            .map(|carry| carry.date);
+            .filter(|lead| field == Field::Body && lead.reaches(document, unit))
+            .and_then(|lead| {
+                let line = lead_line(document, unit, &temporals)?;
+                (!line.needs_date || lead.date.is_some()).then_some((lead, line))
+            });
+        // 続けて書かれた前の単位の日付 (`11月12日(木)` の次の行の `14:00~17:00`)。前置きの文の値の行は、
+        // 前置きの日付 (前置きの節がその予定に係らせた日付か、前に読んだ日付だけの値の行の日付) を使う。
+        let carried = match &lead {
+            Some((lead, _)) => lead.date,
+            None => carry
+                .filter(|carry| field == Field::Body && carry.reaches(document, unit))
+                .map(|carry| carry.date),
+        };
 
         // 見出しの意味 (内側から)。
         let heading_senses: Vec<(usize, &Sense)> = first_line
@@ -688,7 +828,6 @@ impl Reader<'_> {
         }
 
         let maint_count_before = self.collected.maintenance.len();
-        let temporals = temporal::scan(text);
         let (resolved, last_date) =
             self.resolve_all(unit, document, &temporals, reference, carried, field);
         if field == Field::Body
@@ -702,7 +841,8 @@ impl Reader<'_> {
         }
         let mut consumed = vec![false; temporals.len()];
 
-        // 文ごとの読み。
+        // 文ごとの読み。後ろの行に書いた時を指す文 (`以下の期間で、イベントを開催いたします。`) も読む
+        // (前置きの文)。
         let relevant = |sentence: &str| {
             !temporal::scan(sentence).is_empty()
                 || [
@@ -720,6 +860,7 @@ impl Reader<'_> {
                 ]
                 .iter()
                 .any(|word| sentence.contains(word))
+                || lexicon::mentions_cataphora(sentence)
         };
         let label_range = if unit.lines.len() == 1 {
             first_line.label.clone()
@@ -838,6 +979,56 @@ impl Reader<'_> {
                     || value_sense.is_some_and(|sense| sense.before),
                 local_sense.is_some(),
             );
+        } else if let Some((lead, line)) = lead {
+            // 前置きの文の値の行 (`11月12日(木)14:00 ~ 18:00終了予定`)。項目名の値の行と同じく読む。行の語が
+            // 役割を決めていれば (`18:00終了予定` は終わり) それを使う。
+            let mut sense = lead.sense.clone();
+            if line.role.is_some() {
+                sense.role = line.role;
+            }
+            self.values(
+                &sense,
+                &heading_senses,
+                document,
+                unit,
+                &text[..line.len],
+                field,
+                position,
+                region,
+                &temporals,
+                &resolved,
+                &consumed,
+                before,
+                false,
+            );
+            // 日付だけの行 (`12月10日(木)`) の次は、時刻の行 (`10:30~16:00`) を同じ予定として待つ。
+            let date_only = resolved
+                .iter()
+                .all(|value| {
+                    !value.range
+                        && value.duration.is_none()
+                        && value
+                            .start
+                            .value()
+                            .is_some_and(|local| local.time.is_none())
+                })
+                .then(|| {
+                    resolved
+                        .iter()
+                        .rev()
+                        .find_map(|value| value.start.value().map(|local| local.date))
+                })
+                .flatten();
+            if self.lead.is_none()
+                && matches!(lead.sense.noun.kind, TargetKind::Maint { .. })
+                && let Some(date) = date_only
+            {
+                self.lead = Some(Lead {
+                    last_line: unit.lines[0],
+                    date: Some(date),
+                    ..lead
+                });
+            }
         }
 
         // 本文の `メンテナンス延長` (`メンテナンス延長のお詫び`) は、延長があったことを述べる。
@@ -1109,6 +1300,22 @@ impl Reader<'_> {
                     if let Some(index) = index {
                         self.last_maint = Some(index);
                     }
+                    // `下記の日程にて、メンテナンスを実施いたします。` は続く日時だけの行の前置き。時のない文
+                    // (`下記の日時に終了いたします`) からは記述を作らないことがあるので、記述の有無によらない。
+                    // 値の行も、この文と同じ対象の名前で読む。
+                    if field == Field::Body {
+                        let names = group_names(&group, text);
+                        self.open_lead(
+                            &group,
+                            kind,
+                            &[Action::Execute, Action::Plan, Action::Start, Action::End],
+                            names,
+                            None,
+                            unit,
+                            resolved,
+                            before,
+                        );
+                    }
                 }
                 TargetKind::Other { kind, generic } => {
                     let kind = if generic {
@@ -1128,6 +1335,35 @@ impl Reader<'_> {
                         heading_senses,
                         evidence,
                     );
+                    // `以下の期間で、イベントを開催いたします。` は続く日時だけの行の前置き。値の行の期間の
+                    // 名前は、この文の対象と見出し・題名から決める。
+                    if field == Field::Body {
+                        let name = group
+                            .iter()
+                            .find(|reading| reading.cataphora.is_some())
+                            .and_then(|reading| {
+                                self.period_label(kind, heading_senses, Some(&reading.target_text))
+                            });
+                        self.open_lead(
+                            &group,
+                            TargetKind::Other {
+                                kind,
+                                generic: false,
+                            },
+                            &[
+                                Action::Hold,
+                                Action::Sell,
+                                Action::Distribute,
+                                Action::Start,
+                                Action::Execute,
+                            ],
+                            Vec::new(),
+                            name,
+                            unit,
+                            resolved,
+                            before,
+                        );
+                    }
                     if explicit.is_some() {
                         self.previous = Some(TargetKind::Other {
                             kind,
@@ -1411,26 +1647,78 @@ impl Reader<'_> {
             .any(|reading| reading.relation == ReadingRelation::Main);
         fact.evidence.push(evidence);
         // 対象の名前 (`Android版臨時メンテナンス` `Android版・iOS版のメンテナンス`)。対象ごとに別の記述にする。
-        let mut names: Vec<Option<String>> = Vec::new();
-        for reading in group {
-            let found = lexicon::scope_names(&reading.target_text)
-                .into_iter()
-                .chain(lexicon::scope_names(&reading.scope_text));
-            for name in found {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-        }
-        if names.is_empty() {
-            let sentence = &text[group[0].span.clone()];
-            names = scope_only(sentence).into_iter().map(Some).collect();
-            if names.is_empty() && sentence.contains("全プラットフォーム") {
-                names.push(None);
-            }
-        }
+        let names = group_names(group, text);
         let _ = unit;
         self.push_maint(fact, &names)
+    }
+
+    /// 前置きの文 (`下記の日程にて、メンテナンスを実施いたします。`) なら、続く値の行を待つ。主節で言い切った
+    /// 読み (条件・可能性・依頼・否定・従属節を除く) に後ろの行の時を指す語があり、その動作が `actions` の
+    /// どれかのときだけ。延長・延期・変更・中止を述べる文は、値の行が変更の前か後かを決められないので
+    /// 前置きにしない。
+    #[allow(clippy::too_many_arguments)]
+    fn open_lead(
+        &mut self,
+        group: &[&Reading],
+        kind: TargetKind,
+        actions: &[Action],
+        names: Vec<Option<String>>,
+        period_name: Option<String>,
+        unit: &Unit,
+        resolved: &[ResolvedTemporal],
+        before: bool,
+    ) {
+        let Some(reading) = group.iter().find(|reading| {
+            reading.cataphora.is_some()
+                && reading.relation == ReadingRelation::Main
+                && !reading.negated
+                && !matches!(
+                    reading.mood,
+                    Mood::Condition | Mood::Possibility | Mood::Request
+                )
+                && reading
+                    .action
+                    .is_some_and(|action| actions.contains(&action))
+        }) else {
+            return;
+        };
+        let Some(cataphora) = reading.cataphora.as_ref() else {
+            return;
+        };
+        // `以下の日時をもちましてメンテナンスを終了いたしました` の値の行の時刻は終わり。
+        let role = if reading.action == Some(Action::End) {
+            TimeRole::End
+        } else {
+            cataphora.role
+        };
+        let mut lead_actions: Vec<Action> = group
+            .iter()
+            .filter(|reading| reading.relation == ReadingRelation::Main)
+            .filter_map(|reading| reading.action)
+            .collect();
+        // 予告 (`実施いたします`) の値の行は予定の時にする (予定か実際かを決めない値にすると、同じ区画の
+        // 完了の報告で実際の時になりうる)。過去・途中 (`実施いたしました` `実施しております`) は統合で決める。
+        if reading.tense == Tense::Present && !lead_actions.contains(&Action::Plan) {
+            lead_actions.push(Action::Plan);
+        }
+        self.lead = Some(Lead {
+            sense: Sense {
+                noun: NounSense {
+                    kind,
+                    reference: false,
+                },
+                role: Some(role),
+                actions: lead_actions,
+                scope_list: false,
+                before,
+                after: false,
+                label: cataphora.phrase.clone(),
+                names,
+                period_name,
+            },
+            last_line: *unit.lines.last().unwrap_or(&unit.lines[0]),
+            date: clause_date(reading, resolved),
+        });
     }
 
     /// メンテナンスの記述を足す。対象が複数なら対象ごとに分ける (時間帯・状態・根拠は同じ)。
@@ -1897,7 +2185,10 @@ impl Reader<'_> {
                     if window.is_empty() {
                         continue;
                     }
-                    let label = self.period_label(kind, heading_senses, None);
+                    let label = match &governing.period_name {
+                        Some(name) => Some(name.clone()),
+                        None => self.period_label(kind, heading_senses, None),
+                    };
                     self.collected.periods.push(PeriodFact {
                         kind,
                         label,
@@ -1915,6 +2206,30 @@ impl Reader<'_> {
             _ => {}
         }
     }
+}
+
+/// 読みの組が述べるメンテナンスの対象の名前 (`Android版臨時メンテナンス` `Android版・iOS版のメンテナンス`)。
+/// 組の読みに名前がなければ、文の中の対象の名前だけの言及 (`※Android版のみ`) と `全プラットフォーム`。
+fn group_names(group: &[&Reading], text: &str) -> Vec<Option<String>> {
+    let mut names: Vec<Option<String>> = Vec::new();
+    for reading in group {
+        let found = lexicon::scope_names(&reading.target_text)
+            .into_iter()
+            .chain(lexicon::scope_names(&reading.scope_text));
+        for name in found {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        let sentence = &text[group[0].span.clone()];
+        names = scope_only(sentence).into_iter().map(Some).collect();
+        if names.is_empty() && sentence.contains("全プラットフォーム") {
+            names.push(None);
+        }
+    }
+    names
 }
 
 /// メンテナンスの名詞を対象にした読みの組が、メンテナンスについて何かを述べているか。
