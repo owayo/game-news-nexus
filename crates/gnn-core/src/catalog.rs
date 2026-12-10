@@ -1246,6 +1246,51 @@ lists:
     }
 
     #[test]
+    fn sources_using_a_later_feature_need_the_app_that_added_it() {
+        let path = "sources/dmm/mist.yaml";
+        // 本文の形式を記事ごとに決める定義 (26.12.105 で足した機能)。
+        let auto = |version: &str| {
+            let text = MIST.replace(
+                "min_app_version: '26.11.6'",
+                &format!("min_app_version: '{version}'"),
+            );
+            format!("{text}body:\n  format: auto\n")
+        };
+        let previous = Catalog::from_files_for([(path, MIST.to_string())], None, "26.12.104");
+        assert!(previous.problems().is_empty());
+
+        // 機能を入れた版より前の版を書いた定義は断り、前の版を使い続ける。
+        let understated =
+            Catalog::from_files_for([(path, auto("26.11.6"))], Some(&previous), "26.12.105");
+        let [problem] = understated.problems() else {
+            panic!("{:?}", understated.problems())
+        };
+        assert_eq!(problem.kind, ProblemKind::Invalid);
+        assert!(problem.message.contains("26.12.105"), "{}", problem.message);
+        assert!(problem.kept_previous);
+        assert_eq!(understated.get("mist"), previous.get("mist"));
+
+        // 機能を入れた版のアプリは読む。
+        let current =
+            Catalog::from_files_for([(path, auto("26.12.105"))], Some(&previous), "26.12.105");
+        assert!(current.problems().is_empty(), "{:?}", current.problems());
+        assert_eq!(
+            current.get("mist").unwrap().source.body.format,
+            crate::source::BodyFormat::Auto
+        );
+
+        // それより前のアプリは読まずに、前の版を使い続ける。
+        let older =
+            Catalog::from_files_for([(path, auto("26.12.105"))], Some(&previous), "26.12.104");
+        let [problem] = older.problems() else {
+            panic!("{:?}", older.problems())
+        };
+        assert_eq!(problem.kind, ProblemKind::NeedsNewerApp);
+        assert!(problem.kept_previous);
+        assert_eq!(older.get("mist"), previous.get("mist"));
+    }
+
+    #[test]
     fn resolves_subscriptions_overrides_and_local_sources() {
         let catalog = Catalog::from_files_for(
             [

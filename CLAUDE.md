@@ -52,7 +52,7 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   上限の絞り込み) で、単体テストで確かめる)、
   テンプレート (`template.rs`)、HTTP と取得先の制限 (`http.rs`)、カタログの取り込み (`catalog.rs`)、
   本文整形 (`clean.rs`。出力の入れ子は 128 段 (`MAX_DEPTH`) までで、それより深い要素は文字だけにする (再帰でスタックを
-  使い切ってプロセスが落ちないため))、日時 (`dates.rs`)、画像キャッシュ (`image_cache.rs`: 画像と横の `.meta` (検証子と、書いた
+  使い切ってプロセスが落ちないため)。本文の形式 `auto` の判定 `has_html_start_tag` もここ)、日時 (`dates.rs`)、画像キャッシュ (`image_cache.rs`: 画像と横の `.meta` (検証子と、書いた
   長さと SHA-256)、照らして読む `read_checked`、条件付きの取得 `fetch_image`)。保存と UI に依存させない。取得結果と
   診断を返すだけで、保存は呼び出し側が行う。
 - `crates/gnn-schedule`: 予定の読み取り。hasami の形態素解析と、埋め込んだ IPAdic (`dict/ipadic.hsd` を
@@ -252,6 +252,18 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - 書式 2 に機能を足したら、`source.rs` の `LATER_FEATURES` に「使っているかの判定」と「入れたアプリの版」を
   加え、`mise run schema` で JSON Schema を作り直す。カタログの `min_app_version` はこの版以上が要る。
   未知の項目は読まない (`deny_unknown_fields`) ので、古いアプリはそのソースの前の版を使い続ける。
+  - 「入れたアプリの版」は、その機能を初めて配るリリースの版 (Release のワークフローが決める `yy.m.連番`。今の
+    Cargo.toml の版の次。リリースが月をまたぐなら、出す前に直す)。書式 1 (`source_v1.rs`) の定義は変換すると
+    `SCHEMA_2_SINCE` を求めるので、書式 1 では足した機能を読まない (`BodyFormat` は書式 1 用に `html`・`text` だけを持つ)。
+  - カタログの定義でその機能を使うのは、その版を出してから。`gnn check` は検査するツールより新しい
+    `min_app_version` を断り、カタログの CI は main の gnn-cli で検査するので、リリースまで通らない。JSON Schema
+    (カタログの `schema/source.schema.json`) は、アプリの main に入れたらすぐに作り直して出す (`gnn check` が
+    生成したものと照らすので、古いままだとカタログの CI が落ちる)。
+- 本文の形式 `auto` (`BodyFormat::Auto`。テキストと HTML の記事が同じ項目に混ざる配信元) は、記事ごとに、置換の前の
+  本文に HTML の要素の開始タグがあるかで決める (`clean::has_html_start_tag`)。html5ever のトークナイザで読み、
+  知っている要素 (`clean::HTML_ELEMENTS`) の開始タグだけを数える (正規表現はコメントや属性の値の中のタグを拾い、
+  構文木は `</br>` からも要素を作るので使わない。html5ever の版は scraper にそろえる)。テキストと決めたら
+  `text`、HTML と決めたら `html` と同じに扱い、`replace` はどちらにも効く。
 - `gnn try` は、渡された ID のうちカタログにないものを取得の前に誤り (終了コード 1) にする。実在する ID だけを
   試して 0 で終わらせない (打ち間違えに気づけない)。
 - 取得定義は game-news-nexus-config で管理する。定義を変えたら、隣にクローンした配信用リポジトリを

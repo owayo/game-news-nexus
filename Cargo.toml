@@ -41,6 +41,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 tokio-util = { version = "0.7.20", features = ["rt"] }
 reqwest = { version = "0.13.5", features = ["gzip", "brotli", "deflate", "cookies", "json"] }
 scraper = "0.29.0"
+# 本文の形式 auto の判定に使う HTML の字句解析 (scraper が使う版にそろえる)
+html5ever = "0.40.1"
 ego-tree = "0.11.1"
 feed-rs = "3.1.0"
 # feed-rs の日時の型 (feed-rs が使う版にそろえる)

@@ -5,7 +5,13 @@
 //! 本来の URL に戻す。元の Python 実装は正規表現と BeautifulSoup を収束するまで
 //! 繰り返していたが、ここでは 1 度の DOM 走査で同じ結果を作る。
 
+use std::cell::Cell;
+
 use ego_tree::iter::Edge;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
 use scraper::{ElementRef, Html, Node};
 use url::Url;
 
@@ -36,6 +42,192 @@ pub fn clean_html(html: &str, options: CleanOptions<'_>) -> String {
     }
     out.trim().to_string()
 }
+
+/// 本文に HTML の要素の開始タグがあるか。本文の形式 `auto` で、記事ごとに HTML かテキストかを決めるのに使う。
+///
+/// HTML の字句の決まり (html5ever のトークナイザ) で読み、知っている要素 ([`HTML_ELEMENTS`]) の開始タグが
+/// 1 つでもあれば HTML とみなす (`<br>`・`<img>` だけでもよい)。正規表現で探すとコメントや属性の値の中の
+/// `<p>` も拾い、構文木を作ると `</br>` からも `br` の要素ができるので、字句で見る。
+/// `<告知>`・`a < b`・`<3` (タグにならない)、知らない名前のタグ (`Press <Enter>`)、コメントの中のタグ、
+/// 終了タグ・文書型宣言・文字参照だけの本文は HTML とみなさない。
+pub fn has_html_start_tag(text: &str) -> bool {
+    if !text.contains('<') {
+        return false;
+    }
+    let tokenizer = Tokenizer::new(StartTagFinder::default(), TokenizerOpts::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice(text));
+    // 字句を読み切るだけなので、途中の結果 (スクリプトの実行待ち) は使わない。
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    tokenizer.sink.found.get()
+}
+
+/// 知っている要素の開始タグを見つけたかを覚える。
+#[derive(Default)]
+struct StartTagFinder {
+    found: Cell<bool>,
+}
+
+impl TokenSink for StartTagFinder {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        if let Token::TagToken(tag) = token
+            && tag.kind == TagKind::StartTag
+            && is_html_element(&tag.name)
+        {
+            self.found.set(true);
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+/// HTML の要素の名前か (トークナイザが ASCII の小文字にしたもの)。
+fn is_html_element(name: &str) -> bool {
+    HTML_ELEMENTS.binary_search(&name).is_ok()
+}
+
+/// HTML の要素の名前 (HTML Living Standard の要素と、古いページでまだ使われる要素)。昇順に並べる
+/// (二分探索で引く)。整形で出すタグと中身ごと捨てる要素 ([`DROP`]) も、すべてここに入れる。
+const HTML_ELEMENTS: &[&str] = &[
+    "a",
+    "abbr",
+    "acronym",
+    "address",
+    "applet",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "base",
+    "basefont",
+    "bdi",
+    "bdo",
+    "bgsound",
+    "big",
+    "blink",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "canvas",
+    "caption",
+    "center",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "data",
+    "datalist",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "ins",
+    "kbd",
+    "label",
+    "legend",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "map",
+    "mark",
+    "marquee",
+    "math",
+    "menu",
+    "meta",
+    "meter",
+    "nav",
+    "nobr",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "picture",
+    "plaintext",
+    "pre",
+    "progress",
+    "q",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "ruby",
+    "s",
+    "samp",
+    "script",
+    "search",
+    "section",
+    "select",
+    "slot",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "svg",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "title",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+    "xmp",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 enum CNode {
@@ -671,5 +863,63 @@ mod tests {
             },
         );
         assert_eq!(html, "<p><br></p><p>a</p>");
+    }
+
+    #[test]
+    fn finds_start_tags_of_html_elements() {
+        for html in [
+            "<p>本文</p>",
+            "一行目<br>二行目",
+            "一行目<BR/>二行目",
+            "<div style=\"color:#333\">\n<p>本文</p>\n</div>",
+            // 属性の値の中の `>` でタグは閉じない。
+            "<img src=\"a.jpg\" alt=\"a > b\">",
+            "<font color=\"red\">古い書き方</font>",
+            // 中身ごと捨てる要素も HTML (整形で取り除く)。
+            "<script>alert(1)</script>",
+            // 知らない名前のタグが混じっていてもよい。
+            "<custom-banner></custom-banner><p>本文</p>",
+        ] {
+            assert!(has_html_start_tag(html), "{html}");
+        }
+    }
+
+    #[test]
+    fn text_with_angle_brackets_is_not_html() {
+        for text in [
+            "",
+            "改行だけの\nテキスト",
+            "お知らせ<告知>\n本文",
+            "a < b かつ c > d",
+            "<3 好き",
+            "Press <Enter> to start",
+            // コメントの中のタグは数えない。
+            "<!-- <p>下書き</p> -->本文",
+            // 終了タグ・文書型宣言・文字参照だけ。
+            "本文</p>",
+            "<!DOCTYPE html>本文",
+            "AT&amp;T",
+            // `>` で閉じないタグは、タグにならない。
+            "本文 <p",
+        ] {
+            assert!(!has_html_start_tag(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn html_elements_cover_the_names_the_cleaner_handles() {
+        assert!(
+            HTML_ELEMENTS.windows(2).all(|pair| pair[0] < pair[1]),
+            "二分探索で引くので、重ねずに昇順に並べる"
+        );
+        // 整形で出すタグ・外すタグ・捨てる要素を書いた本文は、どれも HTML とみなす。
+        let handled = [
+            "p", "div", "center", "main", "nav", "address", "details", "summary", "dl", "dd",
+            "fieldset", "dt", "tfoot", "a", "b", "strong", "i", "em", "cite", "var", "u", "ins",
+            "s", "del", "strike", "code", "kbd", "samp", "tt", "mark", "br", "img", "span", "font",
+        ];
+        for name in BLOCK_OUTPUT.iter().chain(DROP).chain(&handled) {
+            assert!(is_html_element(name), "{name}");
+        }
     }
 }

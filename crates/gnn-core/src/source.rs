@@ -60,6 +60,11 @@ const LATER_FEATURES: &[(&str, &str, FeatureCheck)] = &[
         "26.11.6",
         |source| source.adult || source.general_edition.is_some() || source.inherit_articles,
     ),
+    (
+        "本文の形式を記事ごとに決める (body.format: auto)",
+        "26.12.105",
+        |source| source.body.format == BodyFormat::Auto,
+    ),
 ];
 
 /// 1 つの取得元。
@@ -972,8 +977,9 @@ pub struct HtmlJsonDetail {
 
 /// 本文の整え方。
 ///
-/// 順に「テキストなら HTML の特殊文字を逃がす → 正規表現の置換 → 記事の画像を先頭に入れる →
-/// 要素の除去 → 安全なタグ・属性・URL だけを残す (常に行う) → 余分な空要素と改行を整理する」。
+/// 順に「テキスト (`auto` で HTML のタグがないと決めた本文も) なら HTML の特殊文字を逃がす →
+/// 正規表現の置換 → 記事の画像を先頭に入れる → 要素の除去 → 安全なタグ・属性・URL だけを残す (常に行う) →
+/// 余分な空要素と改行を整理する」。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BodySpec {
@@ -1071,6 +1077,11 @@ pub enum BodyFormat {
     Html,
     /// プレーンテキストとして扱う。HTML の特殊文字を逃がし、改行を `<br>` にする。
     Text,
+    /// 記事ごとに決める。置換の前の本文に HTML の要素の開始タグ (`<p>`・`<br>`・`<img src="...">` など) が
+    /// あれば `html`、なければ `text` と同じに扱う。同じ項目にテキストの記事と HTML の記事を混ぜて返す
+    /// 配信元に使う。`<告知>`・`a < b`・知らない名前のタグ (`<Enter>`)・コメントの中のタグ・終了タグや
+    /// 文字参照だけの本文はテキストとみなす。
+    Auto,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2336,6 +2347,31 @@ lists:
 
         let typo = MIST.replace("tags: [dmm]", "tags: [dmm]\nschedule:\n  tz: Asia/Tokyo");
         assert!(SourceConfig::from_yaml(&typo).is_err());
+    }
+
+    #[test]
+    fn auto_body_format_needs_a_later_app() {
+        let mist = SourceConfig::from_yaml(MIST).unwrap();
+        assert_eq!(mist.body.format, BodyFormat::Html);
+
+        let text = MIST.replace("body:\n", "body:\n  format: auto\n");
+        let source = SourceConfig::from_yaml(&text).unwrap();
+        assert_eq!(source.body.format, BodyFormat::Auto);
+        assert_eq!(source.validate(), vec![]);
+        assert_eq!(
+            source.later_features(),
+            vec!["本文の形式を記事ごとに決める (body.format: auto)"]
+        );
+        assert_eq!(source.required_app_version(), "26.12.105");
+        let yaml = source.to_yaml().unwrap();
+        assert!(yaml.contains("format: auto"), "{yaml}");
+        assert_eq!(SourceConfig::from_yaml(&yaml).unwrap(), source, "{yaml}");
+
+        // テキストの形式は前からあるので、新しいアプリを求めない。
+        let plain =
+            SourceConfig::from_yaml(&MIST.replace("body:\n", "body:\n  format: text\n")).unwrap();
+        assert!(plain.later_features().is_empty());
+        assert_eq!(plain.required_app_version(), SCHEMA_2_SINCE);
     }
 
     #[test]

@@ -255,11 +255,30 @@ pub struct JsonDetail {
     pub fields: JsonFields,
 }
 
+/// 書式 1 の本文の形式。書式 2 で足した形式 (`auto`) は書式 1 では読まない (書式 1 から移した定義の
+/// `min_app_version` は書式 2 の最初の版にするので、その版で使えない形式を持ち込まないため)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyFormat {
+    #[default]
+    Html,
+    Text,
+}
+
+impl From<BodyFormat> for v2::BodyFormat {
+    fn from(format: BodyFormat) -> Self {
+        match format {
+            BodyFormat::Html => v2::BodyFormat::Html,
+            BodyFormat::Text => v2::BodyFormat::Text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodySpec {
     #[serde(default)]
-    pub format: v2::BodyFormat,
+    pub format: BodyFormat,
     #[serde(default)]
     pub newlines_to_br: bool,
     #[serde(default)]
@@ -275,7 +294,7 @@ pub struct BodySpec {
 impl Default for BodySpec {
     fn default() -> Self {
         Self {
-            format: v2::BodyFormat::default(),
+            format: BodyFormat::default(),
             newlines_to_br: false,
             replace: Vec::new(),
             base_url: None,
@@ -520,7 +539,7 @@ impl SourceConfig {
                 lists: vec![list],
                 detail,
                 body: v2::BodySpec {
-                    format: self.body.format,
+                    format: self.body.format.into(),
                     newlines_to_br: self.body.newlines_to_br,
                     replace: self
                         .body
@@ -655,5 +674,19 @@ kind = "html"
             panic!("detail")
         };
         assert_eq!(detail.request, None);
+    }
+
+    #[test]
+    fn body_formats_are_the_ones_of_schema_1() {
+        let with_format = |format: &str| {
+            format!(
+                "[[source]]\nid = \"x\"\nname = \"x\"\n[source.request]\nurl = \"https://example.com/list\"\n[source.list]\nkind = \"json\"\nitems = \"/data\"\n[source.list.fields]\ntitle = \"/title\"\n[source.body]\nformat = \"{format}\"\n"
+            )
+        };
+        let converted = SourcesFile::parse(&with_format("text")).unwrap().sources[0].to_v2();
+        assert_eq!(converted.source.body.format, v2::BodyFormat::Text);
+        assert_eq!(converted.source.required_app_version(), SCHEMA_2_SINCE);
+        // 書式 2 で足した形式は、書式 1 の定義には書けない。
+        assert!(SourcesFile::parse(&with_format("auto")).is_err());
     }
 }

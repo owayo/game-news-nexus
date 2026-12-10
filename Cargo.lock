@@ -2814,6 +2814,7 @@ dependencies = [
  "futures",
  "gnn-core",
  "hex",
+ "html5ever 0.40.1",
  "jiff",
  "parking_lot 0.13.0",
  "percent-encoding",

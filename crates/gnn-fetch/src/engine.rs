@@ -23,7 +23,7 @@ use scraper::{Html, Selector};
 use serde_json::Value;
 use url::Url;
 
-use crate::clean::{CleanOptions, clean_html};
+use crate::clean::{CleanOptions, clean_html, has_html_start_tag};
 use crate::dates::{self, DateContext};
 use crate::html::{
     CompiledFields, CompiledValue, body_inner_html, collapse_whitespace, remove_elements, selector,
@@ -268,10 +268,18 @@ impl<'a> CompiledBody<'a> {
         })
     }
 
-    /// テキストなら逃がす → 置換 → 画像を先頭に → 要素を除く → 安全な HTML にして整える。
+    /// 形式を決める → テキストなら逃がす → 置換 → 画像を先頭に → 要素を除く → 安全な HTML にして整える。
+    ///
+    /// `auto` は記事ごとに、置換の前の本文に HTML の要素の開始タグがあるかで決める (置換で入れたタグで
+    /// 形式を変えないため)。テキストと決めたら `text` と同じに、HTML と決めたら `html` と同じに扱う。
     fn finish(&self, raw: Option<String>, image: Option<&str>, base: &Url) -> String {
         let mut body = raw.unwrap_or_default();
-        if self.spec.format == BodyFormat::Text {
+        let text = match self.spec.format {
+            BodyFormat::Html => false,
+            BodyFormat::Text => true,
+            BodyFormat::Auto => !has_html_start_tag(&body),
+        };
+        if text {
             body = escape_html(&body);
         }
         for (regex, with) in &self.replace {
@@ -287,7 +295,7 @@ impl<'a> CompiledBody<'a> {
             &body,
             CleanOptions {
                 base_url: Some(self.base_url.as_ref().unwrap_or(base)),
-                newlines_to_br: self.spec.newlines_to_br || self.spec.format == BodyFormat::Text,
+                newlines_to_br: self.spec.newlines_to_br || text,
                 tidy: self.spec.tidy,
             },
         )
@@ -3246,6 +3254,55 @@ detail:
         assert_eq!(
             body.finish(Some("お知らせ<告知>\nbanner.jpg\n本文".into()), None, &base),
             r#"お知らせ&lt;告知&gt;<br><img src="https://example.com/news/banner.jpg">本文"#
+        );
+    }
+
+    #[test]
+    fn auto_bodies_choose_the_format_for_each_article() {
+        // テキストの記事と HTML の記事を同じ項目に混ぜて返す配信元の書き方。画像のファイル名だけの行を
+        // 画像にし、相対の画像は `base_url` で解決する。
+        let spec = BodySpec {
+            format: BodyFormat::Auto,
+            base_url: Some("https://example.com/news/".into()),
+            replace: vec![gnn_core::source::ReplaceRule {
+                pattern: r"(?m)^([0-9A-Za-z_./-]+\.(?i:jpe?g|png|gif))(?:[\r\n]+|\z)".into(),
+                with: r#"<img src="$1">"#.into(),
+            }],
+            ..BodySpec::default()
+        };
+        let body = CompiledBody::compile(&spec).unwrap();
+        let base = Url::parse("https://example.com/api/list/").unwrap();
+
+        // タグのない記事は `text` と同じ: 特殊文字を逃がし、改行を改行にする。
+        assert_eq!(
+            body.finish(
+                Some("お知らせ<告知>\nbanner.jpg\n\n本文 a < b\nlast.png".into()),
+                None,
+                &base
+            ),
+            r#"お知らせ&lt;告知&gt;<br><img src="https://example.com/news/banner.jpg">本文 a &lt; b<br><img src="https://example.com/news/last.png">"#
+        );
+
+        // タグのある記事は `html` と同じ: ソースの改行を改行にせず (`<br>` が二重にならない)、
+        // 置換も画像のファイル名だけの行でないので効かない。
+        let html = "<div style=\"color:#333\">\n<p>一行目<br>\n二行目</p>\n\n\
+                    <p style=\"text-align:center\"><img src=\"howto.jpg\" alt=\"\"></p>\n\
+                    <table><tr><th>種類</th><td>50%</td></tr></table>\n</div>";
+        assert_eq!(
+            body.finish(Some(html.into()), None, &base),
+            "<div><p>一行目<br>\n二行目</p><p><img src=\"https://example.com/news/howto.jpg\"></p>\
+             <table><tbody><tr><th>種類</th><td>50%</td></tr></tbody></table></div>"
+        );
+
+        // 置換で入れたタグでは形式を変えない (置換の前の本文で決めるので、改行は改行のまま)。
+        assert_eq!(
+            body.finish(Some("a.jpg\n本文\n続き".into()), None, &base),
+            r#"<img src="https://example.com/news/a.jpg">本文<br>続き"#
+        );
+        // 知らない名前のタグしかない記事はテキスト。
+        assert_eq!(
+            body.finish(Some("Press <Enter>\nto start".into()), None, &base),
+            "Press &lt;Enter&gt;<br>to start"
         );
     }
 

@@ -136,7 +136,11 @@ const DETAIL_KINDS: &[(&str, &str)] = &[
     ("html_json", "HTML 埋め込み JSON"),
 ];
 const FEED_CONTENT: &[(&str, &str)] = &[("auto", "自動"), ("content", "本文"), ("summary", "概要")];
-const BODY_FORMATS: &[(&str, &str)] = &[("html", "HTML"), ("text", "テキスト")];
+const BODY_FORMATS: &[(&str, &str)] = &[
+    ("html", "HTML"),
+    ("text", "テキスト"),
+    ("auto", "記事ごとに決める"),
+];
 
 const ID_FIELD: FieldDef = field(
     "id",
@@ -348,7 +352,7 @@ const BODY: &[FieldDef] = &[
     field(
         "body.format",
         "本文の形式",
-        "テキストなら HTML の特殊文字を逃がし、改行を改行として出す。",
+        "テキストなら HTML の特殊文字を逃がし、改行を改行として出す。記事ごとに決めるなら、HTML のタグがある記事は HTML、ない記事はテキストとして読む。",
         FieldKind::Choice(BODY_FORMATS),
     ),
     field(
