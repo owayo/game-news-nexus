@@ -7,6 +7,8 @@
 //! Windows は左クリックでウィンドウを開き、右クリックでメニューを出す。macOS はメニューバーの
 //! 慣習に合わせ、どちらのクリックでもメニューを出す。
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, Result};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -84,11 +86,16 @@ impl Tray {
             (quit.id().clone(), Command::Quit),
         ];
         let menu_services = services.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        // muda (tray-icon のメニュー) の受け手は 1 つだけなので、先に置かれた受け手があれば、このメニューの
+        // 項目でないイベントはそちらへ渡す。
+        let previous = MenuEvent::set_event_handler(None);
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             if let Some((_, command)) = ids.iter().find(|(id, _)| *id == event.id) {
                 command.run(&menu_services);
+            } else if let Some(previous) = &previous {
+                previous(event);
             }
-        }));
+        })));
         // 左クリックでメニューを出すときも Click は届くので、ここで開かないようにする。
         // ハンドラは置いたままにする (置かないと、誰も読まない tray-icon のチャネルにイベントが
         // 溜まり続ける)。

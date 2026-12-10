@@ -1638,6 +1638,21 @@ fn feed_bytes(text: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// UTC の時刻を、feed-rs の日時の型 (jiff の UTC の日時) にする。
+fn feed_time(at: DateTime<Utc>) -> Option<jiff::ZonedDateTime> {
+    let nanosecond = i32::try_from(at.timestamp_subsec_nanos()).ok()?;
+    jiff::Timestamp::new(at.timestamp(), nanosecond)
+        .ok()
+        .map(|timestamp| timestamp.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+}
+
+/// feed-rs の日時を UTC の時刻にする。
+fn from_feed_time(at: &jiff::ZonedDateTime) -> Option<DateTime<Utc>> {
+    let timestamp = at.timestamp();
+    let nanosecond = u32::try_from(timestamp.subsec_nanosecond()).ok()?;
+    DateTime::from_timestamp(timestamp.as_second(), nanosecond)
+}
+
 /// フィードの記事を読む。
 ///
 /// 日時は feed-rs の解釈ではなく [`dates::parse`] で読む (タイムゾーンのない日時をソースの `timezone` で
@@ -1656,9 +1671,10 @@ fn parse_feed(bytes: &[u8], content: FeedContent, ctx: DateContext) -> Result<Ve
         .id_generator(|_, _, _| String::new())
         .timestamp_parser(move |text| {
             let published = dates::parse(text, ctx)?;
+            let at = feed_time(published.at)?;
             seen.lock()
                 .insert(published.at, (text.to_string(), published));
-            Some(published.at)
+            Some(at)
         })
         .build()
         .parse(bytes)
@@ -1691,7 +1707,11 @@ fn parse_feed(bytes: &[u8], content: FeedContent, ctx: DateContext) -> Result<Ve
                         .map(|thumbnail| thumbnail.image.uri.clone())
                 })
                 .next();
-            let published = entry.published.or(entry.updated);
+            let published = entry
+                .published
+                .or(entry.updated)
+                .as_ref()
+                .and_then(from_feed_time);
             let read = published.and_then(|at| times.get(&at));
             ListItem {
                 id: (!entry.id.trim().is_empty()).then(|| entry.id.clone()),

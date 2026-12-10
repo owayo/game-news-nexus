@@ -19,7 +19,7 @@ anyhow = "1.0.105"
 thiserror = "2.0.21"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-toml = { version = "1.2.2", features = ["preserve_order"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
 serde-saphyr = "2.2.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
@@ -28,7 +28,7 @@ unicode-normalization = "0.1.26"
 unicode-segmentation = "1.13.3"
 tempfile = "3.27.0"
 url = { version = "2.5.9", features = ["serde"] }
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 hex = "0.4.3"
 getrandom = "0.4.3"
 tracing = "0.1.44"
@@ -42,7 +42,9 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 reqwest = { version = "0.13.5", features = ["gzip", "brotli", "deflate", "cookies", "json"] }
 scraper = "0.29.0"
 ego-tree = "0.11.1"
-feed-rs = "3.0.0"
+feed-rs = "3.1.0"
+# feed-rs の日時の型 (feed-rs が使う版にそろえる)
+jiff = "1.0.2"
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"
 flume = "0.12.0"
@@ -51,11 +53,11 @@ bytes = "1.12.2"
 flate2 = "1.1.11"
 tar = "0.4.46"
 percent-encoding = "2.3.2"
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 schemars = "1.2.3"
-hasami = { git = "https://github.com/owayo/hasami", tag = "v26.11.107", default-features = false, features = ["analyzer"] }
-gpui-kit = "0.11.0"
-tray-icon = "0.26.1"
+hasami = { git = "https://github.com/owayo/hasami", tag = "v26.12.101", default-features = false, features = ["analyzer"] }
+gpui-kit = "0.12.0"
+tray-icon = "0.28.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 pretty_assertions = "1.4.1"
 embed-resource = "3.0.12"
@@ -64,9 +66,9 @@ resvg = { version = "0.50.0", default-features = false }
 icns = { version = "0.5.0", default-features = false, features = ["pngio"] }
 # 配布物に入れるクレートのライセンスの一覧 (tools/licenses)
 handlebars = "6.4.4"
-spdx = "0.13.6"
-windows-registry = "0.100.0"
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
+spdx = "0.13.7"
+windows-registry = "0.101.0"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 
 [profile.release]
 lto = "thin"

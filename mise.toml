@@ -1,7 +1,7 @@
 # ツールのバージョンを固定する。`mise install` で揃う。
 # 更新は `depup --mise` で行う。
 [tools]
-rust = { version = "1.100.0", components = "rustfmt,clippy" }
+rust = { version = "1.100.1", components = "rustfmt,clippy" }
 
 [env]
 # macOS: cc crate (同梱の SQLite・aws-lc などの C のコード) と rustc のデプロイメントターゲットをそろえる。

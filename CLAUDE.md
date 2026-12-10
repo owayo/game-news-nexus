@@ -141,7 +141,9 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   早いほう。0 時を UTC として読むと、西経の地域では日付まで前の日になる。
 - フィード (RSS・Atom・RDF・JSON Feed) の日時も `dates::parse` で読む (feed-rs の `Builder::timestamp_parser`
   に渡す)。feed-rs の解釈のままだと、日付だけの値が UTC の 0 時の日時になり、時差のない日時は捨てられる。
-  読んだ元の文字列は `published_raw` に残す (一覧の署名に使う)。
+  読んだ元の文字列は `published_raw` に残す (一覧の署名に使う)。feed-rs (3.1 から) の日時は jiff の
+  `ZonedDateTime` なので、`dates::parse` の UTC の時刻と `engine::feed_time`・`from_feed_time` で行き来する
+  (jiff の版は feed-rs にそろえる)。
 - フィードは、取得の定義の文字コード (`lists[].request.encoding`) と応答の charset を効かせるため、先に
   文字列に直してから feed-rs に渡す (`feed_bytes`。XML 宣言の文字コードも `UTF-8` に書き換える。生の
   バイト列を渡すと宣言だけが効き、宣言のない Shift_JIS のフィードは一覧ごと失敗する)。応答の文字コードは

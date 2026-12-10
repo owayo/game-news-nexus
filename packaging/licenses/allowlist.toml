@@ -44,7 +44,7 @@ license = "MIT"
 reason = "パッケージに本文がなく、リポジトリ (gitlab.redox-os.org) から公開時のファイルを取れない"
 
 [[standard-text]]
-crates = ["zune-core", "zune-inflate", "zune-jpeg"]
+crates = ["zune-inflate"]
 license = "MIT"
 reason = "上流 (etemesi254/zune-image) に MIT の本文のファイルがない (LICENSE.md は表示だけ)"
 
@@ -150,13 +150,12 @@ crates = [
     "euclid",
     "unicode-id",
     "unicode-normalization",
-    "unicode-properties",
     "unicode-segmentation",
     "unicode-width",
 ]
 paths = ["COPYRIGHT"]
 checksums = [
-    # unicode-id・unicode-normalization・unicode-properties・unicode-segmentation・unicode-width
+    # unicode-id・unicode-normalization・unicode-segmentation・unicode-width
     "23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d",
     "ec82b96487e9e778ee610c7ab245162464782cfa1f555c2299333f8dbe5c036a", # core-graphics・core-text・euclid
 ]
@@ -248,12 +247,6 @@ checksums = [
     "b99f9d43803f2ac979c50949df630bd8eeaf2fcd1b9fdb9093710d70f5dfb63d", # muda
 ]
 reason = "ライセンスの本文ではなく、パッケージを説明する SPDX の記述子。著作権者 (The Tauri Programme in the Commons Conservancy) は選んだ MIT の本文に載っている"
-
-[[unlisted-file]]
-crates = ["rustybuzz"]
-paths = ["scripts/ms-use/COPYING"]
-checksums = ["c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"]
-reason = "表を作るスクリプトのデータで、ライブラリに入らない"
 
 [[unlisted-file]]
 crates = ["security-framework"]

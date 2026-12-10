@@ -27,6 +27,7 @@ tokio.workspace = true
 scraper.workspace = true
 ego-tree.workspace = true
 feed-rs.workspace = true
+jiff.workspace = true
 encoding_rs.workspace = true
 chardetng.workspace = true
 unicode-normalization.workspace = true

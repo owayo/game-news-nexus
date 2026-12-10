@@ -16,17 +16,17 @@ Game News Nexus の実行ファイル (Windows 版と macOS 版) に組み込ん
 
 | ライセンス | SPDX | クレート |
 | --- | --- | ---: |
-| MIT License | MIT | 480 |
+| MIT License | MIT | 474 |
 | Apache License 2.0 | Apache-2.0 | 27 |
-| Unicode License v3 | Unicode-3.0 | 25 |
+| Unicode License v3 | Unicode-3.0 | 24 |
 | BSD 3-Clause "New" or "Revised" License | BSD-3-Clause | 20 |
 | ISC License | ISC | 7 |
 | Mozilla Public License 2.0 | MPL-2.0 | 6 |
 | BSD Zero Clause License | 0BSD | 3 |
 | zlib License | Zlib | 3 |
+| Boost Software License 1.0 | BSL-1.0 | 2 |
 | Creative Commons Zero v1.0 Universal | CC0-1.0 | 2 |
 | BSD 2-Clause "Simplified" License | BSD-2-Clause | 1 |
-| Boost Software License 1.0 | BSL-1.0 | 1 |
 | Nara Institute of Science and Technology License (2003) | NAIST-2003 | 1 |
 | Unicode License Agreement - Data Files and Software (2016) | Unicode-DFS-2016 | 1 |
 
@@ -37,7 +37,7 @@ Game News Nexus の実行ファイル (Windows 版と macOS 版) に組み込ん
 - block2・dispatch2・objc2・objc2-app-kit・objc2-cloud-kit・objc2-core-data・objc2-core-foundation・objc2-core-graphics・objc2-core-image・objc2-core-services・objc2-core-text・objc2-core-video・objc2-encode・objc2-foundation・objc2-metal・objc2-quartz-core・objc2-security・objc2-uniform-type-identifiers・objc2-user-notifications (MIT): 上流 (madsmtm/objc2) の LICENSE.md はライセンスの説明だけで本文がない。古い版の LICENSE.txt (Steven Sheldon の著作権表示) は objc-sys の項に載せた
 - mac (MIT): 上流 (reem/rust-mac) にライセンスのファイルがない
 - seahash (MIT): パッケージに本文がなく、リポジトリ (gitlab.redox-os.org) から公開時のファイルを取れない
-- zune-core・zune-inflate・zune-jpeg (MIT): 上流 (etemesi254/zune-image) に MIT の本文のファイルがない (LICENSE.md は表示だけ)
+- zune-inflate (MIT): 上流 (etemesi254/zune-image) に MIT の本文のファイルがない (LICENSE.md は表示だけ)
 - dwrote・selectors (MPL-2.0): 上流のリポジトリにもライセンスのファイルがない。MPL-2.0 の本文に著作権表示はなく、標準の文面と同じ
 
 ## BSD Zero Clause License (0BSD)
@@ -262,7 +262,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
    END OF TERMS AND CONDITIONS
 ````
 
-- [hasami 26.11.107](https://github.com/owayo/hasami)
+- [hasami 26.12.101](https://github.com/owayo/hasami)
 
 ````text
                                  Apache License
@@ -1154,22 +1154,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ````
 
-- [gpui-pre-apple 0.3.14](https://crates.io/crates/gpui-pre-apple/0.3.14)
-- [gpui-pre-collections 0.3.14](https://crates.io/crates/gpui-pre-collections/0.3.14)
-- [gpui-pre-derive-refineable 0.3.14](https://crates.io/crates/gpui-pre-derive-refineable/0.3.14)
-- [gpui-pre-http-client 0.3.14](https://crates.io/crates/gpui-pre-http-client/0.3.14)
-- [gpui-pre-macos 0.3.14](https://crates.io/crates/gpui-pre-macos/0.3.14)
-- [gpui-pre-macros 0.3.14](https://crates.io/crates/gpui-pre-macros/0.3.14)
-- [gpui-pre-platform 0.3.14](https://crates.io/crates/gpui-pre-platform/0.3.14)
-- [gpui-pre-refineable 0.3.14](https://crates.io/crates/gpui-pre-refineable/0.3.14)
-- [gpui-pre-scheduler 0.3.14](https://crates.io/crates/gpui-pre-scheduler/0.3.14)
-- [gpui-pre-shared-string 0.3.14](https://crates.io/crates/gpui-pre-shared-string/0.3.14)
-- [gpui-pre-sum-tree 0.3.14](https://crates.io/crates/gpui-pre-sum-tree/0.3.14)
-- [gpui-pre-util 0.3.14](https://crates.io/crates/gpui-pre-util/0.3.14)
-- [gpui-pre-windows 0.3.14](https://crates.io/crates/gpui-pre-windows/0.3.14)
-- [gpui-pre-ztracing-macro 0.3.14](https://crates.io/crates/gpui-pre-ztracing-macro/0.3.14)
-- [gpui-pre-ztracing 0.3.14](https://crates.io/crates/gpui-pre-ztracing/0.3.14)
-- [gpui-pre 0.3.14](https://crates.io/crates/gpui-pre/0.3.14)
+- [gpui-pre-apple 0.3.15](https://crates.io/crates/gpui-pre-apple/0.3.15)
+- [gpui-pre-collections 0.3.15](https://crates.io/crates/gpui-pre-collections/0.3.15)
+- [gpui-pre-derive-refineable 0.3.15](https://crates.io/crates/gpui-pre-derive-refineable/0.3.15)
+- [gpui-pre-http-client 0.3.15](https://crates.io/crates/gpui-pre-http-client/0.3.15)
+- [gpui-pre-macos 0.3.15](https://crates.io/crates/gpui-pre-macos/0.3.15)
+- [gpui-pre-macros 0.3.15](https://crates.io/crates/gpui-pre-macros/0.3.15)
+- [gpui-pre-platform 0.3.15](https://crates.io/crates/gpui-pre-platform/0.3.15)
+- [gpui-pre-refineable 0.3.15](https://crates.io/crates/gpui-pre-refineable/0.3.15)
+- [gpui-pre-scheduler 0.3.15](https://crates.io/crates/gpui-pre-scheduler/0.3.15)
+- [gpui-pre-shared-string 0.3.15](https://crates.io/crates/gpui-pre-shared-string/0.3.15)
+- [gpui-pre-sum-tree 0.3.15](https://crates.io/crates/gpui-pre-sum-tree/0.3.15)
+- [gpui-pre-util 0.3.15](https://crates.io/crates/gpui-pre-util/0.3.15)
+- [gpui-pre-windows 0.3.15](https://crates.io/crates/gpui-pre-windows/0.3.15)
+- [gpui-pre-ztracing-macro 0.3.15](https://crates.io/crates/gpui-pre-ztracing-macro/0.3.15)
+- [gpui-pre-ztracing 0.3.15](https://crates.io/crates/gpui-pre-ztracing/0.3.15)
+- [gpui-pre 0.3.15](https://crates.io/crates/gpui-pre/0.3.15)
 
 ````text
 Copyright 2022 - 2025 Zed Industries, Inc.
@@ -1396,11 +1396,11 @@ Apache License
    END OF TERMS AND CONDITIONS
 ````
 
-- [gpui-base 0.11.0](https://crates.io/crates/gpui-base/0.11.0)
-- [gpui-component-macros 0.11.0](https://crates.io/crates/gpui-component-macros/0.11.0)
-- [gpui-component 0.11.0](https://crates.io/crates/gpui-component/0.11.0)
-- [gpui-kit-assets 0.11.0](https://crates.io/crates/gpui-kit-assets/0.11.0)
-- [gpui-kit 0.11.0](https://crates.io/crates/gpui-kit/0.11.0)
+- [gpui-base 0.12.0](https://crates.io/crates/gpui-base/0.12.0)
+- [gpui-component-macros 0.12.0](https://crates.io/crates/gpui-component-macros/0.12.0)
+- [gpui-component 0.12.0](https://crates.io/crates/gpui-component/0.12.0)
+- [gpui-kit-assets 0.12.0](https://crates.io/crates/gpui-kit-assets/0.12.0)
+- [gpui-kit 0.12.0](https://crates.io/crates/gpui-kit/0.12.0)
 
 ````text
 Copyright 2024 - 2026 Longbridge <https://longbridge.com>
@@ -1676,10 +1676,10 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 - Koka El Kiwi
 ````
 
-- [accesskit 0.24.1](https://crates.io/crates/accesskit/0.24.1)
-- [accesskit_consumer 0.38.0](https://crates.io/crates/accesskit_consumer/0.38.0)
-- [accesskit_macos 0.26.3](https://crates.io/crates/accesskit_macos/0.26.3)
-- [accesskit_windows 0.34.0](https://crates.io/crates/accesskit_windows/0.34.0)
+- [accesskit 0.25.2](https://crates.io/crates/accesskit/0.25.2)
+- [accesskit_consumer 0.39.2](https://crates.io/crates/accesskit_consumer/0.39.2)
+- [accesskit_macos 0.27.2](https://crates.io/crates/accesskit_macos/0.27.2)
+- [accesskit_windows 0.35.2](https://crates.io/crates/accesskit_windows/0.35.2)
 
 ````text
 // Copyright 2015 The Chromium Authors. All rights reserved.
@@ -1809,8 +1809,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ````
 
-- [tiny-skia-path 0.11.4](https://crates.io/crates/tiny-skia-path/0.11.4)
-- [tiny-skia 0.11.4](https://crates.io/crates/tiny-skia/0.11.4)
+- [tiny-skia-path 0.12.0](https://crates.io/crates/tiny-skia-path/0.12.0)
+- [tiny-skia 0.12.0](https://crates.io/crates/tiny-skia/0.12.0)
 
 ````text
 Copyright (c) 2011 Google Inc. All rights reserved.
@@ -1845,7 +1845,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ````
 
-- [hasami 26.11.107](https://github.com/owayo/hasami)
+- [hasami 26.12.101](https://github.com/owayo/hasami)
 
 ````text
 Copyright (c) 2011-2013, The UniDic Consortium
@@ -2063,6 +2063,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## Boost Software License 1.0 (BSL-1.0)
 
 - [ryu 1.0.23](https://crates.io/crates/ryu/1.0.23)
+- [xxhash-rust 0.8.21](https://crates.io/crates/xxhash-rust/0.8.21)
 
 ````text
 Boost Software License - Version 1.0 - August 17th, 2003
@@ -2092,7 +2093,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## Creative Commons Zero v1.0 Universal (CC0-1.0)
 
-- [notify 8.2.2](https://crates.io/crates/notify/8.2.2)
+- [notify 9.0.0](https://crates.io/crates/notify/9.0.0)
 
 ````text
 Creative Commons CC0 1.0 Universal
@@ -2490,7 +2491,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 ````
 
-- [gpui-kit-assets 0.11.0](https://crates.io/crates/gpui-kit-assets/0.11.0)
+- [gpui-kit-assets 0.12.0](https://crates.io/crates/gpui-kit-assets/0.12.0)
 
 ````text
 ISC License
@@ -2766,32 +2767,40 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## MIT License (MIT)
 
+- [windows-collections 0.101.0](https://crates.io/crates/windows-collections/0.101.0)
 - [windows-collections 0.3.2](https://crates.io/crates/windows-collections/0.3.2)
-- [windows-core 0.58.0](https://crates.io/crates/windows-core/0.58.0)
+- [windows-core 0.101.0](https://crates.io/crates/windows-core/0.101.0)
+- [windows-core 0.57.0](https://crates.io/crates/windows-core/0.57.0)
 - [windows-core 0.62.2](https://crates.io/crates/windows-core/0.62.2)
+- [windows-future 0.101.0](https://crates.io/crates/windows-future/0.101.0)
 - [windows-future 0.3.2](https://crates.io/crates/windows-future/0.3.2)
-- [windows-implement 0.58.0](https://crates.io/crates/windows-implement/0.58.0)
+- [windows-implement 0.101.0](https://crates.io/crates/windows-implement/0.101.0)
+- [windows-implement 0.57.0](https://crates.io/crates/windows-implement/0.57.0)
 - [windows-implement 0.60.2](https://crates.io/crates/windows-implement/0.60.2)
-- [windows-interface 0.58.0](https://crates.io/crates/windows-interface/0.58.0)
+- [windows-interface 0.101.0](https://crates.io/crates/windows-interface/0.101.0)
+- [windows-interface 0.57.0](https://crates.io/crates/windows-interface/0.57.0)
 - [windows-interface 0.59.3](https://crates.io/crates/windows-interface/0.59.3)
-- [windows-link 0.100.0](https://crates.io/crates/windows-link/0.100.0)
+- [windows-link 0.101.0](https://crates.io/crates/windows-link/0.101.0)
 - [windows-link 0.2.1](https://crates.io/crates/windows-link/0.2.1)
+- [windows-numerics 0.101.0](https://crates.io/crates/windows-numerics/0.101.0)
 - [windows-numerics 0.3.1](https://crates.io/crates/windows-numerics/0.3.1)
-- [windows-registry 0.100.0](https://crates.io/crates/windows-registry/0.100.0)
+- [windows-reference 0.101.0](https://crates.io/crates/windows-reference/0.101.0)
+- [windows-registry 0.101.0](https://crates.io/crates/windows-registry/0.101.0)
 - [windows-registry 0.6.1](https://crates.io/crates/windows-registry/0.6.1)
-- [windows-result 0.100.0](https://crates.io/crates/windows-result/0.100.0)
-- [windows-result 0.2.0](https://crates.io/crates/windows-result/0.2.0)
+- [windows-result 0.1.2](https://crates.io/crates/windows-result/0.1.2)
+- [windows-result 0.101.0](https://crates.io/crates/windows-result/0.101.0)
 - [windows-result 0.4.1](https://crates.io/crates/windows-result/0.4.1)
-- [windows-strings 0.1.0](https://crates.io/crates/windows-strings/0.1.0)
-- [windows-strings 0.100.0](https://crates.io/crates/windows-strings/0.100.0)
+- [windows-strings 0.101.0](https://crates.io/crates/windows-strings/0.101.0)
 - [windows-strings 0.5.1](https://crates.io/crates/windows-strings/0.5.1)
 - [windows-sys 0.48.0](https://crates.io/crates/windows-sys/0.48.0)
 - [windows-sys 0.52.0](https://crates.io/crates/windows-sys/0.52.0)
 - [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2)
 - [windows-targets 0.48.5](https://crates.io/crates/windows-targets/0.48.5)
 - [windows-targets 0.52.6](https://crates.io/crates/windows-targets/0.52.6)
+- [windows-threading 0.101.0](https://crates.io/crates/windows-threading/0.101.0)
 - [windows-threading 0.2.1](https://crates.io/crates/windows-threading/0.2.1)
-- [windows 0.58.0](https://crates.io/crates/windows/0.58.0)
+- [windows-time 0.101.0](https://crates.io/crates/windows-time/0.101.0)
+- [windows 0.101.0](https://crates.io/crates/windows/0.101.0)
 - [windows 0.62.2](https://crates.io/crates/windows/0.62.2)
 - [windows_x86_64_msvc 0.48.5](https://crates.io/crates/windows_x86_64_msvc/0.48.5)
 - [windows_x86_64_msvc 0.52.6](https://crates.io/crates/windows_x86_64_msvc/0.52.6)
@@ -2820,10 +2829,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     SOFTWARE
 ````
 
-- [accesskit 0.24.1](https://crates.io/crates/accesskit/0.24.1)
-- [accesskit_consumer 0.38.0](https://crates.io/crates/accesskit_consumer/0.38.0)
-- [accesskit_macos 0.26.3](https://crates.io/crates/accesskit_macos/0.26.3)
-- [accesskit_windows 0.34.0](https://crates.io/crates/accesskit_windows/0.34.0)
+- [accesskit 0.25.2](https://crates.io/crates/accesskit/0.25.2)
+- [accesskit_consumer 0.39.2](https://crates.io/crates/accesskit_consumer/0.39.2)
+- [accesskit_macos 0.27.2](https://crates.io/crates/accesskit_macos/0.27.2)
+- [accesskit_windows 0.35.2](https://crates.io/crates/accesskit_windows/0.35.2)
 
 ````text
 # This is the list of AccessKit authors for copyright purposes.
@@ -3974,7 +3983,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [uuid 1.29.2](https://crates.io/crates/uuid/1.29.2)
+- [uuid 1.29.3](https://crates.io/crates/uuid/1.29.3)
 
 ````text
 Copyright (c) 2014 The Rust Project Developers
@@ -4170,7 +4179,6 @@ THE SOFTWARE.
 
 - [either 1.19.0](https://crates.io/crates/either/1.19.0)
 - [itertools 0.11.0](https://crates.io/crates/itertools/0.11.0)
-- [itertools 0.13.0](https://crates.io/crates/itertools/0.13.0)
 - [itertools 0.14.0](https://crates.io/crates/itertools/0.14.0)
 
 ````text
@@ -4352,7 +4360,6 @@ DEALINGS IN THE SOFTWARE.
 - [unicode-bidi 0.3.18](https://crates.io/crates/unicode-bidi/0.3.18)
 - [unicode-id 0.3.7](https://crates.io/crates/unicode-id/0.3.7)
 - [unicode-normalization 0.1.26](https://crates.io/crates/unicode-normalization/0.1.26)
-- [unicode-properties 0.1.5](https://crates.io/crates/unicode-properties/0.1.5)
 - [unicode-segmentation 1.13.3](https://crates.io/crates/unicode-segmentation/1.13.3)
 - [unicode-width 0.2.3](https://crates.io/crates/unicode-width/0.2.3)
 
@@ -4504,7 +4511,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ````
 
-- [png 0.17.16](https://crates.io/crates/png/0.17.16)
 - [png 0.18.1](https://crates.io/crates/png/0.18.1)
 
 ````text
@@ -4623,7 +4629,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [hashbrown 0.16.1](https://crates.io/crates/hashbrown/0.16.1)
 - [hashbrown 0.17.1](https://crates.io/crates/hashbrown/0.17.1)
 
 ````text
@@ -4919,7 +4924,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ````
 
-- [sha2 0.11.1](https://crates.io/crates/sha2/0.11.1)
+- [sha2 0.11.3](https://crates.io/crates/sha2/0.11.3)
 
 ````text
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -5418,7 +5423,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [kurbo 0.11.3](https://crates.io/crates/kurbo/0.11.3)
 - [kurbo 0.13.1](https://crates.io/crates/kurbo/0.13.1)
 - [polycool 0.4.0](https://crates.io/crates/polycool/0.4.0)
 
@@ -5480,7 +5484,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [svgtypes 0.15.3](https://crates.io/crates/svgtypes/0.15.3)
 - [svgtypes 0.16.2](https://crates.io/crates/svgtypes/0.16.2)
 - [ttf-parser 0.25.1](https://crates.io/crates/ttf-parser/0.25.1)
 
@@ -5804,6 +5807,38 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+````
+
+- [font-types 0.12.7](https://crates.io/crates/font-types/0.12.7)
+- [read-fonts 0.41.0](https://crates.io/crates/read-fonts/0.41.0)
+- [skrifa 0.44.0](https://crates.io/crates/skrifa/0.44.0)
+
+````text
+Copyright (c) 2019 Fontations Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ````
 
 - [mach2 0.6.0](https://crates.io/crates/mach2/0.6.0)
@@ -6362,7 +6397,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [notify-types 2.3.0](https://crates.io/crates/notify-types/2.3.0)
+- [notify-types 2.3.1](https://crates.io/crates/notify-types/2.3.1)
 
 ````text
 Copyright (c) 2023 Notify Contributors
@@ -6476,12 +6511,12 @@ DEALINGS IN THE SOFTWARE.
 - [serde_spanned 0.6.9](https://crates.io/crates/serde_spanned/0.6.9)
 - [serde_spanned 1.1.3](https://crates.io/crates/serde_spanned/1.1.3)
 - [toml 0.8.23](https://crates.io/crates/toml/0.8.23)
-- [toml 1.2.2+spec-1.1.0](https://crates.io/crates/toml/1.2.2+spec-1.1.0)
+- [toml 1.2.3+spec-1.1.0](https://crates.io/crates/toml/1.2.3+spec-1.1.0)
 - [toml_datetime 0.6.11](https://crates.io/crates/toml_datetime/0.6.11)
 - [toml_datetime 1.1.3+spec-1.1.0](https://crates.io/crates/toml_datetime/1.1.3+spec-1.1.0)
 - [toml_edit 0.22.27](https://crates.io/crates/toml_edit/0.22.27)
 - [toml_edit 0.25.19+spec-1.1.0](https://crates.io/crates/toml_edit/0.25.19+spec-1.1.0)
-- [toml_parser 1.1.6+spec-1.1.0](https://crates.io/crates/toml_parser/1.1.6+spec-1.1.0)
+- [toml_parser 1.1.7+spec-1.1.0](https://crates.io/crates/toml_parser/1.1.7+spec-1.1.0)
 - [toml_write 0.1.2](https://crates.io/crates/toml_write/0.1.2)
 - [toml_writer 1.2.0+spec-1.1.0](https://crates.io/crates/toml_writer/1.2.0+spec-1.1.0)
 
@@ -6713,10 +6748,8 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [resvg 0.45.1](https://crates.io/crates/resvg/0.45.1)
-- [resvg 0.46.0](https://crates.io/crates/resvg/0.46.0)
-- [usvg 0.45.1](https://crates.io/crates/usvg/0.45.1)
-- [usvg 0.46.0](https://crates.io/crates/usvg/0.46.0)
+- [resvg 0.49.0](https://crates.io/crates/resvg/0.49.0)
+- [usvg 0.49.0](https://crates.io/crates/usvg/0.49.0)
 
 ````text
 Copyright 2017 the Resvg Authors
@@ -6951,7 +6984,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [gpui-kit-assets 0.11.0](https://crates.io/crates/gpui-kit-assets/0.11.0)
+- [gpui-kit-assets 0.12.0](https://crates.io/crates/gpui-kit-assets/0.12.0)
 
 ````text
 ISC License
@@ -7078,6 +7111,32 @@ SOFTWARE.
 MIT License
 
 Copyright (c) 2017 Emilio Cobos Álvarez
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+````
+
+- [imagesize 0.15.0](https://crates.io/crates/imagesize/0.15.0)
+
+````text
+MIT License
+
+Copyright (c) 2017 Maiddog
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7245,7 +7304,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [feed-rs 3.0.0](https://crates.io/crates/feed-rs/3.0.0)
+- [feed-rs 3.1.0](https://crates.io/crates/feed-rs/3.1.0)
 
 ````text
 MIT License
@@ -7620,8 +7679,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [muda 0.21.2](https://crates.io/crates/muda/0.21.2)
-- [tray-icon 0.26.1](https://crates.io/crates/tray-icon/0.26.1)
+- [muda 0.22.1](https://crates.io/crates/muda/0.22.1)
+- [tray-icon 0.28.0](https://crates.io/crates/tray-icon/0.28.0)
 
 ````text
 MIT License
@@ -7699,32 +7758,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [core_maths 0.1.1](https://crates.io/crates/core_maths/0.1.1)
-
-````text
-MIT License
-
-Copyright (c) 2024 Robert Bastian
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-````
-
 - [convert_case 0.10.0](https://crates.io/crates/convert_case/0.10.0)
 
 ````text
@@ -7751,7 +7784,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [hasami 26.11.107](https://github.com/owayo/hasami)
+- [hasami 26.12.101](https://github.com/owayo/hasami)
 
 ````text
 MIT License
@@ -7801,9 +7834,7 @@ SOFTWARE.
 - [objc2 0.5.3](https://crates.io/crates/objc2/0.5.3)
 - [objc2 0.6.5](https://crates.io/crates/objc2/0.6.5)
 - [seahash 4.1.0](https://crates.io/crates/seahash/4.1.0)
-- [zune-core 0.4.12](https://crates.io/crates/zune-core/0.4.12)
 - [zune-inflate 0.2.54](https://crates.io/crates/zune-inflate/0.2.54)
-- [zune-jpeg 0.4.21](https://crates.io/crates/zune-jpeg/0.4.21)
 
 ````text
 MIT License
@@ -8099,33 +8130,6 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [imagesize 0.13.0](https://crates.io/crates/imagesize/0.13.0)
-- [imagesize 0.14.0](https://crates.io/crates/imagesize/0.14.0)
-
-````text
-MIT License
-
-Copyright (c) 2017 Maiddog
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-````
-
 - [unicode-script 0.5.9](https://crates.io/crates/unicode-script/0.5.9)
 
 ````text
@@ -8213,10 +8217,10 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [accesskit 0.24.1](https://crates.io/crates/accesskit/0.24.1)
-- [accesskit_consumer 0.38.0](https://crates.io/crates/accesskit_consumer/0.38.0)
-- [accesskit_macos 0.26.3](https://crates.io/crates/accesskit_macos/0.26.3)
-- [accesskit_windows 0.34.0](https://crates.io/crates/accesskit_windows/0.34.0)
+- [accesskit 0.25.2](https://crates.io/crates/accesskit/0.25.2)
+- [accesskit_consumer 0.39.2](https://crates.io/crates/accesskit_consumer/0.39.2)
+- [accesskit_macos 0.27.2](https://crates.io/crates/accesskit_macos/0.27.2)
+- [accesskit_windows 0.35.2](https://crates.io/crates/accesskit_windows/0.35.2)
 - [anyhow 1.0.105](https://crates.io/crates/anyhow/1.0.105)
 - [async-channel 2.5.0](https://crates.io/crates/async-channel/2.5.0)
 - [async-executor 1.14.1](https://crates.io/crates/async-executor/1.14.1)
@@ -8777,32 +8781,6 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [base64 0.22.1](https://crates.io/crates/base64/0.22.1)
-
-````text
-The MIT License (MIT)
-
-Copyright (c) 2015 Alice Maz
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-````
-
 - [aho-corasick 1.1.5](https://crates.io/crates/aho-corasick/1.1.5)
 - [byteorder-lite 0.1.0](https://crates.io/crates/byteorder-lite/0.1.0)
 - [byteorder 1.5.0](https://crates.io/crates/byteorder/1.5.0)
@@ -8893,7 +8871,6 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [gif 0.13.3](https://crates.io/crates/gif/0.13.3)
 - [gif 0.14.2](https://crates.io/crates/gif/0.14.2)
 
 ````text
@@ -9159,7 +9136,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [roxmltree 0.20.0](https://crates.io/crates/roxmltree/0.20.0)
 - [roxmltree 0.21.2](https://crates.io/crates/roxmltree/0.21.2)
 
 ````text
@@ -9354,9 +9330,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [fontdb 0.23.0](https://crates.io/crates/fontdb/0.23.0)
-- [unicode-bidi-mirroring 0.4.0](https://crates.io/crates/unicode-bidi-mirroring/0.4.0)
-- [unicode-ccc 0.4.0](https://crates.io/crates/unicode-ccc/0.4.0)
+- [fontdb 0.24.0](https://crates.io/crates/fontdb/0.24.0)
 
 ````text
 The MIT License (MIT)
@@ -9435,7 +9409,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ````
 
-- [rustybuzz 0.20.1](https://crates.io/crates/rustybuzz/0.20.1)
+- [harfrust 0.12.0](https://crates.io/crates/harfrust/0.12.0)
 
 ````text
 The MIT License (MIT)
@@ -11054,7 +11028,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## Nara Institute of Science and Technology License (2003) (NAIST-2003)
 
-- [hasami 26.11.107](https://github.com/owayo/hasami)
+- [hasami 26.12.101](https://github.com/owayo/hasami)
 
 ````text
 hasami: 文分割の組み込みの例外表の NOTICE
@@ -11443,50 +11417,6 @@ UNICODE LICENSE V3
 COPYRIGHT AND PERMISSION NOTICE
 
 Copyright © 1991-2023 Unicode, Inc.
-
-NOTICE TO USER: Carefully read the following legal agreement. BY
-DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
-SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
-TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
-DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
-
-Permission is hereby granted, free of charge, to any person obtaining a
-copy of data files and any associated documentation (the "Data Files") or
-software and any associated documentation (the "Software") to deal in the
-Data Files or Software without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, and/or sell
-copies of the Data Files or Software, and to permit persons to whom the
-Data Files or Software are furnished to do so, provided that either (a)
-this copyright and permission notice appear with all copies of the Data
-Files or Software, or (b) this copyright and permission notice appear in
-associated Documentation.
-
-THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
-KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
-THIRD PARTY RIGHTS.
-
-IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
-BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
-OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
-WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
-ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
-FILES OR SOFTWARE.
-
-Except as contained in this notice, the name of a copyright holder shall
-not be used in advertising or otherwise to promote the sale, use or other
-dealings in these Data Files or Software without prior written
-authorization of the copyright holder.
-````
-
-- [unicode-properties 0.1.5](https://crates.io/crates/unicode-properties/0.1.5)
-
-````text
-UNICODE LICENSE V3
-
-COPYRIGHT AND PERMISSION NOTICE
-
-Copyright © 1991-2026 Unicode, Inc.
 
 NOTICE TO USER: Carefully read the following legal agreement. BY
 DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
