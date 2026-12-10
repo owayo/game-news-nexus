@@ -986,6 +986,137 @@ fn case44_a_lead_sentence_for_a_period() {
 }
 
 #[test]
+fn case45_a_section_does_not_inherit_the_deeper_heading_of_the_previous_section() {
+    // 段ごとに記号を使い分けるページ (`<h3>●…</h3>` の下に `<h4>▼…</h4>`)。次の節の `<h3>●…</h3>` の下の
+    // 日時を、前の節の `<h4>▼…販売を開始する商品</h4>` の販売として読まない (節の見出しの種類が決まらない
+    // `…の開催予定` のとき、外側の見出しから種類を補うため)。
+    let schedule = read_html_with(
+        "大型アップデートのお知らせ",
+        "<h4>▼新しい育成要素</h4><p>一部のキャラの上限を解放できるようになります。</p>\
+         <h3>●ショップ商品の見直し</h3>\
+         <h4>▼12/1(火)メンテナンス以降に販売を開始する商品</h4><p>・育成セットA (1,000円)</p>\
+         <h3>●記念キャンペーンの開催予定</h3>\
+         <p>12/1(火)メンテナンス後～12/15(火) 02:00まで</p>",
+        context("2026-12-01 17:00"),
+    );
+    let ends_at = |period: &&gnn_core::schedule::Period| {
+        instant(&period.window.end) == Some(jst("2026-12-15 02:00"))
+    };
+    assert!(
+        schedule.periods.iter().any(|period| ends_at(&period)),
+        "{}",
+        describe(&schedule)
+    );
+    assert!(
+        schedule
+            .periods
+            .iter()
+            .filter(|period| ends_at(period))
+            .all(|period| period.kind != PeriodKind::Sale
+                && period
+                    .label
+                    .as_deref()
+                    .is_none_or(|label| !label.contains("商品"))),
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn case46_a_paragraph_item_names_the_period_below_it() {
+    // 段落の 1 行目の項目 (`・名前`) のあとに説明の行と日時の範囲だけの行が続くとき、その範囲を項目の
+    // 期間として、項目の名前と種類で読む (外側の見出しの名前と種類にしない)。
+    let schedule = read_html_with(
+        "大型アップデートのお知らせ",
+        "<h3>●記念キャンペーンの開催予定</h3>\
+         <p>今回のアップデートを記念して、特別なキャンペーンを開催いたしました!</p>\
+         <p>・記念ログインボーナス<br>内容:強化チケット×50枚<br>12/1(火)メンテナンス後～12/15(火) 02:00まで</p>\
+         <p>・記念ピックアップガチャ<br>内容:10連すべてが★3確定<br>12/1(火)メンテナンス後～12/15(火) 14:00まで</p>",
+        context("2026-12-01 17:00"),
+    );
+    let campaigns = periods(&schedule, PeriodKind::Campaign);
+    let bonus = campaigns
+        .iter()
+        .find(|period| period.label.as_deref() == Some("記念ログインボーナス"))
+        .unwrap_or_else(|| panic!("{}", describe(&schedule)));
+    assert_eq!(instant(&bonus.window.end), Some(jst("2026-12-15 02:00")));
+    let gacha = periods(&schedule, PeriodKind::Gacha);
+    let pickup = gacha
+        .iter()
+        .find(|period| period.label.as_deref() == Some("記念ピックアップガチャ"))
+        .unwrap_or_else(|| panic!("{}", describe(&schedule)));
+    assert_eq!(instant(&pickup.window.end), Some(jst("2026-12-15 14:00")));
+    // メンテナンスの後から始まるので、始まりは日付だけ (時刻は決めない)。
+    assert_eq!(date(&pickup.window.start), Some(ymd("2026-12-01")));
+
+    // 項目と日時のあいだに空行や時の項目名があれば、項目の名前では読まない。
+    let schedule = read_html_with(
+        "ショップのお知らせ",
+        "<h3>●販売中の商品</h3>\
+         <p>・記念ピックアップガチャチケット<br><br>12/1(火) 12:00～12/15(火) 14:00まで</p>\
+         <p>・記念ガチャセット<br>販売期間:12/1(火) 12:00～12/8(火) 14:00まで</p>",
+        context("2026-12-01 10:00"),
+    );
+    assert!(
+        schedule.periods.iter().all(|period| period.label.as_deref()
+            != Some("記念ピックアップガチャチケット")
+            && period.label.as_deref() != Some("記念ガチャセット")),
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn case47_an_appended_note_in_a_heading_is_not_a_schedule() {
+    // 見出しの末尾の書き足した日の注記 (`(追加情報:11/19)`) は、予定の日時ではない。読むと「日時だけの
+    // 見出し」になり、その下の見出し (`報酬について` `特訓ガチャについて`) がその日に始まる期間になる。
+    let schedule = read_html_with(
+        "コラボイベント開催のお知らせ",
+        "<h2>超究極クエスト「星の竜」が登場!(追加情報:11/19)</h2>\
+         <p>出現期間:11/20(金)4:00～12/2(水)3:59</p>\
+         <h2>「星の特訓」開催!(追加情報:11/19)</h2>\
+         <h3>報酬について</h3><p>特訓のミッションを達成すると、報酬を受け取れます。</p>\
+         <h3>特訓ガチャについて</h3><p>ミッションで集めたメダルで回せます。</p>",
+        context("2026-11-12 12:00"),
+    );
+    assert!(
+        schedule.periods.iter().all(|period| {
+            date(&period.window.start) != Some(ymd("2026-11-19"))
+                && instant(&period.window.start)
+                    .is_none_or(|at| at < jst("2026-11-19 00:00") || at >= jst("2026-11-20 00:00"))
+        }),
+        "{}",
+        describe(&schedule)
+    );
+    assert!(
+        schedule
+            .periods
+            .iter()
+            .any(|period| instant(&period.window.start) == Some(jst("2026-11-20 04:00"))),
+        "{}",
+        describe(&schedule)
+    );
+
+    // 注記を外した見出しも、その下の値の行の見出しとして読む。
+    let schedule = read_html_with(
+        "イベントのお知らせ",
+        "<h2>イベント「星祭り」開催(追記:11/19)</h2>\
+         <p>開催期間:12/10(木)12:00～12/24(木)13:59</p>",
+        context("2026-11-12 12:00"),
+    );
+    let events = periods(&schedule, PeriodKind::Event);
+    assert_eq!(events.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(&events[0].window.start),
+        Some(jst("2026-12-10 12:00"))
+    );
+    assert_eq!(
+        instant(&events[0].window.end),
+        Some(jst("2026-12-24 13:59"))
+    );
+}
+
+#[test]
 fn case38_a_spaced_time_label_is_read() {
     // 日本語のお知らせは、項目名の見た目をそろえるために中に空白を入れることがある (`日 時：`)。
     // 項目名に対象の語 (`メンテナンス`) がなくても、題名がメンテナンスなら時間帯として読む。

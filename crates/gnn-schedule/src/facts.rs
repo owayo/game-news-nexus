@@ -328,7 +328,9 @@ pub(crate) fn collect(
         .iter()
         .map(|line| {
             (line.kind == LineKind::Heading).then(|| {
-                let mut heading = sense(line.heading_text());
+                // 末尾の書き足した日の注記 (`(追加情報:11/19)`) は見出しの名前に入れない。
+                let text = line.heading_text();
+                let mut heading = sense(&text[..annotation_start(text).unwrap_or(text.len())]);
                 if announces_broadcast && heading.label == "配信日時" {
                     heading.noun.kind = TargetKind::Other {
                         kind: PeriodKind::Broadcast,
@@ -709,6 +711,107 @@ fn lead_line(document: &Document, unit: &Unit, temporals: &[Temporal]) -> Option
     })
 }
 
+/// 段落の先頭の項目 (`・★6実装記念ガチャ`) の名前で読む、同じ段落の日時の行の意味。
+///
+/// `<p>・名前<br>内容:…<br>12/10(木)メンテナンス後~12/24(木) 14:00まで</p>` のように、段落の 1 行目の項目 (日時と
+/// 項目名を含まない名前) のあとに説明の行 (日時・項目・時の項目名を含まない) だけを挟んで、日時の範囲 1 つだけの
+/// 値の行 ([`lead_line`] と同じ形) が続くとき、その範囲を項目の期間として読む。外側の見出しの値の行として読むと、
+/// 見出しの種類と名前 (`●記念キャンペーンの開催予定` の下の項目がどれも同じ種類) になってしまう。名前は先頭の
+/// 項目の記号だけを外す (`★` は名前の一部)。期間の種類の名詞でない項目は読まない。
+fn block_item_sense(document: &Document, unit: &Unit, temporals: &[Temporal]) -> Option<Sense> {
+    let [index] = unit.lines[..] else {
+        return None;
+    };
+    let line = &document.lines[index];
+    if line.kind != LineKind::Plain
+        || line.label.is_some()
+        || !matches!(temporals, [temporal] if matches!(temporal.kind, TemporalKind::Range { .. }))
+    {
+        return None;
+    }
+    let value = lead_line(document, unit, temporals)?;
+    if value.needs_date {
+        return None;
+    }
+    // 段落の 1 行目。
+    let first = (0..index)
+        .rev()
+        .take_while(|&at| document.lines[at].block == line.block)
+        .last()?;
+    let item = &document.lines[first];
+    if item.kind != LineKind::Item
+        || item.label.is_some()
+        || item.headings != line.headings
+        || item.region != line.region
+    {
+        return None;
+    }
+    let name = item
+        .text()
+        .trim()
+        .strip_prefix(|ch: char| document::ITEM_MARKS.contains(ch))?
+        .trim();
+    if name.is_empty() || temporal::has_temporal(name) {
+        return None;
+    }
+    let explains = |between: &document::Line| {
+        matches!(between.kind, LineKind::Plain | LineKind::Note)
+            && !temporal::has_temporal(between.text())
+            && between
+                .label
+                .as_ref()
+                .is_none_or(|(label, _)| !lexicon::is_time_label(&between.text()[label.clone()]))
+    };
+    if !document.lines[first + 1..index].iter().all(explains) {
+        return None;
+    }
+    let mut sense = sense(name);
+    if !matches!(sense.noun.kind, TargetKind::Other { .. }) {
+        return None;
+    }
+    sense.role = value.role.or(Some(TimeRole::Window));
+    sense.period_name = Some(name.to_string());
+    Some(sense)
+}
+
+/// 末尾の、書き足した日の注記 (`(追記:11/19)` `(追加情報:11/19 15:00)`) の始まり (注記の前の空白も含める)。
+/// 注記の中が日時だけで、注記の前に文があるときだけ。期間の項目名を括弧に入れた書き方
+/// (`(開催期間:11/19まで)`) は注記ではない。
+fn annotation_start(text: &str) -> Option<usize> {
+    let inner_end = text.trim_end().strip_suffix(')')?;
+    let open = inner_end.rfind('(')?;
+    let (word, value) = inner_end[open + 1..].split_once(':')?;
+    if !matches!(word.trim(), "追記" | "追加情報")
+        || !temporal::has_temporal(value)
+        || !temporal::strip_temporals(value).trim().is_empty()
+    {
+        return None;
+    }
+    let head = text[..open].trim_end();
+    (!head.is_empty()).then_some(head.len())
+}
+
+#[cfg(test)]
+#[test]
+fn finds_appended_notes_at_the_end() {
+    fn cut(text: &str) -> Option<&str> {
+        annotation_start(text).map(|at| &text[..at])
+    }
+    assert_eq!(
+        cut("超究極クエスト「星の竜」が登場!(追加情報:11/19)"),
+        Some("超究極クエスト「星の竜」が登場!")
+    );
+    assert_eq!(
+        cut("イベント「星祭り」12/10より開催 (追記:11/19 15:00)"),
+        Some("イベント「星祭り」12/10より開催")
+    );
+    // 括弧に入れた期間の項目名・日時でない注記・注記だけの行は、注記として外さない。
+    assert_eq!(cut("イベント「月見」開催中(開催期間:11/30まで)"), None);
+    assert_eq!(cut("一部の表記を修正(追記:誤字の修正)"), None);
+    assert_eq!(cut("(追記:11/19)"), None);
+    assert_eq!(cut("登場!(追加情報:11/19)の詳細"), None);
+}
+
 /// 前置きの節がその予定に係らせた日付 (`12月10日(木)に以下の時間帯で` の 12月10日)。
 fn clause_date(reading: &Reading, resolved: &[ResolvedTemporal]) -> Option<NaiveDate> {
     reading.times.iter().rev().find_map(|&(index, _)| {
@@ -755,8 +858,18 @@ impl Reader<'_> {
         region_dates: &[Option<Local>],
         engine: &mut Engine<'_>,
     ) {
-        let text = unit.norm.text.as_str();
         let first_line = &document.lines[unit.lines[0]];
+        // 本文の見出しの末尾の、書き足した日の注記 (`…が登場!(追加情報:11/19)`) は読まない。注記の日時は
+        // 予定の日時ではない (読むと、その日に始まる期間ができる)。
+        let text = match unit.norm.text.as_str() {
+            full if field == Field::Body
+                && first_line.kind == LineKind::Heading
+                && unit.lines.len() == 1 =>
+            {
+                &full[..annotation_start(full).unwrap_or(full.len())]
+            }
+            full => full,
+        };
         let region = first_line.region;
         let reference = region_dates
             .get(region)
@@ -863,7 +976,11 @@ impl Reader<'_> {
                 || lexicon::mentions_cataphora(sentence)
         };
         let label_range = if unit.lines.len() == 1 {
-            first_line.label.clone()
+            // 注記を外した見出しでは、注記にかかる「項目名:値」は使わない。
+            first_line
+                .label
+                .clone()
+                .filter(|(_, value)| value.end <= text.len())
         } else {
             None
         };
@@ -947,20 +1064,27 @@ impl Reader<'_> {
             }
         }
 
-        // 「項目名:値」と見出しの値の行。
+        // 「項目名:値」・段落の先頭の項目の名前の値の行・見出しの値の行。
         let local_sense = label_range
             .as_ref()
             .map(|(label, _)| sense(&text[label.clone()]));
-        let governing = local_sense.as_ref().or(value_sense).or_else(|| {
-            // 見出しの行そのものの日時は、見出しが時の項目名のとき (`■メンテナンス日時 11/12 14:00~`) だけ。
-            (first_line.kind == LineKind::Heading)
-                .then(|| self.senses[unit.lines[0]].as_ref())
-                .flatten()
-                .filter(|sense| {
-                    sense.role.is_some_and(|role| role != TimeRole::Eligibility)
-                        && lexicon::is_time_label(&sense.label)
-                })
-        });
+        let item_sense = (field == Field::Body && lead.is_none())
+            .then(|| block_item_sense(document, unit, &temporals))
+            .flatten();
+        let governing = local_sense
+            .as_ref()
+            .or(item_sense.as_ref())
+            .or(value_sense)
+            .or_else(|| {
+                // 見出しの行そのものの日時は、見出しが時の項目名のとき (`■メンテナンス日時 11/12 14:00~`) だけ。
+                (first_line.kind == LineKind::Heading)
+                    .then(|| self.senses[unit.lines[0]].as_ref())
+                    .flatten()
+                    .filter(|sense| {
+                        sense.role.is_some_and(|role| role != TimeRole::Eligibility)
+                            && lexicon::is_time_label(&sense.label)
+                    })
+            });
         if let Some(governing) = governing {
             self.values(
                 governing,

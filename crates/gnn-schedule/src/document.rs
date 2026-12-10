@@ -4,7 +4,9 @@
 //! - 行は、ブロック要素の境目と `<br>` で分ける。1 行に詰まった `【見出し】内容` と、長い行の途中の
 //!   `■` `▼` などは別の行にする。
 //! - 見出しは、HTML の見出しのほか、記号 (`■` `▼` `【】` など) で始まる短い行と、`：` で終わる短い行。
-//!   見出しの記号の種類ごとに入れ子を作る (同じ記号が出たら、そこまでの入れ子を閉じる)。区切り線で閉じる。
+//!   見出しの記号の種類ごとに入れ子を作る (同じ記号が出たら、そこまでの入れ子を閉じる)。HTML の見出しの
+//!   要素は、同じか深い段の HTML の見出しの下には入れない (開いていれば、そこまでの入れ子を閉じる。
+//!   項目名だけの見出しは、同じ段でも前の見出しの下に入れる)。区切り線で閉じる。
 //! - `開催期間　2026年…` `受取期限：2026年…` のような「項目名 + 値」の行は、項目名を行の見出しとして持つ。
 //! - 追記の印 (`(11/5 18:50追記)` `【10月6日（火）15:00追記】` など) から、次の印・区切り線・
 //!   段落の終わりまでを追記の区画にする。
@@ -50,6 +52,8 @@ pub(crate) struct Line {
     pub value_of: Option<usize>,
     /// 表のセルの行 (行と列の番号)。
     pub cell: Option<(usize, usize)>,
+    /// HTML の見出しの要素 (`<h1>`〜`<h6>`) の見出しの行なら、その段 (1〜6)。
+    pub html_level: Option<u8>,
 }
 
 impl Line {
@@ -96,7 +100,7 @@ const HEADING_MARKS: &str = "■□◆◇▼▽▲△●○◎◼◾▪▌▍▎
 /// 見出しを閉じる括弧。
 const HEADING_CLOSERS: &str = "】]>〉》≫」";
 /// リスト項目の記号。
-const ITEM_MARKS: &str = "・•･‐◦";
+pub(crate) const ITEM_MARKS: &str = "・•･‐◦";
 
 /// 本文から文書を作る。HTML が空ならテキストを行に分ける。
 pub(crate) fn build(body_html: &str, body_text: &str) -> Document {
@@ -132,6 +136,7 @@ pub(crate) fn title(title: &str) -> Document {
         label: None,
         value_of: None,
         cell: None,
+        html_level: None,
     });
     document.regions.push(Region::default());
     document
@@ -199,7 +204,8 @@ struct RawLine {
     text: String,
     block: usize,
     struck: Vec<Range<usize>>,
-    html_heading: bool,
+    /// HTML の見出しの要素の中の行なら、その段 (入れ子なら内側)。
+    html_heading: Option<u8>,
     item: bool,
     separator: bool,
     cell: Option<(usize, usize)>,
@@ -259,7 +265,8 @@ struct HtmlState {
     current: RawLine,
     block: usize,
     strike: usize,
-    heading: usize,
+    /// 開いている見出しの要素の段 (外側から)。
+    headings: Vec<u8>,
     item: usize,
     row: usize,
     column: usize,
@@ -285,7 +292,7 @@ impl HtmlState {
         }
         if !line.text.is_empty() || keep_empty {
             line.block = self.block;
-            line.html_heading = self.heading > 0;
+            line.html_heading = self.headings.last().copied();
             line.item = self.item > 0;
             line.cell = (self.cell > 0).then_some((self.row, self.column));
             self.lines.push(line);
@@ -329,7 +336,9 @@ fn html_lines(html: &str) -> Vec<RawLine> {
                     state.flush(false);
                     state.block += 1;
                     match name {
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => state.heading += 1,
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            state.headings.push(heading_level(name));
+                        }
                         "li" | "dt" => state.item += 1,
                         "tr" => {
                             state.row += 1;
@@ -351,7 +360,7 @@ fn html_lines(html: &str) -> Vec<RawLine> {
                     state.block += 1;
                     match name {
                         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                            state.heading = state.heading.saturating_sub(1);
+                            state.headings.pop();
                         }
                         "li" | "dt" => state.item = state.item.saturating_sub(1),
                         "td" | "th" => state.cell = state.cell.saturating_sub(1),
@@ -364,6 +373,13 @@ fn html_lines(html: &str) -> Vec<RawLine> {
     }
     state.flush(false);
     state.lines
+}
+
+/// 見出しの要素 (`h1`〜`h6`) の段。
+fn heading_level(name: &str) -> u8 {
+    name.strip_prefix('h')
+        .and_then(|level| level.parse().ok())
+        .unwrap_or(6)
 }
 
 /// 行を文書に足す。1 行に詰まった見出しは分ける。
@@ -388,7 +404,7 @@ fn push_line(document: &mut Document, line: RawLine) {
             .push(new_line(&document.raw, base..base, LineKind::Blank, &line));
         return;
     }
-    let mut kind_hint = if line.html_heading {
+    let mut kind_hint = if line.html_heading.is_some() {
         LineKind::Heading
     } else if line.item {
         LineKind::Item
@@ -424,6 +440,8 @@ fn new_line(raw: &str, range: Range<usize>, kind: LineKind, line: &RawLine) -> L
         label: None,
         value_of: None,
         cell: line.cell,
+        // 1 行に詰まった見出しを分けたときは、最初の行だけが見出しの要素の見出し。
+        html_level: line.html_heading.filter(|_| kind == LineKind::Heading),
     }
 }
 
@@ -660,6 +678,22 @@ fn structure(document: &mut Document) {
             LineKind::Separator => stack.clear(),
             LineKind::Heading => {
                 let class = heading_class(&document.lines[index]);
+                // HTML の見出しの要素は、同じか深い段の HTML の見出しの下には入れない (開いていれば、
+                // そこまでの入れ子を閉じる)。段ごとに記号を使い分けるページ (`<h3>●…</h3>` の下に
+                // `<h4>▼…</h4>`) や、同じ段で記号のある見出しとない見出しが並ぶページでは、記号の種類
+                // だけで入れ子を作ると、次の節の見出しが前の節の見出しの下に入り、前の節の見出しの意味を
+                // 引き継いでしまう。項目名だけの見出し (`<h2>開催期間</h2>`) は、同じ段でも前の見出し
+                // (`<h2>イベント名</h2>`) の下に入れる (節の見出しと同じ段で書くページがある)。
+                if let Some(level) = document.lines[index].html_level {
+                    let label = is_bare_time_label(document.lines[index].heading_text());
+                    if let Some(position) = stack.iter().position(|(_, at)| {
+                        document.lines[*at]
+                            .html_level
+                            .is_some_and(|open| open > level || (open == level && !label))
+                    }) {
+                        stack.truncate(position);
+                    }
+                }
                 if let Some(position) = stack.iter().position(|(c, _)| *c == class) {
                     stack.truncate(position);
                 } else if let Some(level) = class.strip_prefix('h') {
@@ -747,6 +781,16 @@ fn structure(document: &mut Document) {
         }
         document.lines[index].region = region;
     }
+}
+
+/// 見出しの全体が時の項目名だけか (`開催期間` `【提供期間】` `日 時`)。節の名前 (`星祭ガチャの開催予定`) は
+/// 時の語で終わっても項目名にしない。
+fn is_bare_time_label(heading: &str) -> bool {
+    let compact: String = heading.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.chars().count() <= 8
+        && !compact.contains('の')
+        && !compact.ends_with("予定")
+        && crate::lexicon::is_time_label(&compact)
 }
 
 /// 見出しの種類 (入れ子を作る単位)。
@@ -898,6 +942,92 @@ mod tests {
         assert_eq!(document.lines[1].kind, LineKind::Heading);
         assert_eq!(document.lines[2].value_of, Some(1));
         assert_eq!(document.lines[4].headings, vec![3]);
+    }
+
+    #[test]
+    fn html_headings_do_not_nest_under_deeper_or_sibling_headings() {
+        let line = |document: &Document, text: &str| {
+            document
+                .lines
+                .iter()
+                .position(|line| line.text() == text)
+                .unwrap_or_else(|| panic!("{text}"))
+        };
+        let headings = |document: &Document, text: &str| -> Vec<String> {
+            document.lines[line(document, text)]
+                .headings
+                .iter()
+                .map(|&at| document.lines[at].text().to_string())
+                .collect()
+        };
+
+        // 段ごとに記号を使い分けるページ: 次の `<h3>●` は、前の節の `<h4>▼` の下に入れない。記号の種類
+        // だけで入れ子を作ると、`▼` が開いているところに来た `●` がその下に入り、次の `▼` で閉じたあとの
+        // `●` もまた `▼` の下に入る。
+        let document = build(
+            "<h4>▼前の節の小見出し</h4><p>本文</p>\
+             <h3>●ショップの見直し</h3><h4>▼新しく売る商品</h4><p>・セットA</p>\
+             <h3>●記念キャンペーン</h3><p>12/1(火)メンテナンス後~12/15(火) 02:00まで</p>",
+            "",
+        );
+        assert_eq!(
+            headings(&document, "12/1(火)メンテナンス後~12/15(火) 02:00まで"),
+            vec!["●記念キャンペーン"]
+        );
+        assert_eq!(
+            document.lines[line(&document, "●記念キャンペーン")].html_level,
+            Some(3)
+        );
+
+        // 同じ段で記号のある見出しとない見出しが並ぶページ: 兄弟として閉じる。
+        let document = build(
+            "<h2>「星の特訓」開催!</h2><h3>報酬</h3><p>ミッション達成で報酬</p>\
+             <h2>ログインボーナスのお知らせ</h2><h3>受け取り方</h3><p>12/3 4:00~12/20 3:59</p>",
+            "",
+        );
+        assert_eq!(
+            headings(&document, "12/3 4:00~12/20 3:59"),
+            vec!["受け取り方"]
+        );
+
+        // 項目名だけの見出しは、同じ段でも前の見出しの下に入れる。浅い段の見出しの下にも入れる。
+        let document = build(
+            "<h2>「夜空」連動イベント</h2><h2>開催期間</h2><p>2026年12月11日 13:00 ~ 2027年1月31日 20:00</p>\
+             <h1>フェス開催!</h1><h2>【提供期間】</h2><p>2026年12月1日 12:00 ~ 12月4日 18:59</p>",
+            "",
+        );
+        assert_eq!(
+            headings(&document, "2026年12月11日 13:00 ~ 2027年1月31日 20:00"),
+            vec!["「夜空」連動イベント", "開催期間"]
+        );
+        assert_eq!(
+            headings(&document, "2026年12月1日 12:00 ~ 12月4日 18:59"),
+            vec!["フェス開催!", "【提供期間】"]
+        );
+
+        // 時の語で終わっても節の名前の見出しは項目名ではないので、同じ段の前の見出しを閉じる。
+        let document = build(
+            "<h2>「夜空」連動イベント</h2><h2>星祭ガチャの開催予定</h2><p>12/1 12:00~12/8 11:59</p>",
+            "",
+        );
+        assert_eq!(
+            headings(&document, "12/1 12:00~12/8 11:59"),
+            vec!["星祭ガチャの開催予定"]
+        );
+
+        // 記号のない同じ段の見出しどうしは、これまでどおり種類 (記号なし) が同じなので親子にしない。
+        let document = build(
+            "<h2>星祭ガチャ</h2><h2>開催期間</h2><p>12/1 12:00~12/8 11:59</p>",
+            "",
+        );
+        assert_eq!(
+            headings(&document, "12/1 12:00~12/8 11:59"),
+            vec!["開催期間"]
+        );
+
+        // 記号の見出し (HTML の見出しの要素でない行) は、これまでどおり記号の種類で入れ子にする。
+        let document = build("<p>■概要<br>▼期間<br>12/1~12/8</p>", "");
+        assert_eq!(headings(&document, "12/1~12/8"), vec!["■概要", "▼期間"]);
     }
 
     #[test]
