@@ -476,17 +476,18 @@ impl Store {
 
         if let Some(keep) = keep {
             seen.extend(keep.iter().map(String::as_str));
-            let stale: Vec<i64> = {
+            let mut stale = Vec::new();
+            {
                 let mut statement =
                     tx.prepare("SELECT id, external_id FROM entries WHERE source_id = ?1")?;
-                let rows = statement.query_map([source_id], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?;
-                rows.filter_map(|row| row.ok())
-                    .filter(|(_, external_id)| !seen.contains(external_id.as_str()))
-                    .map(|(id, _)| id)
-                    .collect()
-            };
+                let mut rows = statement.query([source_id])?;
+                while let Some(row) = rows.next()? {
+                    let external_id: String = row.get(1)?;
+                    if !seen.contains(external_id.as_str()) {
+                        stale.push(row.get::<_, i64>(0)?);
+                    }
+                }
+            }
             for id in &stale {
                 delete_entry(&tx, *id)?;
             }
@@ -1725,14 +1726,18 @@ fn record_images(
     now: DateTime<Utc>,
 ) -> Result<()> {
     if let Some(referenced) = referenced {
-        let stale: Vec<String> = {
+        let mut stale = Vec::new();
+        {
             let mut statement =
                 tx.prepare_cached("SELECT key FROM entry_images WHERE entry_id = ?1")?;
-            let rows = statement.query_map([entry_id], |row| row.get::<_, String>(0))?;
-            rows.filter_map(|row| row.ok())
-                .filter(|key| !referenced.contains(key))
-                .collect()
-        };
+            let mut rows = statement.query([entry_id])?;
+            while let Some(row) = rows.next()? {
+                let key = row.get(0)?;
+                if !referenced.contains(&key) {
+                    stale.push(key);
+                }
+            }
+        }
         for key in stale {
             tx.execute(
                 "DELETE FROM entry_images WHERE entry_id = ?1 AND key = ?2",
@@ -2643,6 +2648,50 @@ mod tests {
             vec![holder("2", false, later), holder("1", false, now())]
         );
         assert!(store.image_holders("other", &banner).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_image_key_rolls_back_article_update() {
+        let mut store = Store::open_in_memory().unwrap();
+        let images = signed_images("game", &[]);
+        let report = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &images,
+                &[signed_draft("A", 1)],
+                None,
+                now(),
+            )
+            .unwrap();
+        let id = report.added[0].id;
+        // 画像の鍵を 1 件だけ文字列として読めなくする。
+        let key = image_key(&images.reference(&signed("banner", "A", 1)).unwrap());
+        assert_eq!(
+            store
+                .conn
+                .execute("UPDATE entry_images SET key = x'ff' WHERE key = ?1", [key])
+                .unwrap(),
+            1
+        );
+
+        let result = store.apply_fetch(
+            "game",
+            Channel::News,
+            &images,
+            &[draft("1", "変更後", "画像なし")],
+            None,
+            now(),
+        );
+        assert!(result.is_err());
+        let entry = store.entry(id).unwrap().unwrap();
+        assert_eq!(entry.summary.title, "イベント開催");
+        assert_eq!(revision(&store, id), 1);
+        let detail = image_key(&images.reference(&signed("detail", "A2", 1)).unwrap());
+        assert_eq!(
+            store.image_fetch_url("game", &detail).unwrap(),
+            Some(signed("detail", "A2", 1))
+        );
     }
 
     #[test]
@@ -3609,6 +3658,46 @@ mod tests {
         assert_eq!(titles, vec!["メンテナンス"]);
         query.ids = Some(Vec::new());
         assert!(store.query(&query).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_external_id_rolls_back_snapshot() {
+        let mut store = Store::open_in_memory().unwrap();
+        let images = ImageIdentity::default();
+        let report = store
+            .apply_fetch(
+                "new",
+                Channel::News,
+                &images,
+                &[draft("a", "A", ""), draft("b", "B", "")],
+                Some(&[]),
+                now(),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE entries SET external_id = x'ff' WHERE external_id = 'b'",
+                [],
+            )
+            .unwrap();
+
+        // 一覧を最後まで照合できなければ、既存記事の削除も新着の追加も取り消す。
+        let result = store.apply_fetch(
+            "new",
+            Channel::News,
+            &images,
+            &[draft("c", "C", "")],
+            Some(&[]),
+            now(),
+        );
+        assert!(result.is_err());
+        assert!(store.entry(report.added[0].id).unwrap().is_some());
+        let count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]
