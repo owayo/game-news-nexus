@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// 検索用に正規化する。書記素ごとに NFKC をかけて小文字にする。
@@ -10,6 +10,10 @@ use unicode_segmentation::UnicodeSegmentation;
 /// 全角英数と半角カナを揃え、大文字小文字を区別しない。書記素単位にするのは、
 /// 半角カナの濁点のような結合文字を、元の文字列の位置へ対応づけられるようにするため。
 pub fn normalize(text: &str) -> String {
+    // 既に NFKC なら書記素ごとに分けず、各文字の小文字化だけで済む。
+    if is_nfkc_quick(text.chars()) == IsNormalized::Yes {
+        return text.chars().flat_map(char::to_lowercase).collect();
+    }
     let mut out = String::with_capacity(text.len());
     for grapheme in text.graphemes(true) {
         push_normalized(&mut out, grapheme);
@@ -29,44 +33,56 @@ fn push_normalized(out: &mut String, grapheme: &str) {
 ///
 /// 比較は [`normalize`] で正規化した文字列同士で行う。
 pub fn find_matches(text: &str, query: &str) -> Vec<Range<usize>> {
-    let needle = normalize(query.trim());
+    find_normalized(text, &normalize(query.trim()))
+}
+
+fn find_normalized(text: &str, needle: &str) -> Vec<Range<usize>> {
     if needle.is_empty() {
         return Vec::new();
     }
+    // ASCII だけなら小文字化してもバイト位置はそのまま。CRLF は 1 書記素なので通常の経路に残す。
+    if text.is_ascii() && !text.contains("\r\n") {
+        return text
+            .to_ascii_lowercase()
+            .match_indices(needle)
+            .map(|(start, _)| start..start + needle.len())
+            .collect();
+    }
 
-    // 正規化後の各書記素が、元の文字列のどの範囲から来たかを覚えておく。
+    // バイト数が変わるか、一致の境界が書記素の途中に来る場合だけ元の範囲を記録する。
     let mut normalized = String::with_capacity(text.len());
-    let mut origins: Vec<(usize, Range<usize>)> = Vec::new();
+    let mut origins = Vec::new();
     for (offset, grapheme) in text.grapheme_indices(true) {
         let start = normalized.len();
         push_normalized(&mut normalized, grapheme);
-        if normalized.len() > start {
-            origins.push((start, offset..offset + grapheme.len()));
+        let added = &normalized[start..];
+        if added.len() != grapheme.len() || added.chars().nth(1).is_some() {
+            origins.push((normalized.len(), offset..offset + grapheme.len()));
         }
     }
 
-    let origin_at = |position: usize| -> usize {
-        match origins.binary_search_by(|(start, _)| start.cmp(&position)) {
-            Ok(index) => index,
-            Err(index) => index.saturating_sub(1),
+    // 直前の記録の末尾から同じ距離だけ進む。次の記録の開始位置を越えた場合は
+    // その書記素の途中なので、一致範囲をその全体に広げる。
+    let boundary = |position: usize| {
+        let index = origins.partition_point(|(end, _)| *end <= position);
+        let offset = origins[..index]
+            .last()
+            .map_or(position, |(end, original)| original.end + (position - end));
+        match origins.get(index) {
+            Some((_, original)) if offset > original.start => original.clone(),
+            _ => offset..offset,
         }
     };
 
     let mut matches = Vec::new();
-    let mut search_from = 0;
-    while let Some(found) = normalized[search_from..].find(&needle) {
-        let start = search_from + found;
-        let end = start + needle.len();
-        let first = origin_at(start);
-        let last = origin_at(end - 1);
-        let range = origins[first].1.start..origins[last].1.end;
+    for (start, _) in normalized.match_indices(needle) {
+        let range = boundary(start).start..boundary(start + needle.len()).end;
         if matches
             .last()
             .is_none_or(|previous: &Range<usize>| previous.end <= range.start)
         {
             matches.push(range);
         }
-        search_from = end;
     }
     matches
 }
@@ -277,7 +293,8 @@ pub fn decode_entities(raw: &str) -> String {
 ///
 /// 本文の検索語を目立たせるのに使う。比較は [`find_matches`] と同じ正規化で行う。
 pub fn mark_html(html: &str, query: &str) -> String {
-    if normalize(query.trim()).is_empty() {
+    let needle = normalize(query.trim());
+    if needle.is_empty() {
         return html.to_string();
     }
     let mut out = String::with_capacity(html.len() + 64);
@@ -290,11 +307,11 @@ pub fn mark_html(html: &str, query: &str) -> String {
                 rest = &rest[end..];
             }
             Some(lt) => {
-                mark_text(&mut out, &rest[..lt], query);
+                mark_text(&mut out, &rest[..lt], &needle);
                 rest = &rest[lt..];
             }
             None => {
-                mark_text(&mut out, rest, query);
+                mark_text(&mut out, rest, &needle);
                 break;
             }
         }
@@ -302,9 +319,9 @@ pub fn mark_html(html: &str, query: &str) -> String {
     out
 }
 
-fn mark_text(out: &mut String, escaped: &str, query: &str) {
+fn mark_text(out: &mut String, escaped: &str, needle: &str) {
     let text = decode_entities(escaped);
-    let matches = find_matches(&text, query);
+    let matches = find_normalized(&text, needle);
     if matches.is_empty() {
         out.push_str(escaped);
         return;
@@ -346,6 +363,8 @@ mod tests {
         assert_eq!(normalize("ＡＢＣ１２３"), "abc123");
         assert_eq!(normalize("ｶﾞﾁｬ"), "ガチャ");
         assert_eq!(normalize("Maintenance"), "maintenance");
+        assert_eq!(normalize("ΟΣ"), "οσ");
+        assert_eq!(find_matches("ABCabc", "ＡｂＣ"), vec![0..3, 3..6]);
     }
 
     #[test]
@@ -361,6 +380,37 @@ mod tests {
         assert_eq!(found, vec!["ｶﾞﾁｬ", "ガチャ"]);
 
         assert!(find_matches(text, "  ").is_empty());
+    }
+
+    #[test]
+    fn matches_cover_whole_graphemes_after_expansion_and_contraction() {
+        // 同じバイト数に展開する合字、半角の濁点、結合文字、複数の絵文字を含む書記素。
+        let text = "ﬃＡｶﾞか\u{3099}👩‍💻İa";
+        for (query, expected) in [
+            ("f", vec!["ﬃ"]),
+            ("iＡガ", vec!["ﬃＡｶﾞ"]),
+            ("ガが", vec!["ｶﾞか\u{3099}"]),
+            ("💻", vec!["👩‍💻"]),
+            ("i", vec!["ﬃ", "İ"]),
+            ("a", vec!["Ａ", "a"]),
+        ] {
+            let found: Vec<_> = find_matches(text, query)
+                .into_iter()
+                .map(|range| &text[range])
+                .collect();
+            assert_eq!(found, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn marks_normalized_query_in_each_text_node() {
+        assert_eq!(
+            mark_html(
+                "<p>ｶﾞﾁｬ&amp;ガチャ</p><b>ガチャ</b><p>ガ<b>チャ</b></p>",
+                "　ｶﾞﾁｬ "
+            ),
+            "<p><mark>ｶﾞﾁｬ</mark>&amp;<mark>ガチャ</mark></p><b><mark>ガチャ</mark></b><p>ガ<b>チャ</b></p>"
+        );
     }
 
     #[test]
