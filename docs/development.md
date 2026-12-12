@@ -144,7 +144,8 @@ mise run licenses
 
 ### CI とリリース
 
-- CI (`.github/workflows/ci.yml`) は Windows と macOS で、書式と Clippy (`mise run lint`)・テスト・カタログの検査と、 配布物に入れるクレートのライセンスの一覧が古くないか (`mise run licenses -- --check`) を回し、辞書がなくても `gnn-cli` を ビルドできることと、インストーラーと DMG の作り方 (アプリの代わりで、入れる・起動中に更新する・消すまで。起動中のアプリは `--quit` で終わらせ、終わらないときは閉じる) を確かめます。ワークフローとシェルスクリプトは `mise run lint-scripts` (actionlint・shellcheck) で検査します。
+- CI (`.github/workflows/ci.yml`) は Windows と macOS で、書式と Clippy (`mise run lint`)、テスト (`mise run test`)、配布物に入れるクレートのライセンス一覧 (`mise run licenses -- --check`) を検査します。辞書がなくても `gnn-cli` をビルドできることも確かめます。配信用カタログの検査は、隣に `game-news-nexus-config` を置いて `mise run catalog-check` で実行します。
+- 配布物の CI では代わりの実行ファイルでインストーラーと DMG を作ります。Windows ではインストール・起動中の更新・アンインストールも試します。起動中のアプリは `--quit` で終了させ、応答しない場合の終了処理も確認します。ワークフローとシェルスクリプトは `mise run lint-scripts` (actionlint・shellcheck) で検査します。
 - リリースは、Actions の「Release」を `main` で実行します (`dry_run` にすると版の計算だけ)。CI が通ったコミットからだけ出し、 版を日本時間の `yy.m.連番` (連番は月ごとに 100 から) で決めて `Cargo.toml` と `Cargo.lock` に書き、タグを付けます。 Windows のインストーラー・macOS の DMG・`SHA256SUMS` を Release に添付し、公開した添付を照らします。
 
 依存とツールの更新は [depup](https://github.com/owayo/depup) で行います。依存を上げたら、クレートのライセンスの一覧も 作り直します (`mise run licenses`)。mise のタスクごとに固定したツール (`lint-scripts` の actionlint・shellcheck と `licenses` の cargo-about) は depup が上げないので、公開から 14 日以上たった版に手で上げます。
