@@ -71,6 +71,24 @@ pub fn find_matches(text: &str, query: &str) -> Vec<Range<usize>> {
     matches
 }
 
+/// `<` から始まるタグやコメントの末尾の `>` の位置。属性値の中の `>` は飛ばす。
+fn markup_end(raw: &str) -> Option<usize> {
+    if raw.starts_with("<!--") {
+        return raw.find("-->").map(|start| start + 2);
+    }
+    let mut quote = None;
+    for (index, byte) in raw.bytes().enumerate() {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+            None if byte == b'>' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
 /// HTML から表示文字列を取り出す。ブロック要素と `<br>` は改行にする。
 ///
 /// 検索と一覧の抜粋に使う。崩れた HTML でも止まらないことを優先した簡易な実装。
@@ -98,16 +116,10 @@ pub fn html_to_text(html: &str) -> String {
         push_text(&mut out, &rest[..lt]);
         rest = &rest[lt..];
 
-        if rest.starts_with("<!--") {
-            rest = match rest.find("-->") {
-                Some(index) => &rest[index + 3..],
-                None => "",
-            };
-            continue;
-        }
-
-        let Some(gt) = rest.find('>') else {
-            push_text(&mut out, rest);
+        let Some(gt) = markup_end(rest) else {
+            if !rest.starts_with("<!--") {
+                push_text(&mut out, rest);
+            }
             break;
         };
         let tag = &rest[1..gt];
@@ -273,7 +285,7 @@ pub fn mark_html(html: &str, query: &str) -> String {
     while !rest.is_empty() {
         match rest.find('<') {
             Some(0) => {
-                let end = rest.find('>').map_or(rest.len(), |index| index + 1);
+                let end = markup_end(rest).map_or(rest.len(), |index| index + 1);
                 out.push_str(&rest[..end]);
                 rest = &rest[end..];
             }
@@ -371,6 +383,18 @@ mod tests {
             "<p>a<mark>&lt;</mark>b</p>"
         );
         assert_eq!(mark_html("<p>x</p>", " "), "<p>x</p>");
+    }
+
+    #[test]
+    fn quoted_angles_and_comments_are_not_searchable_text() {
+        let html = r#"<p title="1 > 告知" data-note='2 > 告知'><!-- > 告知 -->告知</p>"#;
+        assert_eq!(html_to_text(html), "告知");
+        assert_eq!(
+            mark_html(html, "告知"),
+            r#"<p title="1 > 告知" data-note='2 > 告知'><!-- > 告知 --><mark>告知</mark></p>"#
+        );
+        assert_eq!(html_to_text("本文<!-- > 未完"), "本文");
+        assert_eq!(mark_html("本文<!-- > 未完", "未完"), "本文<!-- > 未完");
     }
 
     #[test]
