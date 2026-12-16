@@ -43,13 +43,13 @@ jobs:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # ツールの版は mise.toml が正。mise 本体は公開から 14 日以上たった最新の版を、署名付きの checksum で
       # 確かめて入れる。cache は切る (効いた回だけツールが欠ける。jdx/mise-action#215)
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 14d
           cache: false
@@ -102,11 +102,11 @@ jobs:
     env:
       MISE_DISABLE_TOOLS: rust
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 14d
           cache: false
@@ -132,17 +132,17 @@ jobs:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 14d
           cache: false
 
       # target/ と ~/.cargo のキャッシュ (鍵に rustc の版が入るので、mise.toml の rust を上げると作り直す)
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # mise のタスクは --locked を付けないので、Cargo.lock が Cargo.toml と食い違っていないかをここで確かめる
       - name: Check Cargo.lock
@@ -169,7 +169,7 @@ jobs:
       # 辞書 (hasami のリリースの ipadic.hsd) を取っておく。鍵は bundled.json (固定したリリース・大きさ・
       # SHA-256) のハッシュなので、辞書を上げると取り直す。中身は mise run dict と build.rs が SHA-256 で照らす
       - name: Cache the dictionary
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: crates/gnn-schedule/dict/ipadic.hsd
           key: hasami-dict-${{ runner.os }}-${{ hashFiles('crates/gnn-schedule/dict/bundled.json') }}

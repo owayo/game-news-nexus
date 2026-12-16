@@ -106,7 +106,8 @@ fn read(path: &Path) -> Result<String> {
 
 /// SVG を正方形の `size` px で描く。
 fn render(svg: &str, size: u32) -> Result<RgbaImage> {
-    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).context("SVG を読めません")?;
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+        .context("SVG を読めません")?;
     let mut pixmap = tiny_skia::Pixmap::new(size, size).context("描く先を作れません")?;
     let view = tree.size();
     let scale = size as f32 / view.width().max(view.height());

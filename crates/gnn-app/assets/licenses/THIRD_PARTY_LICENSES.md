@@ -16,8 +16,8 @@ Game News Nexus の実行ファイル (Windows 版と macOS 版) に組み込ん
 
 | ライセンス | SPDX | クレート |
 | --- | --- | ---: |
-| MIT License | MIT | 467 |
-| Apache License 2.0 | Apache-2.0 | 27 |
+| MIT License | MIT | 484 |
+| Apache License 2.0 | Apache-2.0 | 25 |
 | Unicode License v3 | Unicode-3.0 | 24 |
 | BSD 3-Clause "New" or "Revised" License | BSD-3-Clause | 20 |
 | ISC License | ISC | 7 |
@@ -262,7 +262,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
    END OF TERMS AND CONDITIONS
 ````
 
-- [hasami 26.12.102](https://github.com/owayo/hasami)
+- [hasami 26.12.103](https://github.com/owayo/hasami)
 
 ````text
                                  Apache License
@@ -1154,22 +1154,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ````
 
-- [gpui-pre-apple 0.3.15](https://crates.io/crates/gpui-pre-apple/0.3.15)
-- [gpui-pre-collections 0.3.15](https://crates.io/crates/gpui-pre-collections/0.3.15)
-- [gpui-pre-derive-refineable 0.3.15](https://crates.io/crates/gpui-pre-derive-refineable/0.3.15)
-- [gpui-pre-http-client 0.3.15](https://crates.io/crates/gpui-pre-http-client/0.3.15)
-- [gpui-pre-macos 0.3.15](https://crates.io/crates/gpui-pre-macos/0.3.15)
-- [gpui-pre-macros 0.3.15](https://crates.io/crates/gpui-pre-macros/0.3.15)
-- [gpui-pre-platform 0.3.15](https://crates.io/crates/gpui-pre-platform/0.3.15)
-- [gpui-pre-refineable 0.3.15](https://crates.io/crates/gpui-pre-refineable/0.3.15)
-- [gpui-pre-scheduler 0.3.15](https://crates.io/crates/gpui-pre-scheduler/0.3.15)
-- [gpui-pre-shared-string 0.3.15](https://crates.io/crates/gpui-pre-shared-string/0.3.15)
-- [gpui-pre-sum-tree 0.3.15](https://crates.io/crates/gpui-pre-sum-tree/0.3.15)
-- [gpui-pre-util 0.3.15](https://crates.io/crates/gpui-pre-util/0.3.15)
-- [gpui-pre-windows 0.3.15](https://crates.io/crates/gpui-pre-windows/0.3.15)
-- [gpui-pre-ztracing-macro 0.3.15](https://crates.io/crates/gpui-pre-ztracing-macro/0.3.15)
-- [gpui-pre-ztracing 0.3.15](https://crates.io/crates/gpui-pre-ztracing/0.3.15)
-- [gpui-pre 0.3.15](https://crates.io/crates/gpui-pre/0.3.15)
+- [gpui-pre-apple 0.3.16](https://crates.io/crates/gpui-pre-apple/0.3.16)
+- [gpui-pre-d3d11 0.3.16](https://crates.io/crates/gpui-pre-d3d11/0.3.16)
+- [gpui-pre-derive-refineable 0.3.16](https://crates.io/crates/gpui-pre-derive-refineable/0.3.16)
+- [gpui-pre-http-client 0.3.16](https://crates.io/crates/gpui-pre-http-client/0.3.16)
+- [gpui-pre-macos 0.3.16](https://crates.io/crates/gpui-pre-macos/0.3.16)
+- [gpui-pre-macros 0.3.16](https://crates.io/crates/gpui-pre-macros/0.3.16)
+- [gpui-pre-platform 0.3.16](https://crates.io/crates/gpui-pre-platform/0.3.16)
+- [gpui-pre-refineable 0.3.16](https://crates.io/crates/gpui-pre-refineable/0.3.16)
+- [gpui-pre-scheduler 0.3.16](https://crates.io/crates/gpui-pre-scheduler/0.3.16)
+- [gpui-pre-shared-string 0.3.16](https://crates.io/crates/gpui-pre-shared-string/0.3.16)
+- [gpui-pre-sum-tree 0.3.16](https://crates.io/crates/gpui-pre-sum-tree/0.3.16)
+- [gpui-pre-util 0.3.16](https://crates.io/crates/gpui-pre-util/0.3.16)
+- [gpui-pre-windows 0.3.16](https://crates.io/crates/gpui-pre-windows/0.3.16)
+- [gpui-pre 0.3.16](https://crates.io/crates/gpui-pre/0.3.16)
 
 ````text
 Copyright 2022 - 2025 Zed Industries, Inc.
@@ -1396,11 +1394,11 @@ Apache License
    END OF TERMS AND CONDITIONS
 ````
 
-- [gpui-base 0.12.0](https://crates.io/crates/gpui-base/0.12.0)
-- [gpui-component-macros 0.12.0](https://crates.io/crates/gpui-component-macros/0.12.0)
-- [gpui-component 0.12.0](https://crates.io/crates/gpui-component/0.12.0)
-- [gpui-kit-assets 0.12.0](https://crates.io/crates/gpui-kit-assets/0.12.0)
-- [gpui-kit 0.12.0](https://crates.io/crates/gpui-kit/0.12.0)
+- [gpui-base 0.13.0](https://crates.io/crates/gpui-base/0.13.0)
+- [gpui-component-macros 0.13.0](https://crates.io/crates/gpui-component-macros/0.13.0)
+- [gpui-component 0.13.0](https://crates.io/crates/gpui-component/0.13.0)
+- [gpui-kit-assets 0.13.0](https://crates.io/crates/gpui-kit-assets/0.13.0)
+- [gpui-kit 0.13.0](https://crates.io/crates/gpui-kit/0.13.0)
 
 ````text
 Copyright 2024 - 2026 Longbridge <https://longbridge.com>
@@ -1677,8 +1675,8 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 ````
 
 - [accesskit 0.25.2](https://crates.io/crates/accesskit/0.25.2)
-- [accesskit_consumer 0.39.2](https://crates.io/crates/accesskit_consumer/0.39.2)
-- [accesskit_macos 0.27.2](https://crates.io/crates/accesskit_macos/0.27.2)
+- [accesskit_consumer 0.39.3](https://crates.io/crates/accesskit_consumer/0.39.3)
+- [accesskit_macos 0.27.3](https://crates.io/crates/accesskit_macos/0.27.3)
 - [accesskit_windows 0.35.2](https://crates.io/crates/accesskit_windows/0.35.2)
 
 ````text
@@ -1845,7 +1843,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ````
 
-- [hasami 26.12.102](https://github.com/owayo/hasami)
+- [hasami 26.12.103](https://github.com/owayo/hasami)
 
 ````text
 Copyright (c) 2011-2013, The UniDic Consortium
@@ -2491,7 +2489,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 ````
 
-- [gpui-kit-assets 0.12.0](https://crates.io/crates/gpui-kit-assets/0.12.0)
+- [gpui-kit-assets 0.13.0](https://crates.io/crates/gpui-kit-assets/0.13.0)
 
 ````text
 ISC License
@@ -2770,33 +2768,46 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 - [windows-collections 0.101.0](https://crates.io/crates/windows-collections/0.101.0)
 - [windows-collections 0.3.2](https://crates.io/crates/windows-collections/0.3.2)
 - [windows-core 0.101.0](https://crates.io/crates/windows-core/0.101.0)
+- [windows-core 0.57.0](https://crates.io/crates/windows-core/0.57.0)
 - [windows-core 0.62.2](https://crates.io/crates/windows-core/0.62.2)
 - [windows-future 0.101.0](https://crates.io/crates/windows-future/0.101.0)
 - [windows-future 0.3.2](https://crates.io/crates/windows-future/0.3.2)
 - [windows-implement 0.101.0](https://crates.io/crates/windows-implement/0.101.0)
+- [windows-implement 0.57.0](https://crates.io/crates/windows-implement/0.57.0)
 - [windows-implement 0.60.2](https://crates.io/crates/windows-implement/0.60.2)
 - [windows-interface 0.101.0](https://crates.io/crates/windows-interface/0.101.0)
+- [windows-interface 0.57.0](https://crates.io/crates/windows-interface/0.57.0)
 - [windows-interface 0.59.3](https://crates.io/crates/windows-interface/0.59.3)
+- [windows-link 0.1.3](https://crates.io/crates/windows-link/0.1.3)
 - [windows-link 0.101.0](https://crates.io/crates/windows-link/0.101.0)
 - [windows-link 0.2.1](https://crates.io/crates/windows-link/0.2.1)
 - [windows-numerics 0.101.0](https://crates.io/crates/windows-numerics/0.101.0)
 - [windows-numerics 0.3.1](https://crates.io/crates/windows-numerics/0.3.1)
 - [windows-reference 0.101.0](https://crates.io/crates/windows-reference/0.101.0)
 - [windows-registry 0.101.0](https://crates.io/crates/windows-registry/0.101.0)
+- [windows-registry 0.4.0](https://crates.io/crates/windows-registry/0.4.0)
 - [windows-registry 0.6.1](https://crates.io/crates/windows-registry/0.6.1)
+- [windows-result 0.1.2](https://crates.io/crates/windows-result/0.1.2)
 - [windows-result 0.101.0](https://crates.io/crates/windows-result/0.101.0)
+- [windows-result 0.3.4](https://crates.io/crates/windows-result/0.3.4)
 - [windows-result 0.4.1](https://crates.io/crates/windows-result/0.4.1)
 - [windows-strings 0.101.0](https://crates.io/crates/windows-strings/0.101.0)
+- [windows-strings 0.3.1](https://crates.io/crates/windows-strings/0.3.1)
 - [windows-strings 0.5.1](https://crates.io/crates/windows-strings/0.5.1)
 - [windows-sys 0.48.0](https://crates.io/crates/windows-sys/0.48.0)
+- [windows-sys 0.52.0](https://crates.io/crates/windows-sys/0.52.0)
 - [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2)
 - [windows-targets 0.48.5](https://crates.io/crates/windows-targets/0.48.5)
+- [windows-targets 0.52.6](https://crates.io/crates/windows-targets/0.52.6)
+- [windows-targets 0.53.5](https://crates.io/crates/windows-targets/0.53.5)
 - [windows-threading 0.101.0](https://crates.io/crates/windows-threading/0.101.0)
 - [windows-threading 0.2.1](https://crates.io/crates/windows-threading/0.2.1)
 - [windows-time 0.101.0](https://crates.io/crates/windows-time/0.101.0)
 - [windows 0.101.0](https://crates.io/crates/windows/0.101.0)
 - [windows 0.62.2](https://crates.io/crates/windows/0.62.2)
 - [windows_x86_64_msvc 0.48.5](https://crates.io/crates/windows_x86_64_msvc/0.48.5)
+- [windows_x86_64_msvc 0.52.6](https://crates.io/crates/windows_x86_64_msvc/0.52.6)
+- [windows_x86_64_msvc 0.53.1](https://crates.io/crates/windows_x86_64_msvc/0.53.1)
 
 ````text
     MIT License
@@ -2823,8 +2834,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ````
 
 - [accesskit 0.25.2](https://crates.io/crates/accesskit/0.25.2)
-- [accesskit_consumer 0.39.2](https://crates.io/crates/accesskit_consumer/0.39.2)
-- [accesskit_macos 0.27.2](https://crates.io/crates/accesskit_macos/0.27.2)
+- [accesskit_consumer 0.39.3](https://crates.io/crates/accesskit_consumer/0.39.3)
+- [accesskit_macos 0.27.3](https://crates.io/crates/accesskit_macos/0.27.3)
 - [accesskit_windows 0.35.2](https://crates.io/crates/accesskit_windows/0.35.2)
 
 ````text
@@ -4353,7 +4364,7 @@ DEALINGS IN THE SOFTWARE.
 - [unicode-bidi 0.3.18](https://crates.io/crates/unicode-bidi/0.3.18)
 - [unicode-id 0.3.7](https://crates.io/crates/unicode-id/0.3.7)
 - [unicode-normalization 0.1.26](https://crates.io/crates/unicode-normalization/0.1.26)
-- [unicode-segmentation 1.13.3](https://crates.io/crates/unicode-segmentation/1.13.3)
+- [unicode-segmentation 1.14.0](https://crates.io/crates/unicode-segmentation/1.14.0)
 - [unicode-width 0.2.3](https://crates.io/crates/unicode-width/0.2.3)
 
 ````text
@@ -5693,7 +5704,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [getrandom 0.4.3](https://crates.io/crates/getrandom/0.4.3)
+- [getrandom 0.4.4](https://crates.io/crates/getrandom/0.4.4)
 
 ````text
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -6977,7 +6988,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [gpui-kit-assets 0.12.0](https://crates.io/crates/gpui-kit-assets/0.12.0)
+- [gpui-kit-assets 0.13.0](https://crates.io/crates/gpui-kit-assets/0.13.0)
 
 ````text
 ISC License
@@ -7026,7 +7037,7 @@ SOFTWARE.
 ````
 
 - [granit-parser 1.3.0](https://crates.io/crates/granit-parser/1.3.0)
-- [granit-parser 2.2.0](https://crates.io/crates/granit-parser/2.2.0)
+- [granit-parser 3.0.1](https://crates.io/crates/granit-parser/3.0.1)
 
 ````text
 Inherited license notices:
@@ -7228,7 +7239,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [taffy 0.15.1](https://crates.io/crates/taffy/0.15.1)
+- [taffy 0.16.1](https://crates.io/crates/taffy/0.16.1)
 
 ````text
 MIT License
@@ -7777,7 +7788,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [hasami 26.12.102](https://github.com/owayo/hasami)
+- [hasami 26.12.103](https://github.com/owayo/hasami)
 
 ````text
 MIT License
@@ -8211,8 +8222,8 @@ DEALINGS IN THE SOFTWARE.
 ````
 
 - [accesskit 0.25.2](https://crates.io/crates/accesskit/0.25.2)
-- [accesskit_consumer 0.39.2](https://crates.io/crates/accesskit_consumer/0.39.2)
-- [accesskit_macos 0.27.2](https://crates.io/crates/accesskit_macos/0.27.2)
+- [accesskit_consumer 0.39.3](https://crates.io/crates/accesskit_consumer/0.39.3)
+- [accesskit_macos 0.27.3](https://crates.io/crates/accesskit_macos/0.27.3)
 - [accesskit_windows 0.35.2](https://crates.io/crates/accesskit_windows/0.35.2)
 - [anyhow 1.0.105](https://crates.io/crates/anyhow/1.0.105)
 - [async-channel 2.5.0](https://crates.io/crates/async-channel/2.5.0)
@@ -8221,9 +8232,9 @@ DEALINGS IN THE SOFTWARE.
 - [async-io 2.6.0](https://crates.io/crates/async-io/2.6.0)
 - [async-lock 3.5.0](https://crates.io/crates/async-lock/3.5.0)
 - [async-net 2.0.0](https://crates.io/crates/async-net/2.0.0)
-- [async-process 2.5.0](https://crates.io/crates/async-process/2.5.0)
+- [async-process 2.6.0](https://crates.io/crates/async-process/2.6.0)
 - [async-signal 0.2.14](https://crates.io/crates/async-signal/0.2.14)
-- [async-task 4.7.1](https://crates.io/crates/async-task/4.7.1)
+- [async-task 4.8.0](https://crates.io/crates/async-task/4.8.0)
 - [atomic-waker 1.1.2](https://crates.io/crates/atomic-waker/1.1.2)
 - [blocking 1.7.0](https://crates.io/crates/blocking/1.7.0)
 - [concurrent-queue 2.5.0](https://crates.io/crates/concurrent-queue/2.5.0)
@@ -8255,12 +8266,12 @@ DEALINGS IN THE SOFTWARE.
 - [rustversion 1.0.23](https://crates.io/crates/rustversion/1.0.23)
 - [semver 1.0.28](https://crates.io/crates/semver/1.0.28)
 - [serde-saphyr 1.3.0](https://crates.io/crates/serde-saphyr/1.3.0)
-- [serde-saphyr 2.2.0](https://crates.io/crates/serde-saphyr/2.2.0)
-- [serde 1.0.229](https://crates.io/crates/serde/1.0.229)
-- [serde_core 1.0.229](https://crates.io/crates/serde_core/1.0.229)
-- [serde_derive 1.0.229](https://crates.io/crates/serde_derive/1.0.229)
+- [serde-saphyr 3.0.0](https://crates.io/crates/serde-saphyr/3.0.0)
+- [serde 1.0.230](https://crates.io/crates/serde/1.0.230)
+- [serde_core 1.0.230](https://crates.io/crates/serde_core/1.0.230)
+- [serde_derive 1.0.230](https://crates.io/crates/serde_derive/1.0.230)
 - [serde_derive_internals 0.30.0](https://crates.io/crates/serde_derive_internals/0.30.0)
-- [serde_json 1.0.154](https://crates.io/crates/serde_json/1.0.154)
+- [serde_json 1.0.157](https://crates.io/crates/serde_json/1.0.157)
 - [serde_repr 0.1.21](https://crates.io/crates/serde_repr/0.1.21)
 - [servo_arc 0.5.0](https://crates.io/crates/servo_arc/0.5.0)
 - [smol 2.0.2](https://crates.io/crates/smol/2.0.2)
@@ -8780,10 +8791,14 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 - [encoding_rs_io 0.1.8](https://crates.io/crates/encoding_rs_io/0.1.8)
 - [globset 0.4.21](https://crates.io/crates/globset/0.4.21)
 - [ignore 0.4.34](https://crates.io/crates/ignore/0.4.34)
-- [jiff-core 1.1.0](https://crates.io/crates/jiff-core/1.1.0)
+- [jiff-core 0.1.8](https://crates.io/crates/jiff-core/0.1.8)
+- [jiff-core 1.1.1](https://crates.io/crates/jiff-core/1.1.1)
+- [jiff-tzdb-platform 0.1.3](https://crates.io/crates/jiff-tzdb-platform/0.1.3)
 - [jiff-tzdb-platform 1.0.0](https://crates.io/crates/jiff-tzdb-platform/1.0.0)
+- [jiff-tzdb 0.1.10](https://crates.io/crates/jiff-tzdb/0.1.10)
 - [jiff-tzdb 1.0.0](https://crates.io/crates/jiff-tzdb/1.0.0)
-- [jiff 1.1.0](https://crates.io/crates/jiff/1.1.0)
+- [jiff 0.2.46](https://crates.io/crates/jiff/0.2.46)
+- [jiff 1.1.1](https://crates.io/crates/jiff/1.1.1)
 - [memchr 2.8.3](https://crates.io/crates/memchr/2.8.3)
 - [walkdir 2.5.0](https://crates.io/crates/walkdir/2.5.0)
 
@@ -8812,7 +8827,7 @@ THE SOFTWARE.
 ````
 
 - [granit-parser 1.3.0](https://crates.io/crates/granit-parser/1.3.0)
-- [granit-parser 2.2.0](https://crates.io/crates/granit-parser/2.2.0)
+- [granit-parser 3.0.1](https://crates.io/crates/granit-parser/3.0.1)
 
 ````text
 The MIT License (MIT)
@@ -9350,7 +9365,7 @@ SOFTWARE.
 ````
 
 - [granit-parser 1.3.0](https://crates.io/crates/granit-parser/1.3.0)
-- [granit-parser 2.2.0](https://crates.io/crates/granit-parser/2.2.0)
+- [granit-parser 3.0.1](https://crates.io/crates/granit-parser/3.0.1)
 
 ````text
 The MIT License (MIT)
@@ -11021,7 +11036,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## Nara Institute of Science and Technology License (2003) (NAIST-2003)
 
-- [hasami 26.12.102](https://github.com/owayo/hasami)
+- [hasami 26.12.103](https://github.com/owayo/hasami)
 
 ````text
 hasami: 文分割の組み込みの例外表の NOTICE

@@ -98,10 +98,10 @@ jobs:
         if: ${{ !inputs.dry_run && inputs.skip_ci_check }}
         run: echo "::warning::Released without checking ci.yml on ${GITHUB_SHA} (skip_ci_check)"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # cargo update を mise.toml の版の Rust で実行する (無いとランナーに最初から入っている Rust で動く)
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 14d
           cache: false
@@ -211,14 +211,14 @@ jobs:
         run: git config --global core.autocrlf false
 
       # タグは refs/tags/ を付けて指す。名前だけだと、同じ名前のブランチがあるときにブランチを取る
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ needs.prepare-release.outputs.tag }}
           persist-credentials: false
 
       # ビルドのキャッシュ (rust-cache・辞書の actions/cache) は使わない。配布物を作るジョブがキャッシュを読むと、
       # キャッシュを書けるほかのジョブの汚染が配布物に入る
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 14d
           cache: false
@@ -268,7 +268,7 @@ jobs:
         run: mise run test-installer -- -InstallerPath dist/${{ env.ASSET }}
 
       # archive: false で添付のファイルをそのまま上げる (artifact の名前はファイル名になる)
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/${{ env.ASSET }}
           archive: false
@@ -290,7 +290,7 @@ jobs:
     steps:
       # 添付を build が上げた形のまま集める。download-artifact@v8 は content-type が zip の artifact を展開する
       # ので skip-decompress を付ける。pattern で添付だけに絞る
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release
           pattern: game-news-nexus-*
@@ -331,7 +331,7 @@ jobs:
 
       # タイトルはタグ名だけ。本文は導入の手順で、変更点は generate_release_notes が後ろに足す
       - name: Create the release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           name: ${{ needs.prepare-release.outputs.tag }}

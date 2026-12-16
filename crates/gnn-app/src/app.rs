@@ -21,9 +21,39 @@ use crate::tray::Tray;
 use crate::ui::actions::{Quit, bind_keys};
 use crate::ui::workspace::Workspace;
 
-/// 開いているメインウィンドウ。閉じたら `None`。
 #[derive(Default)]
-struct MainWindow(Option<(AnyWindowHandle, Entity<Workspace>)>);
+enum MainWindow {
+    #[default]
+    Closed,
+    /// ウィンドウが開くまで、通知で最後に選んだ記事を覚えておく。
+    Opening(Option<(Channel, i64)>),
+    Open(AnyWindowHandle, Entity<Workspace>),
+}
+
+impl MainWindow {
+    fn begin_open(&mut self) -> bool {
+        if !matches!(self, Self::Closed) {
+            return false;
+        }
+        *self = Self::Opening(None);
+        true
+    }
+
+    fn request_entry(
+        &mut self,
+        channel: Channel,
+        id: i64,
+    ) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+        match self {
+            Self::Opening(pending) => {
+                *pending = Some((channel, id));
+                None
+            }
+            Self::Open(handle, workspace) => Some((*handle, workspace.clone())),
+            Self::Closed => None,
+        }
+    }
+}
 
 impl Global for MainWindow {}
 
@@ -200,13 +230,11 @@ pub fn run(
         .detach();
 
         cx.on_window_closed(|cx, window_id| {
-            let closed = cx
-                .global::<MainWindow>()
-                .0
-                .as_ref()
-                .is_some_and(|(handle, _)| handle.window_id() == window_id);
-            if closed {
-                cx.global_mut::<MainWindow>().0 = None;
+            if matches!(
+                cx.global::<MainWindow>(),
+                MainWindow::Open(handle, _) if handle.window_id() == window_id
+            ) {
+                *cx.global_mut::<MainWindow>() = MainWindow::Closed;
                 #[cfg(target_os = "macos")]
                 crate::macos::main_window_closed(cx);
             }
@@ -260,17 +288,20 @@ fn quits_on_close(cx: &App) -> bool {
 pub fn open_main_window(cx: &mut App) {
     #[cfg(target_os = "macos")]
     crate::macos::will_show_main_window(cx);
-    if let Some((handle, _)) = cx.global::<MainWindow>().0.clone() {
+    if let MainWindow::Open(handle, _) = cx.global::<MainWindow>() {
+        let handle = *handle;
         if handle
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
         {
             return;
         }
-        cx.global_mut::<MainWindow>().0 = None;
+        *cx.global_mut::<MainWindow>() = MainWindow::Closed;
+    }
+    if !cx.global_mut::<MainWindow>().begin_open() {
+        return;
     }
 
-    let app_state = AppState::global(cx);
     let mut window_size = size(px(1360.), px(860.));
     if let Some(display) = cx.primary_display() {
         let display_size = display.bounds().size;
@@ -295,33 +326,56 @@ pub fn open_main_window(cx: &mut App) {
             }
             true
         });
-        let workspace = cx.new(|cx| Workspace::new(app_state.clone(), window, cx));
+        let app_state = AppState::global(cx);
+        let workspace = cx.new(|cx| Workspace::new(app_state, window, cx));
         let focus = gpui_kit::Focusable::focus_handle(workspace.read(cx), cx);
         window.focus(&focus, cx);
         workspace
     });
-    match opened {
-        Ok((handle, workspace)) => {
-            let notice = app_state.update(cx, |state, _| state.take_notice());
-            let _ = handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                if let Some(notice) = notice {
-                    use gpui_kit::component::WindowExt as _;
-                    window.push_notification(
-                        gpui_kit::component::notification::Notification::info(notice),
-                        cx,
-                    );
-                }
-            });
-            cx.global_mut::<MainWindow>().0 = Some((handle, workspace.clone()));
-            #[cfg(debug_assertions)]
+    cx.spawn(async move |cx| {
+        let result = opened.await;
+        cx.update(|cx| {
+            if let Err(err) =
+                result.and_then(|(handle, workspace)| finish_open(handle, workspace, cx))
             {
-                open_dev_page(handle, &workspace, cx);
-                open_dev_cropper(handle, cx);
+                *cx.global_mut::<MainWindow>() = MainWindow::Closed;
+                #[cfg(target_os = "macos")]
+                crate::macos::main_window_closed(cx);
+                tracing::error!("ウィンドウを開けません: {err:#}");
             }
+        });
+    })
+    .detach();
+}
+
+fn finish_open(
+    handle: AnyWindowHandle,
+    workspace: Entity<Workspace>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        if let Some(notice) = AppState::global(cx).update(cx, |state, _| state.take_notice()) {
+            use gpui_kit::component::WindowExt as _;
+            window.push_notification(
+                gpui_kit::component::notification::Notification::info(notice),
+                cx,
+            );
         }
-        Err(err) => tracing::error!("ウィンドウを開けません: {err:#}"),
+    })?;
+    let previous = std::mem::replace(
+        cx.global_mut::<MainWindow>(),
+        MainWindow::Open(handle, workspace.clone()),
+    );
+    #[cfg(debug_assertions)]
+    {
+        open_dev_page(handle, &workspace, cx);
+        open_dev_cropper(handle, cx);
     }
+    if let MainWindow::Opening(Some((channel, id))) = previous {
+        reveal(id, channel, cx);
+    }
+    Ok(())
 }
 
 /// 開発用: `GNN_DEV_PAGE` (news・agenda・sources・settings) で起動時の画面を、
@@ -375,13 +429,17 @@ fn open_dev_cropper(handle: AnyWindowHandle, cx: &mut App) {
 }
 
 fn reveal(entry_id: i64, channel: Channel, cx: &mut App) {
-    if let Some((handle, workspace)) = cx.global::<MainWindow>().0.clone() {
-        let _ = handle.update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.reveal_entry(entry_id, channel, window, cx)
-            })
-        });
-    }
+    let Some((handle, workspace)) = cx
+        .global_mut::<MainWindow>()
+        .request_entry(channel, entry_id)
+    else {
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.reveal_entry(entry_id, channel, window, cx)
+        })
+    });
 }
 
 /// 新着を OS の通知で知らせる。
@@ -439,6 +497,20 @@ fn parse_tag(tag: &str) -> Option<(Channel, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_once_preserves_the_last_notification_until_ready() {
+        let mut window = MainWindow::default();
+        assert!(window.begin_open());
+        assert!(window.request_entry(Channel::News, 7).is_none());
+        assert!(!window.begin_open());
+        assert!(window.request_entry(Channel::News, 42).is_none());
+        assert!(!window.begin_open());
+        assert!(matches!(
+            window,
+            MainWindow::Opening(Some((Channel::News, 42)))
+        ));
+    }
 
     #[test]
     fn parses_notification_tags() {
