@@ -10,8 +10,17 @@
 //! - 日付だけの予定から「メンテ中」にしない。終了未定を、終わりのない確定した時間帯として扱わない。
 //! - 所要時間から求めた終了 (概算) は「頃」を付けて、明記された終了と分ける。
 //! - 開始の時刻がなく「実施中」と報告されたメンテナンス (結果が予定どおりのもの) は、報告の時点から
-//!   終わりまで「メンテ中」。終わりが未定・書かれていなければ報告の時点から [`OPEN_FOR`] のあいだ
-//!   「メンテ中 (終了未定)」。日付だけの報告からは「メンテ中」にしない。開始の時刻があれば報告は使わない。
+//!   終わりまで「メンテ中」。終わりが未定・書かれていなければ報告の日のうち「メンテ中 (終了未定)」。
+//!   日付だけの報告からは「メンテ中」にしない。開始の時刻があれば、状態は時間帯で決める (報告は、次の
+//!   項目の「その日も続いているかもしれない」根拠としてだけ使う)。
+//! - 完了の報告がないまま「続いているかもしれない」として出す状態 (終了予定を過ぎた・終了未定・終わりの
+//!   記載なし・実施中の報告) は、その起点 (終了予定・開始・報告の時点) の日のうちだけ。表示の地域時刻で
+//!   日付が変わったら (0 時)、過ぎた予定にする ([`Moment::still_open`]・[`ended_state`])。
+//!   - 予定の時間帯そのものが次の日にかかっていれば (23:00–翌 02:00)、その終わりまでは予定の時間内のまま。
+//!   - 前の日からのメンテナンスも、今日また実施中と報告されていれば (時刻まで分かる報告)、今日のうちは出す。
+//!   - 0 時ちょうどの終わりは前の日の終わり。日付だけの終わりは、その日が終わったら過ぎた予定
+//!     (「終了予定を過ぎています」とは出さない)。
+//!   - 過ぎた予定にしても、結果は「予定どおり (完了の報告はまだない)」のまま。完了とはしない。
 //! - 延長と日程変更は前と後を並べて出す。期間の今日・明日は、変更の後の期間で決める。
 //! - 同じ記事で、同じ時間帯・同じ状態の、対象だけが違うメンテナンスはバッジを 1 つにまとめる。
 
@@ -30,10 +39,12 @@ use crate::schedule::{
     When, Window, Zone,
 };
 
-/// 終了予定を過ぎてから「終了予定を過ぎています」と出す長さ。過ぎたら予定の時間帯だけを出す。
+/// 終了予定を過ぎてから「終了予定を過ぎています」と出す長さの上限。過ぎたら予定の時間帯だけを出す。
+/// 画面に出すのは、終了予定の日のうちだけ ([`ended_state`])。
 pub const OVERDUE_FOR: Duration = Duration::hours(12);
-/// 終了が未定・書かれていないメンテナンスを、始まってから「終了未定」などとして扱う長さ。
-/// 終了未定を、終わりのない時間帯にしないための区切り。
+/// 終了が未定・書かれていないメンテナンスを、始まってから「終了未定」などとして扱う長さの上限。
+/// 終了未定を、終わりのない時間帯にしないための区切り。画面に出すのは、始まった日のうちだけ
+/// ([`Moment::still_open`])。表を引く範囲 ([`span`]) と本文の取り直し ([`needs_recheck`]) は、この長さのまま。
 pub const OPEN_FOR: Duration = Duration::hours(24);
 /// 予定の開始のどれだけ前から本文を取り直すか。
 pub const RECHECK_AHEAD: Duration = Duration::days(7);
@@ -351,7 +362,9 @@ fn bounds(window: &Window) -> (Bound, Bound) {
 
 /// 時間帯が占める範囲 `[from, to)`。`from == to` は一時点。
 ///
-/// 終わりが未定・書かれていない時間帯は、始まりの時点 (日付だけならその日) だけにする。
+/// 終わりが未定・書かれていない時間帯は、始まりの時点 (日付だけならその日) だけにする。始まりが
+/// 書かれていない時間帯は、終わりの時点だけにする (`[開始, 終了)` の最後の時点 = `終了 - 1 秒`。0 時ちょうどの
+/// 終わりは、期間の終わりの節目や「その日に終わる」の絞り込みと同じく、前の日に数える)。
 fn occupied(window: &Window) -> Option<TimeRange> {
     match bounds(window) {
         (Bound::At { at: start, .. }, Bound::At { at: end, .. }) => Some((start, end.max(start))),
@@ -362,7 +375,10 @@ fn occupied(window: &Window) -> Option<TimeRange> {
         }
         (Bound::Day { from, to, .. }, Bound::Day { to: end, .. }) => Some((from, end.max(to))),
         (Bound::Day { from, to, .. }, Bound::Undecided | Bound::Unspecified) => Some((from, to)),
-        (Bound::Undecided | Bound::Unspecified, Bound::At { at, .. }) => Some((at, at)),
+        (Bound::Undecided | Bound::Unspecified, Bound::At { at, .. }) => {
+            let last = at - Duration::seconds(1);
+            Some((last, last))
+        }
         (Bound::Undecided | Bound::Unspecified, Bound::Day { from, to, .. }) => Some((from, to)),
         _ => None,
     }
@@ -442,15 +458,15 @@ pub fn span(detail: &AgendaDetail) -> Option<TimeRange> {
 pub enum MaintenanceState {
     /// 予定の時間内 (完了の報告はまだない)。開始の時刻がなくても、実施中の報告の時点から終わりまでを含む。
     InWindow,
-    /// 開始の時刻はないが実施中と報告され、終わりは未定か書かれていない (報告の時点から [`OPEN_FOR`] のあいだ)。
+    /// 開始の時刻はないが実施中と報告され、終わりは未定か書かれていない (報告の日のうち。[`Moment::still_open`])。
     ReportedOngoing,
-    /// 始まったが、終了は未定 (延長で未定になったものを含む)。
+    /// 始まったが、終了は未定 (延長で未定になったものを含む)。始まった日のうち ([`Moment::still_open`])。
     EndUndecided,
-    /// 終了予定を過ぎたが、完了の報告がない。
+    /// 終了予定を過ぎたが、完了の報告がない。終了予定の日のうち ([`ended_state`])。
     Overdue,
     /// 開始は書かれていないが、終了の予定がこれから。
     UntilEnd,
-    /// 始まったが、終了が書かれていない。
+    /// 始まったが、終了が書かれていない。始まった日のうち ([`Moment::still_open`])。
     EndUnknown,
     /// 日付だけの予定の日 (時刻が分からないので「メンテ中」とはしない)。
     OnDate,
@@ -464,7 +480,7 @@ pub enum MaintenanceState {
     Completed,
     /// 中止した。
     Cancelled,
-    /// 予定の時刻を過ぎてしばらくたった (完了の報告はないまま)。
+    /// 予定の時刻を過ぎてしばらくたったか、過ぎたまま日付が変わった (完了の報告はないまま)。
     Past,
     /// 時刻の分からない予定 (日時未定・記載なし)。
     Undated,
@@ -477,45 +493,81 @@ impl MaintenanceState {
     }
 }
 
+/// 状態を決める時点。今の時刻と、表示の地域時刻で今日が始まった時刻。
+///
+/// 完了の報告がないまま「続いているかもしれない」として出す状態は、起点 (終了予定・開始・実施中の報告の
+/// 時点) の日のうちだけにするので ([`Moment::still_open`])、今の時刻だけでは決まらない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    pub now: DateTime<Utc>,
+    /// 表示の地域時刻で今日が始まった時刻 ([`Days::today`] の始まり)。
+    pub today: DateTime<Utc>,
+}
+
+impl Moment {
+    /// 表示の地域時刻 `tz` で見た `now`。
+    pub fn at<Z: TimeZone>(now: DateTime<Utc>, tz: &Z) -> Self {
+        Self {
+            now,
+            today: local_midnight(tz, now.with_timezone(tz).date_naive()),
+        }
+    }
+
+    /// `days` は `now` の今日・明日 ([`Days::at`])。
+    pub fn of(now: DateTime<Utc>, days: &Days) -> Self {
+        Self {
+            now,
+            today: days.today.start,
+        }
+    }
+
+    /// 終わりの分からないメンテナンスを、`from` (開始か、実施中の報告の時点) から続いているかもしれないと
+    /// みなすか。`from` の日のうちだけで、長くても [`OPEN_FOR`]。
+    ///
+    /// 表示の地域時刻で日付が変わったら (0 時)、完了の報告がなくても続いているとはみなさない。完了を
+    /// 知らせない配信元や、完了の追記を読み取れなかった記事のメンテナンスを、次の日まで「メンテ中」のように
+    /// 出し続けないため。続いていれば、その日の追記や新しい記事 (延長・実施中の報告) でまた出る
+    /// (本文の取り直し [`needs_recheck`] は 0 時を過ぎても続ける)。
+    fn still_open(self, from: DateTime<Utc>) -> bool {
+        from >= self.today && from <= self.now && self.now < from + OPEN_FOR
+    }
+}
+
 /// メンテナンスの今の状態。
-pub fn maintenance_state(
-    maintenance: &ResolvedMaintenance,
-    now: DateTime<Utc>,
-) -> MaintenanceState {
+pub fn maintenance_state(maintenance: &ResolvedMaintenance, moment: Moment) -> MaintenanceState {
     match maintenance.disposition {
         Disposition::Completed => MaintenanceState::Completed,
         Disposition::Cancelled => MaintenanceState::Cancelled,
         Disposition::Postponed => MaintenanceState::Postponed,
         Disposition::Unresolved => MaintenanceState::Unresolved,
-        Disposition::Scheduled => timing(maintenance, now),
+        Disposition::Scheduled => timing(maintenance, moment),
     }
 }
 
 /// 時刻から決まる状態 (結果は見ない)。
 ///
 /// 予定どおりのメンテナンスで開始の時刻がなく、時刻まで分かる実施中の報告があれば、報告の時点から
-/// 実施中とみなす。終わりが書かれていれば終わりまで「予定の時間内」、未定・記載なしなら報告の時点から
-/// [`OPEN_FOR`] のあいだ「実施中と報告されている」。開始の時刻があれば報告は使わない。
-fn timing(maintenance: &ResolvedMaintenance, now: DateTime<Utc>) -> MaintenanceState {
+/// 実施中とみなす。終わりが書かれていれば終わりまで「予定の時間内」、未定・記載なしなら報告の日のうち
+/// ([`Moment::still_open`]) は「実施中と報告されている」。
+///
+/// 開始の時刻があれば、状態は時間帯で決める。実施中の報告は、日付が変わったあとも続いているかもしれないと
+/// みなす根拠としてだけ使う ([`time_state`]): 前の日に始まって終わりの分からないメンテナンスも、今日また
+/// 実施中と報告されていれば、今日のうちは出す。
+fn timing(maintenance: &ResolvedMaintenance, moment: Moment) -> MaintenanceState {
     let window = maintenance.window();
-    let state = time_state(window, now);
+    // 時刻まで分かる実施中の報告。まだ来ていない時点のものは使わない。
+    let reported = maintenance.ongoing_at().filter(|at| *at <= moment.now);
     let (start, end) = bounds(window);
-    if matches!(start, Bound::At { .. }) {
-        return state;
-    }
-    let Some(as_of) = maintenance.ongoing_at().filter(|as_of| now >= *as_of) else {
-        return state;
+    let Some(as_of) = reported.filter(|_| !matches!(start, Bound::At { .. })) else {
+        return time_state(window, reported, moment);
     };
     match end {
-        Bound::At { at: end, .. } | Bound::Day { to: end, .. } => {
-            if now < end {
-                MaintenanceState::InWindow
-            } else {
-                ended_state(end, now)
-            }
-        }
+        Bound::At { at: end, .. } if moment.now < end => MaintenanceState::InWindow,
+        Bound::Day { to: end, .. } if moment.now < end => MaintenanceState::InWindow,
+        Bound::At { at: end, .. } => ended_state(end, OVERDUE_FOR, reported, moment),
+        Bound::Day { to: end, .. } => ended_state(end, Duration::zero(), reported, moment),
         Bound::Undecided | Bound::Unspecified => {
-            if now < as_of + OPEN_FOR {
+            if moment.still_open(as_of) {
                 MaintenanceState::ReportedOngoing
             } else {
                 MaintenanceState::Past
@@ -524,43 +576,65 @@ fn timing(maintenance: &ResolvedMaintenance, now: DateTime<Utc>) -> MaintenanceS
     }
 }
 
-/// 終わったはずの時刻を過ぎた予定 (完了の報告はない)。しばらくは「終了予定を過ぎています」。
-fn ended_state(end: DateTime<Utc>, now: DateTime<Utc>) -> MaintenanceState {
-    if now < end + OVERDUE_FOR {
+/// 終わりを過ぎた予定 (完了の報告はない)。
+///
+/// 終了予定の日のうちだけ、長くても `grace` のあいだは「終了予定を過ぎています」。表示の地域時刻で日付が
+/// 変わったら (0 時)、過ぎた予定にする (理由は [`Moment::still_open`] と同じ)。0 時ちょうどの終わりは前の日の
+/// 終わりなので、過ぎたらすぐ過ぎた予定。
+///
+/// `grace` は、時刻まで分かる終了予定なら [`OVERDUE_FOR`]、日付だけの終わりなら 0 (終了予定の時刻がないので、
+/// その日が終わったら過ぎた予定)。終わりのあとに実施中と報告されていれば (`reported`)、報告の日のうちも
+/// 「終了予定を過ぎています」。
+fn ended_state(
+    end: DateTime<Utc>,
+    grace: Duration,
+    reported: Option<DateTime<Utc>>,
+    moment: Moment,
+) -> MaintenanceState {
+    let just_ended = end > moment.today && moment.now < end + grace;
+    let still_reported = reported.is_some_and(|at| at >= end && moment.still_open(at));
+    if just_ended || still_reported {
         MaintenanceState::Overdue
     } else {
         MaintenanceState::Past
     }
 }
 
-/// 予定どおりのメンテナンスの、時間帯だけから決まる状態。
-fn time_state(window: &Window, now: DateTime<Utc>) -> MaintenanceState {
-    let ended = |end: DateTime<Utc>| ended_state(end, now);
+/// 予定どおりのメンテナンスの、時間帯から決まる状態。`reported` は、時刻まで分かる実施中の報告の時点
+/// (今より前のもの)。
+fn time_state(
+    window: &Window,
+    reported: Option<DateTime<Utc>>,
+    moment: Moment,
+) -> MaintenanceState {
+    let now = moment.now;
     match bounds(window) {
         (Bound::At { at: start, .. }, end) => {
             if now < start {
                 return MaintenanceState::Upcoming;
             }
+            // 終わりの分からないものは、始まった日のうちか、始まったあとの実施中の報告の日のうちだけ、
+            // 続いているかもしれないとみなす。
+            let open = moment.still_open(start)
+                || reported.is_some_and(|at| at >= start && moment.still_open(at));
             match end {
                 Bound::At { at: end, .. } if end > start => {
                     if now < end {
                         MaintenanceState::InWindow
                     } else {
-                        ended(end)
+                        ended_state(end, OVERDUE_FOR, reported, moment)
                     }
                 }
                 Bound::Day { to, .. } if to > start => {
                     if now < to {
                         MaintenanceState::InWindow
                     } else {
-                        ended(to)
+                        ended_state(to, Duration::zero(), reported, moment)
                     }
                 }
-                Bound::Undecided if now < start + OPEN_FOR => MaintenanceState::EndUndecided,
+                Bound::Undecided if open => MaintenanceState::EndUndecided,
                 // 終わりが書かれていないか、始まりより前 (書き間違いの可能性) なら、終わりは分からない。
-                Bound::Unspecified | Bound::At { .. } | Bound::Day { .. }
-                    if now < start + OPEN_FOR =>
-                {
+                Bound::Unspecified | Bound::At { .. } | Bound::Day { .. } if open => {
                     MaintenanceState::EndUnknown
                 }
                 _ => MaintenanceState::Past,
@@ -584,7 +658,7 @@ fn time_state(window: &Window, now: DateTime<Utc>) -> MaintenanceState {
             if now < end {
                 MaintenanceState::UntilEnd
             } else {
-                ended(end)
+                ended_state(end, OVERDUE_FOR, reported, moment)
             }
         }
         (Bound::Undecided | Bound::Unspecified, Bound::Day { from, to, .. }) => {
@@ -729,9 +803,10 @@ fn item_priority(item: &AgendaItem, now: DateTime<Utc>, days: &Days) -> Priority
                 return Priority::Normal;
             }
             // 決められないものも、時刻の上では予定どおりのものと同じに扱う (実施中の報告は予定どおりのものだけ)。
-            match timing(maintenance, now) {
+            match timing(maintenance, Moment::of(now, days)) {
                 // 今まさに続いているかもしれない (予定の時間内・実施中の報告・終了未定・終了予定を
-                // 過ぎたばかり) なら今日。
+                // 過ぎたばかり) なら今日。完了の報告がないままの状態は、その起点が今日のものだけ
+                // (前の日のものは `Past` になっている)。
                 MaintenanceState::InWindow
                 | MaintenanceState::ReportedOngoing
                 | MaintenanceState::EndUndecided
@@ -795,13 +870,20 @@ struct Clock<'a, Z: TimeZone> {
     tz: &'a Z,
     /// 今日 (表示の地域時刻)。年を省くかと、日付を省くかの判断に使う。
     today: NaiveDate,
+    /// 今の時刻と、今日が始まった時刻。メンテナンスの状態の判断に使う。
+    moment: Moment,
 }
 
 impl<'a, Z: TimeZone> Clock<'a, Z> {
     fn new(now: DateTime<Utc>, tz: &'a Z) -> Self {
+        let today = now.with_timezone(tz).date_naive();
         Self {
             tz,
-            today: now.with_timezone(tz).date_naive(),
+            today,
+            moment: Moment {
+                now,
+                today: local_midnight(tz, today),
+            },
         }
     }
 
@@ -1017,9 +1099,9 @@ fn maintenance_parts<Z: TimeZone>(
     tz: &Z,
 ) -> MaintenanceParts {
     let clock = Clock::new(now, tz);
-    let state = maintenance_state(maintenance, now);
+    let state = maintenance_state(maintenance, clock.moment);
     let window = maintenance.window();
-    let (_, end) = bounds(window);
+    let (start, end) = bounds(window);
     let when = clock.window(window);
     let extended = maintenance.extended();
     let running = if extended {
@@ -1065,7 +1147,18 @@ fn maintenance_parts<Z: TimeZone>(
         MaintenanceState::Postponed => ("メンテ延期".to_string(), Tone::Attention),
         MaintenanceState::Completed => ("メンテ終了".to_string(), Tone::Done),
         MaintenanceState::Cancelled => ("メンテ中止".to_string(), Tone::Muted),
-        MaintenanceState::Past => (with_when("メンテ"), Tone::Muted),
+        MaintenanceState::Past => {
+            let dated = [start, end]
+                .iter()
+                .any(|bound| matches!(bound, Bound::At { .. } | Bound::Day { .. }));
+            // 日時のない時間帯 (開始の時刻がなく、実施中と報告されただけ) は、報告の時点を出す。
+            // 「メンテ 終了未定」とだけ出すと、過ぎた予定なのに、まだ続いているように読める。
+            let text = match maintenance.ongoing_bound().filter(|_| !dated) {
+                Some(reported) => format!("メンテ ({} 時点)", clock.point(reported, None)),
+                None => with_when("メンテ"),
+            };
+            (text, Tone::Muted)
+        }
         MaintenanceState::Undated => (
             if matches!(window.start, Slot::Undecided) {
                 "メンテ 日時未定"
@@ -1597,7 +1690,7 @@ fn item_matches(
     let range = day.range(days);
     match &item.detail {
         AgendaDetail::Maintenance(maintenance) => {
-            let state = maintenance_state(maintenance, now);
+            let state = maintenance_state(maintenance, Moment::of(now, days));
             let (start, end) = bounds(maintenance.window());
             match filter {
                 ScheduleFilter::Related(_) => {
@@ -2128,6 +2221,11 @@ mod tests {
         (badge.text, badge.tone)
     }
 
+    /// 日本時間で画面に出したときの、その時刻の状態。
+    fn state(maintenance: &ResolvedMaintenance, now: DateTime<Utc>) -> MaintenanceState {
+        maintenance_state(maintenance, Moment::at(now, &tokyo()))
+    }
+
     #[test]
     fn badges_follow_the_time_without_claiming_completion() {
         let m = maintenance(
@@ -2139,24 +2237,36 @@ mod tests {
             ("メンテ 11/12(木) 14:00–17:00".into(), Tone::Scheduled)
         );
         // 開始ちょうどから終了の直前までが予定の時間内 ([開始, 終了))。
-        assert_eq!(
-            maintenance_state(&m, jst(11, 12, 13, 59)),
-            MaintenanceState::Upcoming
-        );
+        assert_eq!(state(&m, jst(11, 12, 13, 59)), MaintenanceState::Upcoming);
         assert_eq!(
             text(&m, jst(11, 12, 14, 0)),
             ("メンテ中 (17:00 まで予定)".into(), Tone::Active)
         );
-        // 終了予定を過ぎても完了にはしない。
+        // 終了予定を過ぎても完了にはしない。その日のうちは「終了予定を過ぎています」。
         assert_eq!(
             text(&m, jst(11, 12, 17, 0)),
             ("終了予定を過ぎています".into(), Tone::Attention)
         );
-        // しばらくたったら、予定の時間帯だけを出す。
+        assert_eq!(state(&m, jst(11, 12, 23, 59)), MaintenanceState::Overdue);
+        // 日付が変わったら、予定の時間帯だけを出す (完了の報告がなくても、次の日まで持ち越さない)。
+        assert_eq!(
+            text(&m, jst(11, 13, 0, 0)),
+            ("メンテ 11/12(木) 14:00–17:00".into(), Tone::Muted)
+        );
         assert_eq!(
             text(&m, jst(11, 13, 6, 0)),
             ("メンテ 11/12(木) 14:00–17:00".into(), Tone::Muted)
         );
+        // 朝に終わる予定は、日付が変わる前でも OVERDUE_FOR を過ぎたら予定の時間帯だけ。
+        let morning = maintenance(
+            window(at(11, 12, 4, 0), at(11, 12, 6, 0)),
+            Disposition::Scheduled,
+        );
+        assert_eq!(
+            state(&morning, jst(11, 12, 17, 59)),
+            MaintenanceState::Overdue
+        );
+        assert_eq!(state(&morning, jst(11, 12, 18, 0)), MaintenanceState::Past);
 
         let mut done = m.clone();
         done.disposition = Disposition::Completed;
@@ -2226,10 +2336,13 @@ mod tests {
             text(&extended, jst(11, 12, 18, 0)),
             ("メンテ延長 (終了未定)".into(), Tone::Attention)
         );
+        // 終了未定のまま出すのは、始まった日のうちだけ。
         assert_eq!(
-            maintenance_state(&extended, jst(11, 13, 14, 0)),
-            MaintenanceState::Past
+            state(&extended, jst(11, 12, 23, 59)),
+            MaintenanceState::EndUndecided
         );
+        assert_eq!(state(&extended, jst(11, 13, 0, 0)), MaintenanceState::Past);
+        assert_eq!(state(&extended, jst(11, 13, 14, 0)), MaintenanceState::Past);
         extended.changes.clear();
         assert_eq!(text(&extended, jst(11, 12, 18, 0)).0, "メンテ終了未定");
         assert_eq!(
@@ -2270,16 +2383,12 @@ mod tests {
             Disposition::Scheduled,
         );
         assert_eq!(text(&m, jst(11, 10, 0, 0)).0, "メンテ 11/12(木)");
-        let state = maintenance_state(&m, jst(11, 12, 15, 0));
-        assert_eq!(state, MaintenanceState::OnDate);
+        assert_eq!(state(&m, jst(11, 12, 15, 0)), MaintenanceState::OnDate);
         assert_eq!(
             text(&m, jst(11, 12, 15, 0)),
             ("メンテ 11/12(木)".into(), Tone::Scheduled)
         );
-        assert_eq!(
-            maintenance_state(&m, jst(11, 13, 0, 0)),
-            MaintenanceState::Past
-        );
+        assert_eq!(state(&m, jst(11, 13, 0, 0)), MaintenanceState::Past);
 
         let undated = maintenance(Window::default(), Disposition::Scheduled);
         assert_eq!(
@@ -2378,7 +2487,7 @@ mod tests {
                 at(11, 12, 0, 30),
                 Priority::Normal,
             ),
-            // 終了未定は、始まりから OPEN_FOR を過ぎたら数えない。
+            // 終了未定は、始まった日を過ぎたら数えない。
             (
                 "終了未定",
                 at(11, 10, 14, 0),
@@ -2484,29 +2593,410 @@ mod tests {
     }
 
     #[test]
-    fn running_or_overdue_maintenance_counts_as_today() {
-        // 前の日に始まって終了未定のまま。始まりの日は昨日だが、続いているかもしれないので今日に出す。
-        let now = jst(11, 13, 1, 0);
-        let days = Days::at(now, &tokyo());
-        let open = item(
+    fn open_or_overdue_maintenance_is_not_carried_past_midnight() {
+        // 完了の報告がないまま「続いているかもしれない」として今日に出すのは、起点の日のうちだけ。
+        let scheduled = |start, end| maintenance(window(start, end), Disposition::Scheduled);
+        let priority = |maintenance: &ResolvedMaintenance, now: DateTime<Utc>| {
+            item_priority(
+                &item(1, "a", AgendaDetail::from(maintenance.clone())),
+                now,
+                &Days::at(now, &tokyo()),
+            )
+        };
+        // 夜に始まって終了未定のまま。その日のうちは今日に出し、日付が変わったら出さない。
+        let open = scheduled(at(11, 12, 22, 0), Slot::Undecided);
+        assert_eq!(
+            state(&open, jst(11, 12, 23, 59)),
+            MaintenanceState::EndUndecided
+        );
+        assert_eq!(priority(&open, jst(11, 12, 23, 59)), Priority::Today);
+        assert_eq!(state(&open, jst(11, 13, 0, 0)), MaintenanceState::Past);
+        assert_eq!(priority(&open, jst(11, 13, 0, 0)), Priority::Normal);
+        // 終わりが書かれていないものも同じ。
+        let unwritten = scheduled(at(11, 12, 18, 30), Slot::Unspecified);
+        assert_eq!(
+            state(&unwritten, jst(11, 12, 23, 59)),
+            MaintenanceState::EndUnknown
+        );
+        assert_eq!(state(&unwritten, jst(11, 13, 0, 0)), MaintenanceState::Past);
+        assert_eq!(priority(&unwritten, jst(11, 13, 12, 30)), Priority::Normal);
+        // 終了予定を過ぎて、完了の報告がない。
+        let overdue = scheduled(at(11, 12, 20, 0), at(11, 12, 23, 0));
+        assert_eq!(priority(&overdue, jst(11, 12, 23, 30)), Priority::Today);
+        assert_eq!(priority(&overdue, jst(11, 13, 0, 0)), Priority::Normal);
+        assert_eq!(priority(&overdue, jst(11, 13, 1, 0)), Priority::Normal);
+        // 0 時ちょうどに始まったものは、その日のもの。
+        let from_midnight = scheduled(at(11, 13, 0, 0), Slot::Undecided);
+        assert_eq!(
+            state(&from_midnight, jst(11, 13, 0, 0)),
+            MaintenanceState::EndUndecided
+        );
+        assert_eq!(
+            state(&from_midnight, jst(11, 13, 23, 59)),
+            MaintenanceState::EndUndecided
+        );
+        assert_eq!(
+            state(&from_midnight, jst(11, 14, 0, 0)),
+            MaintenanceState::Past
+        );
+
+        // 予定の時間帯が次の日にかかっていれば、その終わりまでは予定の時間内のまま。終わりを過ぎたら、
+        // その日のうち (長くても OVERDUE_FOR) は「終了予定を過ぎています」。
+        let overnight = scheduled(at(11, 12, 23, 0), at(11, 13, 2, 0));
+        assert_eq!(
+            state(&overnight, jst(11, 13, 1, 0)),
+            MaintenanceState::InWindow
+        );
+        assert_eq!(priority(&overnight, jst(11, 13, 1, 0)), Priority::Today);
+        assert_eq!(
+            state(&overnight, jst(11, 13, 2, 0)),
+            MaintenanceState::Overdue
+        );
+        assert_eq!(
+            state(&overnight, jst(11, 13, 13, 59)),
+            MaintenanceState::Overdue
+        );
+        assert_eq!(
+            state(&overnight, jst(11, 13, 14, 0)),
+            MaintenanceState::Past
+        );
+        // 0 時ちょうどの終わりは前の日の終わり。過ぎたら持ち越さない。日付だけの終わりも同じ。
+        for end in [at(11, 13, 0, 0), date(11, 12)] {
+            let until_midnight = scheduled(at(11, 12, 22, 0), end);
+            assert_eq!(
+                state(&until_midnight, jst(11, 12, 23, 59)),
+                MaintenanceState::InWindow
+            );
+            assert_eq!(
+                state(&until_midnight, jst(11, 13, 0, 0)),
+                MaintenanceState::Past
+            );
+        }
+
+        // 区切りは表示の地域時刻の 0 時。日本時間 11/12 22:00 に始まったものを UTC で見ると、日本時間の
+        // 0 時 (UTC 15:00) を過ぎても、UTC の日付が変わるまでは続いているかもしれないとみなす。
+        let seen_in_utc = |now: DateTime<Utc>| maintenance_state(&open, Moment::at(now, &Utc));
+        assert_eq!(
+            seen_in_utc(jst(11, 13, 1, 0)),
+            MaintenanceState::EndUndecided
+        );
+        assert_eq!(seen_in_utc(jst(11, 13, 9, 0)), MaintenanceState::Past);
+    }
+
+    #[test]
+    fn unfinished_maintenance_of_yesterday_leaves_the_marks_and_todays_agenda() {
+        // 12/17 18:30 に始まり、終わりが書かれていない (実施中の報告が付いている)。
+        let mut open = maintenance(
+            window(at(12, 17, 18, 30), Slot::Unspecified),
+            Disposition::Scheduled,
+        );
+        open.scope = Scope::Named("PC版".into());
+        open.ongoing = ongoing_at(12, 17, 19, 30);
+        // 12/17 14:00–17:00 の予定で、完了の報告がない。
+        let overdue = maintenance(
+            window(at(12, 17, 14, 0), at(12, 17, 17, 0)),
+            Disposition::Scheduled,
+        );
+        // 開始の時刻がなく、12/17 21:00 に実施中と報告された (終了未定)。
+        let mut reported = maintenance(
+            window(Slot::Unspecified, Slot::Undecided),
+            Disposition::Scheduled,
+        );
+        reported.ongoing = ongoing_at(12, 17, 21, 0);
+        // 12/17 23:00 から 12/18 02:00 までの予定。
+        let overnight = maintenance(
+            window(at(12, 17, 23, 0), at(12, 18, 2, 0)),
+            Disposition::Scheduled,
+        );
+        let agenda = Agenda::new(vec![
+            item(1, "open", AgendaDetail::from(open)),
+            item(2, "overdue", AgendaDetail::from(overdue)),
+            item(3, "reported", AgendaDetail::from(reported)),
+            item(4, "overnight", AgendaDetail::from(overnight)),
+        ]);
+        let tz = tokyo();
+        struct View {
+            marks: Vec<(String, MarkLevel)>,
+            today: Vec<(i64, DayGroup)>,
+            count: usize,
+            prioritized: Vec<i64>,
+            related: Vec<i64>,
+        }
+        let view = |now: DateTime<Utc>| {
+            let days = Days::at(now, &tz);
+            let mut marks: Vec<(String, MarkLevel)> = agenda
+                .marks(now, &days, &tz)
+                .into_iter()
+                .map(|(source_id, mark)| (source_id, mark.level))
+                .collect();
+            marks.sort();
+            View {
+                marks,
+                today: agenda
+                    .day_entries(Day::Today, now, &days, &tz)
+                    .iter()
+                    .map(|entry| (entry.entry_id, entry.group))
+                    .collect(),
+                count: agenda.today_count(now, &days, &tz),
+                prioritized: agenda.prioritized(now, &days),
+                related: agenda.filter_entries(ScheduleFilter::Related(Day::Today), now, &days),
+            }
+        };
+        let mark = |source_id: &str, level: MarkLevel| (source_id.to_string(), level);
+
+        // 12/17 のうちは、どれも「今確かめたい」ものとして出す。
+        let evening = view(jst(12, 17, 23, 30));
+        assert_eq!(
+            evening.marks,
+            vec![
+                mark("open", MarkLevel::Today),
+                mark("overdue", MarkLevel::Today),
+                mark("overnight", MarkLevel::Now),
+                mark("reported", MarkLevel::Now),
+            ]
+        );
+        assert_eq!(
+            evening.today,
+            vec![
+                (2, DayGroup::Now),
+                (1, DayGroup::Now),
+                (3, DayGroup::Now),
+                (4, DayGroup::Now)
+            ]
+        );
+        assert_eq!(evening.count, 4);
+        assert_eq!(evening.prioritized, vec![1, 2, 3, 4]);
+        assert_eq!(evening.related, vec![1, 2, 3, 4]);
+
+        // 日付が変わったら、完了の報告がなくても印を外す。残るのは、予定の時間帯が今日にかかっているものだけ。
+        let midnight = view(jst(12, 18, 0, 0));
+        assert_eq!(midnight.marks, vec![mark("overnight", MarkLevel::Now)]);
+        assert_eq!(midnight.today, vec![(4, DayGroup::Now)]);
+        assert_eq!(midnight.count, 1);
+        assert_eq!(midnight.prioritized, vec![4]);
+        assert_eq!(midnight.related, vec![4]);
+
+        // 昼になっても戻らない。今日の未明 (02:00) に終わる予定だったものは、今日のうちは「過ぎています」。
+        let noon = view(jst(12, 18, 12, 30));
+        assert_eq!(noon.marks, vec![mark("overnight", MarkLevel::Today)]);
+        assert_eq!(noon.today, vec![(4, DayGroup::Now)]);
+        assert_eq!(noon.count, 1);
+        // 終了予定から OVERDUE_FOR を過ぎたら、今日の終わった予定に移す。
+        let afternoon = view(jst(12, 18, 14, 0));
+        assert!(afternoon.marks.is_empty(), "{:?}", afternoon.marks);
+        assert_eq!(afternoon.today, vec![(4, DayGroup::Finished)]);
+        assert_eq!(afternoon.count, 0);
+        assert!(afternoon.prioritized.is_empty());
+        assert_eq!(afternoon.related, vec![4]);
+
+        // 前の日のバッジは、時間帯だけを控えめに出す (「メンテ中」「終了未定」とは出さない)。
+        let days = Days::at(jst(12, 18, 12, 30), &tz);
+        let badges = |entry_id: i64| -> Vec<(String, Tone)> {
+            agenda
+                .badges(entry_id, jst(12, 18, 12, 30), &days, &tz)
+                .into_iter()
+                .map(|badge| (badge.text, badge.tone))
+                .collect()
+        };
+        assert_eq!(
+            badges(1),
+            vec![("PC版 メンテ 12/17(木) 18:30–".to_string(), Tone::Muted)]
+        );
+        assert_eq!(
+            badges(2),
+            vec![("メンテ 12/17(木) 14:00–17:00".to_string(), Tone::Muted)]
+        );
+        // 開始の時刻がなく実施中と報告されただけのものは、報告の時点を出す (「終了未定」とだけ出さない)。
+        assert_eq!(
+            badges(3),
+            vec![("メンテ (12/17(木) 21:00 時点)".to_string(), Tone::Muted)]
+        );
+        // 結果は「予定どおり」のまま (完了とはしない)。説明に、実施中の報告と結果を残す。
+        let detail = agenda
+            .badges(3, jst(12, 18, 12, 30), &days, &tz)
+            .remove(0)
+            .detail;
+        assert!(
+            detail.contains("12/17(木) 21:00 の時点で実施中"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("結果: 予定どおり (完了の報告はまだない)"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn ongoing_report_of_today_revives_maintenance_from_yesterday() {
+        let tz = tokyo();
+        // 11/12 23:50 に始まった終了未定の緊急メンテナンス。日付が変わると出さなくなるが、今日また実施中と
+        // 報告されれば (追記・別の記事の報告。時刻まで分かるもの)、今日のうちは出す。
+        let mut open = maintenance(
+            window(at(11, 12, 23, 50), Slot::Undecided),
+            Disposition::Scheduled,
+        );
+        assert_eq!(state(&open, jst(11, 13, 0, 0)), MaintenanceState::Past);
+        open.ongoing = ongoing_at(11, 13, 0, 10);
+        // まだ来ていない時点の報告は使わない。
+        assert_eq!(state(&open, jst(11, 13, 0, 5)), MaintenanceState::Past);
+        assert_eq!(
+            state(&open, jst(11, 13, 0, 10)),
+            MaintenanceState::EndUndecided
+        );
+        assert_eq!(
+            text(&open, jst(11, 13, 12, 0)),
+            ("メンテ終了未定".into(), Tone::Attention)
+        );
+        assert_eq!(
+            state(&open, jst(11, 13, 23, 59)),
+            MaintenanceState::EndUndecided
+        );
+        // 報告の日が終わったら、また出さない。
+        assert_eq!(state(&open, jst(11, 14, 0, 0)), MaintenanceState::Past);
+        // サイドバーの印・今日の予定にも戻る。
+        let agenda = Agenda::new(vec![item(1, "game", AgendaDetail::from(open.clone()))]);
+        let now = jst(11, 13, 9, 0);
+        let days = Days::at(now, &tz);
+        assert_eq!(
+            agenda.marks(now, &days, &tz)["game"].level,
+            MarkLevel::Today
+        );
+        assert_eq!(
+            agenda
+                .day_entries(Day::Today, now, &days, &tz)
+                .iter()
+                .map(|entry| (entry.entry_id, entry.group))
+                .collect::<Vec<_>>(),
+            vec![(1, DayGroup::Now)]
+        );
+        // 報告の時刻が来たら状態が変わるので、その時刻を待つ。
+        assert_eq!(
+            agenda.next_boundary(jst(11, 13, 0, 0)),
+            Some(jst(11, 13, 0, 10))
+        );
+        // 完了の報告で結果が変われば、報告は使わない。
+        let mut done = open.clone();
+        done.disposition = Disposition::Completed;
+        assert_eq!(state(&done, jst(11, 13, 9, 0)), MaintenanceState::Completed);
+        // 前の日の報告は、今日の根拠にしない (始まった日と同じ)。日付だけの報告も使わない。
+        let mut stale = open.clone();
+        stale.ongoing = ongoing_at(11, 12, 23, 55);
+        assert_eq!(state(&stale, jst(11, 13, 0, 0)), MaintenanceState::Past);
+        stale.ongoing = ongoing_on(11, 13);
+        assert_eq!(state(&stale, jst(11, 13, 9, 0)), MaintenanceState::Past);
+
+        // 終わりの書かれていないものも同じ。
+        let mut unwritten = maintenance(
+            window(at(11, 12, 18, 30), Slot::Unspecified),
+            Disposition::Scheduled,
+        );
+        unwritten.ongoing = ongoing_at(11, 13, 8, 0);
+        assert_eq!(
+            state(&unwritten, jst(11, 13, 7, 59)),
+            MaintenanceState::Past
+        );
+        assert_eq!(
+            state(&unwritten, jst(11, 13, 8, 0)),
+            MaintenanceState::EndUnknown
+        );
+
+        // 終了予定を過ぎたあとで、次の日に実施中と報告された。報告の日のうちは「終了予定を過ぎています」。
+        let mut overrun = maintenance(
+            window(at(11, 12, 14, 0), at(11, 12, 17, 0)),
+            Disposition::Scheduled,
+        );
+        overrun.ongoing = ongoing_at(11, 13, 1, 0);
+        assert_eq!(state(&overrun, jst(11, 13, 0, 30)), MaintenanceState::Past);
+        assert_eq!(
+            state(&overrun, jst(11, 13, 1, 0)),
+            MaintenanceState::Overdue
+        );
+        assert_eq!(state(&overrun, jst(11, 14, 0, 0)), MaintenanceState::Past);
+        // 終了予定より前の報告 (予定の時間内の報告) は、過ぎたあとの根拠にしない。
+        overrun.ongoing = ongoing_at(11, 12, 15, 0);
+        assert_eq!(state(&overrun, jst(11, 13, 0, 0)), MaintenanceState::Past);
+
+        // 開始の時刻がなく、終わりだけが書かれているものも同じ (報告は終わりのあと)。
+        let mut until = maintenance(
+            window(Slot::Unspecified, at(11, 12, 17, 0)),
+            Disposition::Scheduled,
+        );
+        until.ongoing = ongoing_at(11, 13, 1, 0);
+        assert_eq!(state(&until, jst(11, 13, 0, 30)), MaintenanceState::Past);
+        assert_eq!(state(&until, jst(11, 13, 1, 0)), MaintenanceState::Overdue);
+    }
+
+    #[test]
+    fn date_only_ends_and_midnight_ends_belong_to_the_day_before() {
+        // 日付だけの終わりは、その日が終わったら過ぎた予定にする (終了予定の時刻がないので、
+        // 「終了予定を過ぎています」とは出さない)。日時の地域時刻が表示と違っても同じ。
+        let until_date = |hours: i32| {
+            maintenance(
+                window(
+                    at(11, 12, 22, 0),
+                    value(
+                        When::Date {
+                            date: NaiveDate::from_ymd_opt(2026, 11, 12).unwrap(),
+                            zone: Zone::Offset(hours * 3600),
+                        },
+                        Certainty::Explicit,
+                    ),
+                ),
+                Disposition::Scheduled,
+            )
+        };
+        // 日本時間 (UTC+9) の 11/12 は、日本時間の 11/13 0:00 に終わる。
+        let local = until_date(9);
+        assert_eq!(
+            state(&local, jst(11, 12, 23, 59)),
+            MaintenanceState::InWindow
+        );
+        assert_eq!(state(&local, jst(11, 13, 0, 0)), MaintenanceState::Past);
+        // UTC+8 の 11/12 は、日本時間の 11/13 1:00 に終わる。そこまでは予定の時間内、過ぎたら過ぎた予定。
+        let server = until_date(8);
+        assert_eq!(
+            state(&server, jst(11, 13, 0, 59)),
+            MaintenanceState::InWindow
+        );
+        assert_eq!(state(&server, jst(11, 13, 1, 0)), MaintenanceState::Past);
+
+        // 開始の書かれていない、0 時ちょうどの終わり。前の日の終わりなので、次の日の予定には出さない。
+        let until_midnight = maintenance(
+            window(Slot::Unspecified, at(11, 13, 0, 0)),
+            Disposition::Scheduled,
+        );
+        let agenda = Agenda::new(vec![item(
             1,
-            "a",
-            AgendaDetail::from(maintenance(
-                window(at(11, 12, 22, 0), Slot::Undecided),
-                Disposition::Scheduled,
-            )),
+            "game",
+            AgendaDetail::from(until_midnight.clone()),
+        )]);
+        let tz = tokyo();
+        let entries = |now: DateTime<Utc>| {
+            let days = Days::at(now, &tz);
+            (
+                agenda
+                    .day_entries(Day::Today, now, &days, &tz)
+                    .iter()
+                    .map(|entry| entry.group)
+                    .collect::<Vec<_>>(),
+                agenda.filter_entries(ScheduleFilter::Related(Day::Today), now, &days),
+            )
+        };
+        assert_eq!(
+            state(&until_midnight, jst(11, 12, 23, 59)),
+            MaintenanceState::UntilEnd
         );
-        assert_eq!(item_priority(&open, now, &days), Priority::Today);
-        // 終了予定を過ぎたばかりで、完了の報告がない。
-        let overdue = item(
-            2,
-            "a",
-            AgendaDetail::from(maintenance(
-                window(at(11, 12, 20, 0), at(11, 12, 23, 0)),
-                Disposition::Scheduled,
-            )),
+        assert_eq!(entries(jst(11, 12, 23, 59)), (vec![DayGroup::Now], vec![1]));
+        assert_eq!(
+            state(&until_midnight, jst(11, 13, 0, 0)),
+            MaintenanceState::Past
         );
-        assert_eq!(item_priority(&overdue, now, &days), Priority::Today);
+        assert_eq!(entries(jst(11, 13, 0, 0)), (Vec::new(), Vec::new()));
+        // 旧形式の日付も前の日。
+        assert_eq!(
+            legacy_dates(agenda.items(), &tz),
+            vec![NaiveDate::from_ymd_opt(2026, 11, 12).unwrap()]
+        );
     }
 
     #[test]
@@ -3037,13 +3527,19 @@ mod tests {
         let detail = maintenance_badge(&until_five, jst(11, 6, 15, 30), &tokyo()).detail;
         assert!(detail.contains("11/6(金) 15:00 の時点で実施中"), "{detail}");
         assert!(detail.contains("実施中と報告されています"), "{detail}");
-        // 終わりを過ぎても完了にはしない。
+        // 終わりを過ぎても完了にはしない。その日のうちは「終了予定を過ぎています」。
         assert_eq!(
             text(&until_five, jst(11, 6, 17, 0)).0,
             "終了予定を過ぎています"
         );
+        assert_eq!(
+            state(&until_five, jst(11, 6, 23, 59)),
+            MaintenanceState::Overdue
+        );
+        assert_eq!(state(&until_five, jst(11, 7, 0, 0)), MaintenanceState::Past);
 
-        // 「終了時間は未定です」。報告の時点から OPEN_FOR のあいだだけ「メンテ中 (終了未定)」。
+        // 「終了時間は未定です」。報告の日のうちだけ「メンテ中 (終了未定)」。日付が変わったら、完了の報告が
+        // なくても「メンテ中」にしない。
         let mut open = maintenance(
             window(Slot::Unspecified, Slot::Undecided),
             Disposition::Scheduled,
@@ -3054,13 +3550,11 @@ mod tests {
             ("メンテ中 (終了未定)".into(), Tone::Active)
         );
         assert_eq!(
-            maintenance_state(&open, jst(11, 7, 14, 59)),
+            state(&open, jst(11, 6, 23, 59)),
             MaintenanceState::ReportedOngoing
         );
-        assert_eq!(
-            maintenance_state(&open, jst(11, 7, 15, 0)),
-            MaintenanceState::Past
-        );
+        assert_eq!(state(&open, jst(11, 7, 0, 0)), MaintenanceState::Past);
+        assert_eq!(state(&open, jst(11, 7, 15, 0)), MaintenanceState::Past);
         let detail = maintenance_badge(&open, jst(11, 6, 16, 0), &tokyo()).detail;
         assert!(detail.contains("終了の時刻は未定です"), "{detail}");
         // 終わりが書かれていなくても同じ。
@@ -3079,7 +3573,7 @@ mod tests {
         );
         dated.ongoing = ongoing_on(11, 6);
         assert_ne!(
-            maintenance_state(&dated, jst(11, 6, 16, 0)),
+            state(&dated, jst(11, 6, 16, 0)),
             MaintenanceState::ReportedOngoing
         );
         assert_ne!(text(&dated, jst(11, 6, 16, 0)).1, Tone::Active);
@@ -3093,7 +3587,7 @@ mod tests {
         );
         started.ongoing = ongoing_at(11, 6, 15, 0);
         assert_eq!(
-            maintenance_state(&started, jst(11, 6, 16, 0)),
+            state(&started, jst(11, 6, 16, 0)),
             MaintenanceState::Upcoming
         );
 

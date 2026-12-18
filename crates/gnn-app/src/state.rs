@@ -478,24 +478,29 @@ impl AppState {
 
     /// 予定の状態が変わる次の時刻 (開始・終了など) か日付の変わり目を待ち、来たら予定の表を読み直す。
     /// 待った時間より大きく時刻が進んでいたら (スリープから戻った)、そのときも読み直す。
+    ///
+    /// 日付の変わり目 (端末の地域時刻の 0 時) も、状態が変わる時刻として待つ。完了の報告のないメンテナンスの
+    /// 印は日付が変わったら外すので ([`agenda::Moment`])、0 時ちょうどに読み直す (待つ間隔の上限ごとに日付を
+    /// 確かめるのは、地域時刻の設定が変わったときなどの備えとして残す)。
     fn spawn_clock(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let started = Utc::now();
-            let Ok(next) = this.update(cx, |this, _| this.agenda.next_boundary(started)) else {
+            let Ok(boundary) = this.update(cx, |this, _| this.agenda.next_boundary(started)) else {
                 return;
             };
+            let next = next_clock_tick(boundary, Self::days(started).today.end);
             let mut last = started;
             loop {
                 let now = Utc::now();
-                let wait = match next {
-                    Some(next) if next <= now => CLOCK_MIN_WAIT,
-                    Some(next) => (next - now).to_std().unwrap_or(CLOCK_MAX_WAIT),
-                    None => CLOCK_MAX_WAIT,
+                let wait = if next <= now {
+                    CLOCK_MIN_WAIT
+                } else {
+                    (next - now).to_std().unwrap_or(CLOCK_MAX_WAIT)
                 }
                 .clamp(CLOCK_MIN_WAIT, CLOCK_MAX_WAIT);
                 cx.background_executor().timer(wait).await;
                 let now = Utc::now();
-                let crossed = next.is_some_and(|next| next <= now);
+                let crossed = next <= now;
                 let new_day = local_date(now) != local_date(last);
                 let resumed =
                     now - last > Duration::from_std(wait).unwrap_or_default() + RESUME_SLACK;
@@ -823,4 +828,28 @@ impl AppState {
 /// 表示の地域時刻の暦日。
 fn local_date(at: DateTime<Utc>) -> NaiveDate {
     at.with_timezone(&Local).date_naive()
+}
+
+/// 予定の表を次に読み直す時刻。予定の状態が変わる次の時刻 (`boundary`) と、日付の変わり目 (`midnight`。
+/// 今日の終わり) の早いほう。
+fn next_clock_tick(boundary: Option<DateTime<Utc>>, midnight: DateTime<Utc>) -> DateTime<Utc> {
+    boundary.map_or(midnight, |boundary| boundary.min(midnight))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone as _;
+
+    #[test]
+    fn clock_waits_for_midnight_unless_a_boundary_comes_first() {
+        let at = |hour, minute| Utc.with_ymd_and_hms(2026, 12, 17, hour, minute, 0).unwrap();
+        // 日本時間の 12/18 0:00。
+        let midnight = at(15, 0);
+        // 状態が変わる時刻がなくても、日付の変わり目で読み直す (完了の報告のないメンテナンスの印を外す)。
+        assert_eq!(next_clock_tick(None, midnight), midnight);
+        assert_eq!(next_clock_tick(Some(at(10, 30)), midnight), at(10, 30));
+        // 日付の変わり目より後の区切り (終了予定の 12 時間後など) は、0 時に読み直してから待ち直す。
+        assert_eq!(next_clock_tick(Some(at(20, 0)), midnight), midnight);
+    }
 }
