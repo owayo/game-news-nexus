@@ -25,7 +25,8 @@ use chrono_tz::Tz;
 use futures::StreamExt as _;
 use gnn_core::agenda::{self, AgendaDetail, AgendaItem, Resolution, SourceSchedule};
 use gnn_core::catalog::{
-    CATALOG_READER_VERSION, CATALOG_URL, Catalog, ResolvedSource, hidden_adult_sources, resolve,
+    Adopted, CATALOG_READER_VERSION, CATALOG_URL, Catalog, ResolvedSource, hidden_adult_sources,
+    resolve,
 };
 use gnn_core::config::{CachedFile, CatalogCache, LocalSourceFile};
 use gnn_core::image_ref;
@@ -444,6 +445,22 @@ fn inherit_editions(store: &mut Store, catalog: &Catalog) -> bool {
     moved_any
 }
 
+/// 購読に足したカタログのソースをログに残す (on にしたものと、設定に従って off のまま足したもの)。
+fn log_adopted(adopted: &Adopted) {
+    if !adopted.enabled.is_empty() {
+        tracing::info!(
+            "カタログに加わったソースを on にしました: {}",
+            adopted.enabled.join(", ")
+        );
+    }
+    if !adopted.held.is_empty() {
+        tracing::info!(
+            "カタログに加わったソースを off のまま足しました (新しいゲームを自動で追加する設定がオフ。ソース画面で on にできます): {}",
+            adopted.held.join(", ")
+        );
+    }
+}
+
 /// 取得の結果などを知らせる移行の結果。起動のあとで画面に出す。
 #[derive(Debug, Clone, Default)]
 pub struct StartupNotes {
@@ -498,12 +515,7 @@ impl Services {
             migrated: setup.migrated,
         };
         let subscriptions = setup.subscriptions;
-        if !setup.adopted.is_empty() {
-            tracing::info!(
-                "カタログに加わったソースを on にしました: {}",
-                setup.adopted.join(", ")
-            );
-        }
+        log_adopted(&setup.adopted);
         let local = config.load_local_sources()?;
         for file in &local {
             if let Err(err) = &file.source {
@@ -993,12 +1005,7 @@ impl Services {
             );
             shared.local = self.0.config.load_local_sources()?;
         }
-        if !setup.adopted.is_empty() {
-            tracing::info!(
-                "カタログに加わったソースを on にしました: {}",
-                setup.adopted.join(", ")
-            );
-        }
+        log_adopted(&setup.adopted);
         shared.subscriptions = setup.subscriptions;
         shared.catalog = Arc::new(catalog);
         shared.catalog_etag = download.etag;
@@ -3350,6 +3357,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn games_added_to_the_catalog_later_stay_off_unless_auto_add_is_on() {
+        let (_dir, services, _events) = start_services();
+        let enabled = |id: &str| {
+            services
+                .sources()
+                .iter()
+                .find(|source| source.id() == id)
+                .unwrap_or_else(|| panic!("{id} がソースにありません"))
+                .enabled
+        };
+        // 既定のグループに `ids` のゲームが加わったカタログ。
+        let catalog_with = |ids: &[&str]| {
+            let mut download = sample_download();
+            for id in ids {
+                let text = download.files[1]
+                    .1
+                    .replace("id: sample_game", &format!("id: {id}"));
+                download
+                    .files
+                    .push((format!("sources/games/{id}.yaml"), text));
+            }
+            download
+        };
+        // 初めての取り込みでは、既定のグループのゲームを on にする。
+        assert!(enabled("sample_game"));
+        assert!(!services.settings().auto_add_new_games);
+
+        // あとから加わったゲームは、既定では off のまま足す (ソース画面には出る)。使っているゲームは変えない。
+        services
+            .apply_catalog(catalog_with(&["later"]), &services.catalog(), Utc::now())
+            .unwrap();
+        assert!(!enabled("later"));
+        assert!(enabled("sample_game"));
+
+        // 「新しいゲームを自動で追加する」を入れたあとに加わったゲームは on にする。入れる前に加わった
+        // ゲームは、もう見たゲームなので off のまま。
+        services
+            .save_settings(AppSettings {
+                auto_add_new_games: true,
+                ..services.settings()
+            })
+            .unwrap();
+        services
+            .apply_catalog(
+                catalog_with(&["later", "latest"]),
+                &services.catalog(),
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(enabled("latest"));
+        assert!(!enabled("later"));
+        services.shutdown(SHUTDOWN_TIMEOUT);
+    }
+
     /// 通信しないサービス。カタログの取得は通信せずに失敗させる。
     fn offline_services() -> (tempfile::TempDir, Services, flume::Receiver<ServiceEvent>) {
         let dir = tempfile::tempdir().unwrap();
@@ -4187,6 +4249,7 @@ mod tests {
                     ..gnn_core::Subscription::new("mine")
                 },
             ],
+            ..Subscriptions::default()
         };
         let resolved = resolve(&catalog, &subscriptions, &[local], false);
         let catalog_source = resolved.iter().find(|source| source.id() == id).unwrap();

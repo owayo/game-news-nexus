@@ -70,7 +70,7 @@ DMG を開き、`Game News Nexus` を `Applications` へドラッグしてから
 3. 「今日の予定」で、今日・明日のメンテナンスやイベントの始まりと終わりをまとめて確かめます。
 4. 設定画面で取得間隔・通知・自動起動を調整します。ウィンドウを閉じたあとの動作も設定できます。
 
-取得定義は別リポジトリの [game-news-nexus-config](https://github.com/owayo/game-news-nexus-config) から、起動時と 1 日 1 回取り込みます。初回はインターネット接続が必要です。最初の取り込みで DMM GAMES と HoYoverse のグループのゲームが on になります (DMM GAMES は一般版。FANZA 版は設定の「成人向けのソースを使う」で切り替えます)。FGO やウマ娘など、ほかのゲームとゲームメディアはソース画面で選べます。off にしたゲームは、定義が更新されても off のままです。
+取得定義は別リポジトリの [game-news-nexus-config](https://github.com/owayo/game-news-nexus-config) から、起動時と 1 日 1 回取り込みます。初回はインターネット接続が必要です。最初の取り込みで DMM GAMES と HoYoverse のグループのゲームが on になります (DMM GAMES は一般版。FANZA 版は設定の「成人向けのソースを使う」で切り替えます)。FGO やウマ娘など、ほかのゲームとゲームメディアはソース画面で選べます。off にしたゲームは、定義が更新されても off のままです。あとからカタログに加わったゲームは自動では追加せず、ソース画面の「未使用」から on にします (設定の「新しいゲームを自動で追加する」を入れると、自動で追加します)。
 
 追加してほしいゲームがあれば、公式のお知らせの取得定義 (YAML) を [game-news-nexus-config](https://github.com/owayo/game-news-nexus-config) にプルリクエストで送ってください。
 

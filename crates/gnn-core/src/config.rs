@@ -27,7 +27,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agenda::{Day, ScheduleFilter};
-use crate::catalog::Catalog;
+use crate::catalog::{Adopted, Adoption, Catalog};
 use crate::source::{Channel, MIN_INTERVAL_MINUTES, SourceConfig};
 use crate::source_v1;
 use crate::subscription::{Subscription, Subscriptions};
@@ -229,6 +229,14 @@ pub struct AppSettings {
     pub retention_days: u32,
     /// 起動したらすぐ取得する。
     pub fetch_on_startup: bool,
+    /// カタログにあとから加わったゲームを自動で追加する (既定で on のグループに加わったゲームを、初めて
+    /// 取り込んだときに on にする)。既定は切ってあり、加わったゲームは off のまま購読に足す (ソース画面で
+    /// on にするまで、表示も取得もしない)。初めてカタログを取り込むとき (使い始め) は、この設定によらず
+    /// 既定のグループを on にする ([`ConfigStore::initialize_subscriptions`])。
+    ///
+    /// 切っているあいだは設定ファイルに書かない (この項目を知らない前の版のアプリでも読めるままにする)。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_add_new_games: bool,
     /// 起動時にウィンドウを出さず、トレイに入れる。
     pub start_in_tray: bool,
     /// ウィンドウを閉じてもトレイに残り、定期取得を続ける。
@@ -262,6 +270,7 @@ impl Default for AppSettings {
             max_age_days: 60,
             retention_days: 365,
             fetch_on_startup: true,
+            auto_add_new_games: false,
             start_in_tray: false,
             close_to_tray: true,
             notify_new_entries: true,
@@ -433,7 +442,8 @@ impl Drop for SubscriptionLock {
 pub struct SubscriptionSetup {
     pub subscriptions: Subscriptions,
     pub migrated: Option<LegacyMigration>,
-    pub adopted: Vec<String>,
+    /// 購読に足したカタログのソース (on にしたものと、設定に従って off のまま足したもの)。
+    pub adopted: Adopted,
 }
 
 impl ConfigStore {
@@ -521,6 +531,17 @@ impl ConfigStore {
     }
 
     /// 購読がなければ移行または初期化し、新しいカタログ項目を補う。読み取りから保存まで同じロックで守る。
+    ///
+    /// カタログのソースの足し方:
+    /// - 初めてカタログを取り込むとき (使い始め) は、`default: true` のグループのソースを on にする。
+    ///   済ませたことは購読の `catalog_initialized` に残す。ソースがない (まだ取り込めていない・どれも
+    ///   このアプリでは使えない) カタログでは済ませたことにしない。印を書くのは、このアプリが作った購読と
+    ///   書式 1 から移した購読だけ (印のない前の版の購読は、空でなければ済ませたものとして扱い、印は足さない)。
+    /// - そのあとカタログに加わったソースは、off のまま足す (既定)。設定の `auto_add_new_games` を
+    ///   入れていれば、`default: true` のグループのソースを on にする。
+    /// - グループ (`groups.yaml`) を読めていないあいだは、既定で on にするソースを決められないので、
+    ///   on にするかを決める足し方はしない (次に取り込んだときに足す。足していないソースは off)。
+    /// - 書式 1 から移した購読は、もう使うソースを選んでいるので、取り込みを済ませたものとして扱う。
     pub fn initialize_subscriptions(
         &self,
         catalog: &Catalog,
@@ -529,14 +550,14 @@ impl ConfigStore {
         let _lock = self.lock_subscriptions()?;
         let mut migrated = None;
         let mut created = false;
-        let mut subscriptions = match load_toml(&self.paths.subscriptions_file())? {
+        let mut subscriptions: Subscriptions = match load_toml(&self.paths.subscriptions_file())? {
             Some(subscriptions) => subscriptions,
             // 旧形式と配信カタログを照合してから、購読と手元の定義に分ける。
             None if catalog.is_empty() && self.paths.legacy_sources_file().exists() => {
                 return Ok(SubscriptionSetup {
                     subscriptions: Subscriptions::default(),
                     migrated: None,
-                    adopted: Vec::new(),
+                    adopted: Adopted::default(),
                 });
             }
             None => {
@@ -545,14 +566,35 @@ impl ConfigStore {
                     Some(subscriptions) => subscriptions,
                     None => {
                         created = true;
-                        catalog.default_subscriptions()
+                        Subscriptions {
+                            catalog_initialized: Some(false),
+                            ..Subscriptions::default()
+                        }
                     }
                 }
             }
         };
-        let before = subscriptions.items.len();
-        let adopted = catalog.adopt_new_entries(&mut subscriptions);
-        if created || subscriptions.items.len() != before {
+        let before = subscriptions.clone();
+        let initialized = migrated.is_some() || subscriptions.catalog_adopted();
+        let adoption = if initialized && !settings.auto_add_new_games {
+            Some(Adoption::KeepOff)
+        } else {
+            catalog.has_groups().then_some(Adoption::GroupDefaults)
+        };
+        let adopted = match adoption {
+            Some(adoption) => catalog.adopt_new_entries(&mut subscriptions, adoption),
+            None => Adopted::default(),
+        };
+        subscriptions.catalog_initialized = match before.catalog_initialized {
+            // 印のない前の版の購読には、印を足さない (足すと、前の版のアプリがこの購読を読めなくなる)。
+            // 取り込めば購読が空でなくなり、印がなくても取り込み済みと決まる
+            // ([`Subscriptions::catalog_adopted`])。
+            None if migrated.is_none() => None,
+            _ => Some(
+                initialized || (adoption == Some(Adoption::GroupDefaults) && !catalog.is_empty()),
+            ),
+        };
+        if created || subscriptions != before {
             self.write_subscriptions(&subscriptions)?;
         }
         Ok(SubscriptionSetup {
@@ -1163,6 +1205,295 @@ mod tests {
         );
     }
 
+    const TWO_GROUPS: &str = "groups:\n  - id: games\n    name: Games\n    default: true\n  - id: media\n    name: Media\n";
+
+    /// カタログのソースのファイル (パスと中身)。
+    fn source_file(group: &str, id: &str) -> (String, String) {
+        (
+            format!("sources/{group}/{id}.yaml"),
+            format!(
+                "schema: 2\nmin_app_version: '26.11.6'\nid: {id}\nname: {id}\nicon: 'https://example.com/icon.png'\nlists:\n  - kind: feed\n    request:\n      url: 'https://example.com/feed.xml'\n"
+            ),
+        )
+    }
+
+    /// `games` (既定で on) と `media` (既定で off) のグループを持つカタログ。`sources` は (グループ, ID)。
+    fn catalog_of(sources: &[(&str, &str)]) -> Catalog {
+        let mut files = vec![("groups.yaml".to_string(), TWO_GROUPS.to_string())];
+        files.extend(sources.iter().map(|(group, id)| source_file(group, id)));
+        Catalog::from_files(files, None)
+    }
+
+    /// 購読の ID と on/off (足した順)。
+    fn states(subscriptions: &Subscriptions) -> Vec<(&str, bool)> {
+        subscriptions
+            .items
+            .iter()
+            .map(|item| (item.id.as_str(), item.enabled))
+            .collect()
+    }
+
+    fn adopted(enabled: &[&str], held: &[&str]) -> Adopted {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        Adopted {
+            enabled: ids(enabled),
+            held: ids(held),
+        }
+    }
+
+    #[test]
+    fn auto_add_setting_is_written_only_when_on() {
+        let (_dir, store) = store();
+        // 既定 (自動で追加しない) は設定ファイルに書かない。前の版のアプリも読める設定のままにする。
+        store.save_settings(&AppSettings::default()).unwrap();
+        let text = fs::read_to_string(store.paths().settings_file()).unwrap();
+        assert!(!text.contains("auto_add_new_games"), "{text}");
+        assert!(!store.load_settings().unwrap().auto_add_new_games);
+        // 入れたら書き、読み直しても入っている。
+        let auto = AppSettings {
+            auto_add_new_games: true,
+            ..AppSettings::default()
+        };
+        store.save_settings(&auto).unwrap();
+        let text = fs::read_to_string(store.paths().settings_file()).unwrap();
+        assert!(text.contains("auto_add_new_games = true\n"), "{text}");
+        assert_eq!(store.load_settings().unwrap(), auto);
+    }
+
+    #[test]
+    fn games_added_after_the_first_import_stay_off_by_default() {
+        let (_dir, store) = store();
+        let settings = AppSettings::default();
+        assert!(!settings.auto_add_new_games);
+        // 初めての起動: カタログの控えがまだない。空の購読を書くが、初めての取り込みはまだ済んでいない。
+        let setup = store
+            .initialize_subscriptions(&Catalog::default(), &settings)
+            .unwrap();
+        assert!(setup.subscriptions.items.is_empty());
+        assert_eq!(setup.subscriptions.catalog_initialized, Some(false));
+        assert_eq!(
+            store.load_subscriptions().unwrap(),
+            Some(setup.subscriptions)
+        );
+
+        // 初めての取り込み: 設定によらず、既定のグループのソースを on にする。
+        let first = catalog_of(&[("games", "alpha"), ("media", "feed")]);
+        let setup = store.initialize_subscriptions(&first, &settings).unwrap();
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![("alpha", true), ("feed", false)]
+        );
+        assert_eq!(setup.adopted, adopted(&["alpha"], &[]));
+        assert_eq!(setup.subscriptions.catalog_initialized, Some(true));
+
+        // あとから加わったゲームは、既定のグループのものでも off のまま足す。
+        let second = catalog_of(&[
+            ("games", "alpha"),
+            ("games", "beta"),
+            ("media", "feed"),
+            ("media", "news"),
+        ]);
+        let setup = store.initialize_subscriptions(&second, &settings).unwrap();
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![
+                ("alpha", true),
+                ("feed", false),
+                ("beta", false),
+                ("news", false)
+            ]
+        );
+        assert_eq!(setup.adopted, adopted(&[], &["beta"]));
+        assert_eq!(
+            store.load_subscriptions().unwrap(),
+            Some(setup.subscriptions)
+        );
+
+        // 見たゲームなので、もう 1 度取り込んでも、自動で追加する設定を入れても、on にしない。
+        let auto = AppSettings {
+            auto_add_new_games: true,
+            ..AppSettings::default()
+        };
+        let setup = store.initialize_subscriptions(&second, &auto).unwrap();
+        assert!(setup.adopted.is_empty());
+        assert!(!setup.subscriptions.get("beta").unwrap().enabled);
+        // 設定を入れたあとに加わったゲームは、既定のグループのものだけ on にする。
+        let third = catalog_of(&[
+            ("games", "alpha"),
+            ("games", "beta"),
+            ("games", "gamma"),
+            ("media", "blog"),
+            ("media", "feed"),
+            ("media", "news"),
+        ]);
+        let setup = store.initialize_subscriptions(&third, &auto).unwrap();
+        assert_eq!(setup.adopted, adopted(&["gamma"], &[]));
+        assert!(setup.subscriptions.get("gamma").unwrap().enabled);
+        assert!(!setup.subscriptions.get("blog").unwrap().enabled);
+        assert!(!setup.subscriptions.get("beta").unwrap().enabled);
+    }
+
+    #[test]
+    fn first_import_keeps_choices_made_before_it() {
+        // 初めて取り込む前に足した購読 (カタログと同じ ID を off にした) があっても、初めての取り込みは
+        // 既定のグループを on にする。先に決めた on/off は変えない。
+        let (_dir, store) = store();
+        let settings = AppSettings::default();
+        store
+            .initialize_subscriptions(&Catalog::default(), &settings)
+            .unwrap();
+        store
+            .update_subscriptions(|subscriptions| subscriptions.set_enabled("alpha", false))
+            .unwrap();
+        let catalog = catalog_of(&[("games", "alpha"), ("games", "beta")]);
+        let setup = store.initialize_subscriptions(&catalog, &settings).unwrap();
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![("alpha", false), ("beta", true)]
+        );
+        assert_eq!(setup.adopted, adopted(&["beta"], &[]));
+        assert_eq!(setup.subscriptions.catalog_initialized, Some(true));
+
+        // 取り込みを済ませたあとは、ID がすべて入れ替わっても初めての取り込みには戻らない。
+        let replaced = catalog_of(&[("games", "omega")]);
+        let setup = store
+            .initialize_subscriptions(&replaced, &settings)
+            .unwrap();
+        assert_eq!(setup.adopted, adopted(&[], &["omega"]));
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![("alpha", false), ("beta", true), ("omega", false)]
+        );
+    }
+
+    #[test]
+    fn subscriptions_of_earlier_versions_count_as_initialized_unless_empty() {
+        let settings = AppSettings::default();
+        let catalog = catalog_of(&[("games", "alpha"), ("games", "beta")]);
+        // 前の版の購読 (印がない)。空でなければ取り込みを済ませたとみなし、加わったゲームを off のまま足す。
+        let (_dir, store) = store();
+        let path = store.paths().subscriptions_file();
+        let old = "[[subscription]]\nid = \"alpha\"\nenabled = true\n";
+        fs::write(&path, old).unwrap();
+        let known = catalog_of(&[("games", "alpha")]);
+        let setup = store.initialize_subscriptions(&known, &settings).unwrap();
+        assert!(setup.adopted.is_empty());
+        // 前の版のアプリが読めなくならないよう、印は足さない。足すものがなければ書き直しもしない。
+        assert_eq!(setup.subscriptions.catalog_initialized, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        let setup = store.initialize_subscriptions(&catalog, &settings).unwrap();
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![("alpha", true), ("beta", false)]
+        );
+        assert_eq!(setup.adopted, adopted(&[], &["beta"]));
+        // ゲームを足して書き直すときも、印は足さない。
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("catalog_initialized")
+        );
+
+        // 空の購読 (前の版が、カタログを取り込む前に書いたもの) は、まだ取り込んでいない。取り込んだあとは
+        // 空でないので、印がなくても取り込み済みと決まる。
+        let (_dir, store) = self::store();
+        fs::write(store.paths().subscriptions_file(), "# 購読\n").unwrap();
+        let setup = store.initialize_subscriptions(&known, &settings).unwrap();
+        assert_eq!(states(&setup.subscriptions), vec![("alpha", true)]);
+        assert_eq!(setup.subscriptions.catalog_initialized, None);
+        let setup = store.initialize_subscriptions(&catalog, &settings).unwrap();
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![("alpha", true), ("beta", false)]
+        );
+        assert_eq!(setup.adopted, adopted(&[], &["beta"]));
+    }
+
+    #[test]
+    fn first_import_waits_for_a_usable_catalog() {
+        let (_dir, store) = store();
+        let settings = AppSettings::default();
+        // グループを読めていないカタログ (groups.yaml がない)。既定で on にするソースを決められないので
+        // 足さず、初めての取り込みも済ませたことにしない。
+        let no_groups = Catalog::from_files([source_file("games", "alpha")], None);
+        assert!(!no_groups.has_groups() && !no_groups.is_empty());
+        let setup = store
+            .initialize_subscriptions(&no_groups, &settings)
+            .unwrap();
+        assert!(setup.subscriptions.items.is_empty());
+        assert_eq!(setup.subscriptions.catalog_initialized, Some(false));
+        // どのソースもこのアプリでは使えない (より新しいアプリが要る) カタログでも、済ませたことにしない。
+        let (path, text) = source_file("games", "alpha");
+        let too_new = Catalog::from_files(
+            [
+                ("groups.yaml".to_string(), TWO_GROUPS.to_string()),
+                (path, text.replace("'26.11.6'", "'99.1.1'")),
+            ],
+            None,
+        );
+        assert!(too_new.has_groups() && too_new.is_empty());
+        let setup = store.initialize_subscriptions(&too_new, &settings).unwrap();
+        assert!(setup.subscriptions.items.is_empty());
+        assert_eq!(setup.subscriptions.catalog_initialized, Some(false));
+
+        // 使えるカタログを取り込めたら、既定のグループを on にする。
+        let setup = store
+            .initialize_subscriptions(&catalog_of(&[("games", "alpha")]), &settings)
+            .unwrap();
+        assert_eq!(states(&setup.subscriptions), vec![("alpha", true)]);
+        assert_eq!(setup.subscriptions.catalog_initialized, Some(true));
+
+        // 済ませたあとは、グループを読めないカタログでも、加わったゲームを off のまま足せる
+        // (どれも off なので、既定を決めなくてよい)。
+        let more = Catalog::from_files(
+            [source_file("games", "alpha"), source_file("games", "beta")],
+            None,
+        );
+        let setup = store.initialize_subscriptions(&more, &settings).unwrap();
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![("alpha", true), ("beta", false)]
+        );
+        // 自動で追加する設定を入れているときは、グループを読めるまで足さない (読めたら既定のグループを
+        // on にする)。
+        let auto = AppSettings {
+            auto_add_new_games: true,
+            ..AppSettings::default()
+        };
+        let sources = [("games", "alpha"), ("games", "beta"), ("games", "gamma")];
+        let unsorted = Catalog::from_files(sources.map(|(group, id)| source_file(group, id)), None);
+        let setup = store.initialize_subscriptions(&unsorted, &auto).unwrap();
+        assert!(setup.subscriptions.get("gamma").is_none());
+        let setup = store
+            .initialize_subscriptions(&catalog_of(&sources), &auto)
+            .unwrap();
+        assert_eq!(setup.adopted, adopted(&["gamma"], &[]));
+    }
+
+    #[test]
+    fn migrated_subscriptions_count_as_initialized() {
+        // 書式 1 から移した購読は、もう使うソースを選んでいる。移したあとに足すカタログのソースは、
+        // あとから加わったゲームと同じに扱う。
+        let legacy = "[[source]]\nid = \"alpha\"\nname = \"alpha\"\n[source.request]\nurl = \"https://example.com/feed.xml\"\n[source.list]\nkind = \"feed\"\n";
+        let catalog = catalog_of(&[("games", "alpha"), ("games", "beta")]);
+        let (_dir, store) = store();
+        fs::write(store.paths().legacy_sources_file(), legacy).unwrap();
+        let setup = store
+            .initialize_subscriptions(&catalog, &AppSettings::default())
+            .unwrap();
+        assert!(setup.migrated.is_some());
+        assert_eq!(
+            states(&setup.subscriptions),
+            vec![("alpha", true), ("beta", false)]
+        );
+        assert_eq!(setup.adopted, adopted(&[], &["beta"]));
+        assert_eq!(setup.subscriptions.catalog_initialized, Some(true));
+        assert_eq!(
+            store.load_subscriptions().unwrap(),
+            Some(setup.subscriptions)
+        );
+    }
+
     #[test]
     fn invalid_subscriptions_are_not_reinitialized() {
         let (_dir, store) = store();
@@ -1282,6 +1613,7 @@ mod tests {
                     items: (0..count)
                         .map(|index| Subscription::new(format!("source_{index}")))
                         .collect(),
+                    ..Subscriptions::default()
                 };
                 store.save_subscriptions(&subscriptions).unwrap();
                 let mut samples = [Vec::new(), Vec::new()];

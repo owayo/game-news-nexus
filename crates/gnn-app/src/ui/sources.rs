@@ -1,6 +1,6 @@
 //! ソース。お知らせを取得するゲームを選び、手元の定義を作って直す。
 //!
-//! 左にゲームの一覧 (表示名の A–Z 順。「すべて／利用中／要確認」で絞る)、右に選んだ
+//! 左にゲームの一覧 (表示名の A–Z 順。「すべて／利用中／未使用／要確認」で絞る)、右に選んだ
 //! ソースを出す。カタログのソースは「概要」(取得の状況・記事の数・アイコン) を主にし、取得の定義 (YAML) は
 //! 「取得の定義」のタブで読むだけにする。直すときは「自分用に編集」で手元の定義 (上書き) にする。新しい
 //! ゲームはカタログへの PR で足してもらう。編集中の変更を保存せずにほかのソースへ移るときは確かめる。
@@ -60,25 +60,29 @@ enum Selection {
 enum ListFilter {
     All,
     Enabled,
+    /// off のソース。カタログにあとから加わったゲームは、既定では off のまま足すので、ここから選ぶ。
+    Disabled,
     /// 取得に失敗した・一部失敗した on のソースと、読めない手元の定義。
     Attention,
 }
 
 impl ListFilter {
-    const LABELS: [&'static str; 3] = ["すべて", "利用中", "要確認"];
+    const LABELS: [&'static str; 4] = ["すべて", "利用中", "未使用", "要確認"];
 
     fn index(self) -> usize {
         match self {
             ListFilter::All => 0,
             ListFilter::Enabled => 1,
-            ListFilter::Attention => 2,
+            ListFilter::Disabled => 2,
+            ListFilter::Attention => 3,
         }
     }
 
     fn from_index(index: usize) -> Self {
         match index {
             1 => ListFilter::Enabled,
-            2 => ListFilter::Attention,
+            2 => ListFilter::Disabled,
+            3 => ListFilter::Attention,
             _ => ListFilter::All,
         }
     }
@@ -404,6 +408,7 @@ impl SourcesPage {
         match self.filter {
             ListFilter::All => true,
             ListFilter::Enabled => source.enabled,
+            ListFilter::Disabled => !source.enabled,
             ListFilter::Attention => {
                 source.enabled
                     && self
@@ -660,7 +665,7 @@ impl SourcesPage {
             .local_files()
             .iter()
             .filter(|file| {
-                self.filter != ListFilter::Enabled
+                matches!(self.filter, ListFilter::All | ListFilter::Attention)
                     && file.source.is_err()
                     && self.matches(&[&file.id, "手元"])
             })
@@ -727,6 +732,10 @@ impl SourcesPage {
                 ListFilter::Enabled => (
                     "使っているゲームはありません",
                     "「すべて」でゲームを on にすると、お知らせを取得します。",
+                ),
+                ListFilter::Disabled => (
+                    "使っていないゲームはありません",
+                    "off のゲームがあると、ここに出ます。カタログに新しく加わったゲームも、ここから on にできます。",
                 ),
                 ListFilter::All => ("一致するゲームがありません", "検索語を変えてみてください。"),
             };
@@ -1435,9 +1444,15 @@ mod tests {
 
     #[test]
     fn list_filters_round_trip_through_the_tabs() {
-        for filter in [ListFilter::All, ListFilter::Enabled, ListFilter::Attention] {
+        for filter in [
+            ListFilter::All,
+            ListFilter::Enabled,
+            ListFilter::Disabled,
+            ListFilter::Attention,
+        ] {
             assert_eq!(ListFilter::from_index(filter.index()), filter);
         }
+        assert_eq!(ListFilter::LABELS[ListFilter::Disabled.index()], "未使用");
         assert_eq!(ListFilter::LABELS[ListFilter::Attention.index()], "要確認");
     }
 }

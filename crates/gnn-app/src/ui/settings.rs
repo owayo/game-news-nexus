@@ -112,6 +112,25 @@ impl NumberField {
     }
 }
 
+/// カタログにあとから加わったゲームを自動で追加する設定 (`auto_add_new_games`) の名前。既定はオフ。
+const AUTO_ADD_LABEL: &str = "新しいゲームを自動で追加する";
+
+/// 「新しいゲームを自動で追加する」の説明。`default_groups` は、既定で on のグループの表示名
+/// (自動で追加するのは、そのグループに加わったゲームだけ)。
+fn auto_add_description(default_groups: &[&str]) -> String {
+    let target = if default_groups.is_empty() {
+        "カタログに新しく加わったゲーム".to_string()
+    } else {
+        format!(
+            "カタログの {} に新しく加わったゲーム",
+            default_groups.join("・")
+        )
+    };
+    format!(
+        "オンにすると、{target}を自動で表示・取得します。オフのあいだに加わったゲームは追加されないので (あとでオンにしても同じです)、「ソース」の「未使用」から on にしてください。"
+    )
+}
+
 /// 成人向けの版を入れる確認で、何を出すようになるかの説明。
 const ADULT_CONSENT_TEXT: &str = "FANZA GAMES の成人向けの版のお知らせを取得して表示します。お知らせの文章や画像には、性的な表現が含まれることがあります。";
 
@@ -398,6 +417,14 @@ impl SettingsPage {
         let app = self.app.read(cx);
         let status = app.catalog_status().clone();
         let catalog = app.catalog().clone();
+        let auto_add = app.settings().auto_add_new_games;
+        // 自動で追加するのは、既定で on のグループに加わったゲームだけ。
+        let default_groups: Vec<&str> = catalog
+            .groups()
+            .iter()
+            .filter(|group| group.default)
+            .map(|group| group.name.as_str())
+            .collect();
         let now = chrono::Utc::now();
         let mut facts = vec![format!("ソース {} 件", catalog.entries().len())];
         match status.checked_at {
@@ -447,6 +474,16 @@ impl SettingsPage {
                         .clone()
                         .map(|error| format!("取り込めませんでした: {error}")),
                 )
+                .stacked(stacked),
+            )
+            .child(
+                SettingRow::new(
+                    AUTO_ADD_LABEL,
+                    self.switch("auto-add-new-games", auto_add, cx, |settings, value| {
+                        settings.auto_add_new_games = value
+                    }),
+                )
+                .description(auto_add_description(&default_groups))
                 .stacked(stacked),
             )
             .when(!problems.is_empty(), |this| {
@@ -1045,5 +1082,25 @@ mod tests {
         assert_eq!(settings.interval_minutes, 60);
         assert!(NumberField::Interval.write(&mut settings, 5000).is_ok());
         assert_eq!(settings.interval_minutes, 24 * 60);
+    }
+
+    #[test]
+    fn auto_add_setting_is_off_by_default_and_names_the_default_groups() {
+        // 既定では、カタログに加わったゲームを自動で追加しない。
+        assert!(!AppSettings::default().auto_add_new_games);
+        // 自動で追加するのは既定で on のグループだけなので、説明にグループの名前を出す。
+        let description = auto_add_description(&["DMM GAMES", "HoYoverse"]);
+        assert!(
+            description.starts_with(
+                "オンにすると、カタログの DMM GAMES・HoYoverse に新しく加わったゲームを自動で表示・取得します。"
+            ),
+            "{description}"
+        );
+        // グループが分からないとき (カタログをまだ取り込めていない) は、名前を出さない。
+        assert!(
+            auto_add_description(&[]).starts_with(
+                "オンにすると、カタログに新しく加わったゲームを自動で表示・取得します。"
+            )
+        );
     }
 }

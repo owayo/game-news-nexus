@@ -48,7 +48,8 @@ pub struct CatalogGroup {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// 初めて起動したときに、このグループのソースを on にする。
+    /// 初めてカタログを取り込んだときに、このグループのソースを on にする。あとからこのグループに
+    /// 加わったソースを on にするかは、利用者の設定による ([`Adoption`])。
     #[serde(default)]
     pub default: bool,
 }
@@ -59,6 +60,32 @@ pub struct CatalogGroup {
 pub struct GroupsFile {
     #[serde(default)]
     pub groups: Vec<CatalogGroup>,
+}
+
+/// まだ購読にないカタログのソースを、購読にどう足すか ([`Catalog::adopt_new_entries`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adoption {
+    /// `default: true` のグループのソースを on、ほかを off で足す。初めてカタログを取り込むときと、
+    /// 設定の「新しいゲームを自動で追加する」(`auto_add_new_games`) を入れているとき。
+    GroupDefaults,
+    /// どれも off で足す。利用者がソース画面で on にするまで、表示も取得もしない。初めての取り込みを
+    /// 済ませたあとの既定。
+    KeepOff,
+}
+
+/// 購読に足したカタログのソース ([`Catalog::adopt_new_entries`])。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Adopted {
+    /// on で足したソースの ID。
+    pub enabled: Vec<String>,
+    /// `default: true` のグループのソースだが、[`Adoption::KeepOff`] に従って off で足したソースの ID。
+    pub held: Vec<String>,
+}
+
+impl Adopted {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_empty() && self.held.is_empty()
+    }
 }
 
 /// カタログの 1 ソース。
@@ -498,27 +525,41 @@ impl Catalog {
             .map_or(id, |group| group.name.as_str())
     }
 
-    /// 初めて起動したときの購読。`default: true` のグループのソースを on にする。
+    /// 初めてカタログを取り込んだあとの購読。`default: true` のグループのソースを on にし、初めての
+    /// 取り込みを済ませた印を付ける。
     pub fn default_subscriptions(&self) -> Subscriptions {
-        let mut subscriptions = Subscriptions::default();
-        self.adopt_new_entries(&mut subscriptions);
+        let mut subscriptions = Subscriptions {
+            catalog_initialized: Some(true),
+            ..Subscriptions::default()
+        };
+        self.adopt_new_entries(&mut subscriptions, Adoption::GroupDefaults);
         subscriptions
     }
 
-    /// まだ購読にないカタログのソースを購読に足す。`default: true` のグループのソースは on、
-    /// ほかは off で足す。on にしたソースの ID を返す。
+    /// グループ (`groups.yaml`) を読めているか。読めていなければ、どのグループが既定で on かを
+    /// 決められない (ファイルがない・書式が誤っていて、前の版もない)。
+    pub fn has_groups(&self) -> bool {
+        self.groups_text.is_some()
+    }
+
+    /// まだ購読にないカタログのソースを購読に足す。足したソースは「見た」ことになり、on/off は
+    /// そのあと利用者が変えたまま残る (カタログが更新されても、もう 1 度足すことはない)。
     ///
-    /// 足したソースは「見た」ことになり、利用者が off にすればそのまま off で残る。
-    /// カタログに後から加わったゲーム (例: 既定のグループに入った新作) を、初めて見たときだけ
-    /// 既定どおりに on にするために使う。
-    pub fn adopt_new_entries(&self, subscriptions: &mut Subscriptions) -> Vec<String> {
+    /// - [`Adoption::GroupDefaults`]: `default: true` のグループのソースは on、ほかは off で足す。
+    /// - [`Adoption::KeepOff`]: どれも off で足す (`default: true` のグループのソースを、on にせずに
+    ///   足したことを [`Adopted::held`] で返す)。
+    pub fn adopt_new_entries(
+        &self,
+        subscriptions: &mut Subscriptions,
+        adoption: Adoption,
+    ) -> Adopted {
         let defaults: Vec<&str> = self
             .groups
             .iter()
             .filter(|group| group.default)
             .map(|group| group.id.as_str())
             .collect();
-        let mut enabled = Vec::new();
+        let mut adopted = Adopted::default();
         for entry in &self.entries {
             let id = &entry.source.id;
             // 一般向けの版の代わりに使う成人向けの版は、一般向けの版の購読を使うので足さない。
@@ -527,16 +568,19 @@ impl Catalog {
             }
             // 成人向けだけのゲームは、既定のグループでも off で足す (成人向けの版を使う同意で、
             // ほかのゲームまでまとめて取得し始めないように)。
-            let on = defaults.contains(&entry.group.as_str()) && !entry.source.adult;
+            let default_on = defaults.contains(&entry.group.as_str()) && !entry.source.adult;
+            let on = default_on && adoption == Adoption::GroupDefaults;
             subscriptions.items.push(Subscription {
                 enabled: on,
                 ..Subscription::new(id.clone())
             });
             if on {
-                enabled.push(id.clone());
+                adopted.enabled.push(id.clone());
+            } else if default_on {
+                adopted.held.push(id.clone());
             }
         }
-        enabled
+        adopted
     }
 
     /// 控えとして保存するファイル。前の版を使い続けているソースも含む。
@@ -1065,22 +1109,60 @@ lists:
             "26.11.6",
         );
         // 前から使っていた人: mist を off にしている。brand_new と feed は初めて見る。
-        let mut subscriptions = Subscriptions {
+        let known = Subscriptions {
             items: vec![Subscription {
                 enabled: false,
                 ..Subscription::new("mist")
             }],
+            ..Subscriptions::default()
         };
+        // 既定のグループのソースを on にする足し方。
+        let mut subscriptions = known.clone();
         assert_eq!(
-            catalog.adopt_new_entries(&mut subscriptions),
-            vec!["brand_new".to_string()]
+            catalog.adopt_new_entries(&mut subscriptions, Adoption::GroupDefaults),
+            Adopted {
+                enabled: vec!["brand_new".to_string()],
+                held: Vec::new(),
+            }
         );
         assert!(!subscriptions.get("mist").unwrap().enabled);
         assert!(subscriptions.get("brand_new").unwrap().enabled);
         assert!(!subscriptions.get("feed").unwrap().enabled);
         // 2 回目は何もしない。off にしたものは off のまま。
         subscriptions.set_enabled("brand_new", false);
-        assert!(catalog.adopt_new_entries(&mut subscriptions).is_empty());
+        for adoption in [Adoption::GroupDefaults, Adoption::KeepOff] {
+            assert!(
+                catalog
+                    .adopt_new_entries(&mut subscriptions, adoption)
+                    .is_empty()
+            );
+        }
+        assert!(!subscriptions.get("brand_new").unwrap().enabled);
+
+        // off のまま足す足し方。既定のグループのソースも on にせず、足したことだけを返す (既定で off の
+        // グループのソースは、もともと off で足すので数えない)。
+        let mut subscriptions = known;
+        assert_eq!(
+            catalog.adopt_new_entries(&mut subscriptions, Adoption::KeepOff),
+            Adopted {
+                enabled: Vec::new(),
+                held: vec!["brand_new".to_string()],
+            }
+        );
+        assert_eq!(
+            subscriptions
+                .items
+                .iter()
+                .map(|item| (item.id.as_str(), item.enabled))
+                .collect::<Vec<_>>(),
+            vec![("mist", false), ("brand_new", false), ("feed", false)]
+        );
+        // 見たソースなので、あとで足し方を変えても on にしない。
+        assert!(
+            catalog
+                .adopt_new_entries(&mut subscriptions, Adoption::GroupDefaults)
+                .is_empty()
+        );
         assert!(!subscriptions.get("brand_new").unwrap().enabled);
     }
 
@@ -1326,6 +1408,7 @@ lists:
                 },
                 Subscription::new("removed_upstream"),
             ],
+            ..Subscriptions::default()
         };
         let resolved = resolve(
             &catalog,
@@ -1409,6 +1492,19 @@ lists:
             adopted,
             vec![("mist", true), ("only_r18", false), ("plain", true)]
         );
+        // off のまま足す足し方でも、成人向けの版の扱いは同じ。成人向けだけのゲームは、もともと off で
+        // 足すので、on にせずに足したソース (`held`) には数えない。
+        let mut kept = Subscriptions::default();
+        assert_eq!(
+            catalog.adopt_new_entries(&mut kept, Adoption::KeepOff),
+            Adopted {
+                enabled: Vec::new(),
+                held: vec!["mist".to_string(), "plain".to_string()],
+            }
+        );
+        assert!(kept.items.iter().all(|item| !item.enabled));
+        assert!(kept.get("only_r18").is_some());
+        assert!(kept.get("mist_r18").is_none());
         subscriptions.set_enabled("only_r18", true);
         subscriptions.entry("mist").icon = Some("C:/icons/mist.png".into());
         subscriptions.set_enabled("plain", false);
