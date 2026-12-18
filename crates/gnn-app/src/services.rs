@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures::StreamExt as _;
 use gnn_core::agenda::{self, AgendaDetail, AgendaItem, Resolution, SourceSchedule};
@@ -298,6 +298,24 @@ struct Inner {
     recovery_wake: Notify,
     /// 先読みで取れなかった画像 (キャッシュの鍵ごと)。取れたら消す。
     image_failures: Mutex<HashMap<String, ImageFailure>>,
+    /// 同じアイコンを使うソースの同時取得や、失敗後の再取得を 1 日 1 回にまとめる。
+    icon_checks: Mutex<IconChecks>,
+}
+
+#[derive(Default)]
+struct IconChecks {
+    day: NaiveDate,
+    urls: HashSet<String>,
+}
+
+impl IconChecks {
+    fn reserve(&mut self, url: &str, today: NaiveDate) -> bool {
+        if self.day != today {
+            self.day = today;
+            self.urls.clear();
+        }
+        self.urls.insert(url.to_owned())
+    }
 }
 
 /// 先読み・確かめ直しで取れなかった画像。
@@ -584,6 +602,7 @@ impl Services {
                 recovery: Mutex::new(RecoveryQueue::default()),
                 recovery_wake: Notify::new(),
                 image_failures: Mutex::new(HashMap::new()),
+                icon_checks: Mutex::default(),
             })),
             notes,
         ))
@@ -1555,11 +1574,12 @@ impl Services {
 
         // 終わる途中なら、画像の先読みはしない (取得中のものも取り消す)。保存は済んでいるので、
         // 取得そのものは取り消さない。
-        let prefetched = self
-            .unless_stopped(self.prefetch_images(&source.id, &images, &output.drafts))
-            .await
-            .unwrap_or_default();
-        if !prefetched.available.is_empty() || !prefetched.changed.is_empty() {
+        if known.is_ok()
+            && let Some(prefetched) = self
+                .unless_stopped(self.prefetch_images(source, &images, &output.drafts))
+                .await
+            && (!prefetched.available.is_empty() || !prefetched.changed.is_empty())
+        {
             let _ = self.0.events.send(ServiceEvent::ImagesCached {
                 available: prefetched.available,
                 changed: prefetched.changed,
@@ -1604,7 +1624,7 @@ impl Services {
         })
     }
 
-    /// 本文の画像を先に取っておく。表示が速くなり、配信が消えても読める。
+    /// ゲームのアイコンを 1 日 1 回確かめ、本文の画像を先に取っておく。
     ///
     /// 取得の定義の `url_identity.images` に合う画像は、保存した本文と同じ参照の鍵でキャッシュに入れる
     /// (取得には今回の配信元の URL を使う)。参照なら、同じ画像を署名が変わるたびに取り直さない。
@@ -1614,11 +1634,13 @@ impl Services {
     /// 取れなかった画像は [`ImageFailure`] に残し、確かめ直しを待たせる。
     async fn prefetch_images(
         &self,
-        source_id: &str,
+        source: &SourceConfig,
         identity: &ImageIdentity,
         drafts: &[EntryDraft],
     ) -> PrefetchReport {
-        let images = self.0.images.clone();
+        let source_id = source.id.as_str();
+        let services = self.clone();
+        let icon = source.icon.clone();
         let targets = prefetch_targets(identity, drafts);
         let failures: HashMap<String, ImageFailure> = {
             let failures = self.0.image_failures.lock();
@@ -1633,13 +1655,17 @@ impl Services {
             .tasks
             .spawn_blocking_on(
                 move || {
-                    select_prefetch(
-                        &images,
-                        targets,
-                        SystemTime::now(),
-                        &failures,
-                        Instant::now(),
-                    )
+                    let now = SystemTime::now();
+                    let mut plan =
+                        select_prefetch(services.images(), targets, now, &failures, Instant::now());
+                    if let Some(icon) = icon {
+                        services.plan_icon(
+                            &mut plan,
+                            &icon,
+                            DateTime::<Local>::from(now).date_naive(),
+                        );
+                    }
+                    plan
                 },
                 self.0.runtime.handle(),
             )
@@ -1683,6 +1709,39 @@ impl Services {
             );
         }
         report
+    }
+
+    /// アイコンは本文の枚数・容量の上限とは別に、端末の日付が変わったら確かめる。
+    /// 画面の初回表示や手動の再取得で今日すでに取ったものは、再起動後もキャッシュの時刻で分かる。
+    fn plan_icon(&self, plan: &mut PrefetchPlan, icon: &str, today: NaiveDate) {
+        let icon = icon.trim();
+        if !(icon.starts_with("https://") || icon.starts_with("http://"))
+            || ImageCache::is_internal(icon)
+        {
+            return;
+        }
+        let url = ImageCache::normalize(icon);
+        // 本文にも同じ画像があるときは、アイコンとしてだけ取る。
+        plan.missing
+            .retain(|(key, _)| ImageCache::normalize(key) != url);
+        plan.stale
+            .retain(|(key, _)| ImageCache::normalize(key) != url);
+        if self
+            .0
+            .image_failures
+            .lock()
+            .get(&url)
+            .and_then(|failure| failure.not_before)
+            .is_some_and(|until| until > Instant::now())
+            || !self.0.icon_checks.lock().reserve(&url, today)
+        {
+            return;
+        }
+        match self.images().checked_at(&url) {
+            Some(at) if DateTime::<Local>::from(at).date_naive() == today => {}
+            Some(_) => plan.stale.insert(0, (url.clone(), url)),
+            None => plan.missing.insert(0, (url.clone(), url)),
+        }
     }
 
     /// 画像をまとめて取る (同時に [`IMAGE_PREFETCH_CONCURRENCY`] 枚まで)。
@@ -2844,6 +2903,103 @@ mod tests {
                     "https://other.example.com/x.png?v=2".to_string()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn checks_icons_once_per_local_day_even_without_new_articles() {
+        let (_dir, services, _events) = offline_services();
+        let url = "https://example.com/icon.png?v=1";
+        let target = (url.to_owned(), url.to_owned());
+        // 起動前や手動の再取得で確認済みなら、その日の自動取得では取り直さない。
+        services.images().write(url, b"old").unwrap();
+        let checked = services.images().checked_at(url).unwrap();
+        let today = DateTime::<Local>::from(checked).date_naive();
+        let tomorrow = today.succ_opt().unwrap();
+        let mut plan = PrefetchPlan::default();
+        services.plan_icon(&mut plan, url, today);
+        assert_eq!(plan, PrefetchPlan::default());
+
+        // 日付が変われば、本文の先読みが空でも確認する。
+        services.plan_icon(&mut plan, &format!(" {url}#large "), tomorrow);
+        assert_eq!(plan.stale, std::slice::from_ref(&target));
+        // ほかのソースが同じ画像を使っていても、通信中や失敗後に重ねて取りに行かない。
+        let mut second = PrefetchPlan::default();
+        services.plan_icon(&mut second, url, tomorrow);
+        assert_eq!(second, PrefetchPlan::default());
+        services.plan_icon(&mut second, url, tomorrow.succ_opt().unwrap());
+        assert_eq!(second.stale, [target]);
+    }
+
+    #[test]
+    fn prefetches_only_remote_icons_and_deduplicates_article_images() {
+        let (_dir, services, _events) = offline_services();
+        let today = Local::now().date_naive();
+        let mut plan = PrefetchPlan::default();
+        for icon in [
+            r"C:\icons\game.png",
+            "file:///icons/game.png",
+            "https://legacy-image.invalid/game.png",
+            "https://source-image.invalid/game/123",
+        ] {
+            services.plan_icon(&mut plan, icon, today);
+        }
+        assert_eq!(plan, PrefetchPlan::default());
+
+        let url = "https://example.com/icon.png";
+        let target = (url.to_owned(), url.to_owned());
+        plan.missing.push(target.clone());
+        services.plan_icon(&mut plan, url, today);
+        assert_eq!(plan.missing, [target]);
+        // URL の版が変われば、同じ日に新しい画像を取る。
+        let next = format!("{url}?v=2");
+        let mut plan = PrefetchPlan::default();
+        services.plan_icon(&mut plan, &next, today);
+        assert_eq!(plan.missing, [(next.clone(), next)]);
+    }
+
+    #[test]
+    fn failed_icon_refresh_keeps_cached_icon_and_successful_fetch() {
+        use std::io::{Read as _, Write as _};
+
+        let (_dir, services, events) = offline_services();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        add_local_feed(&services, "game", port);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let feed = r#"<rss version="2.0"><channel><title>Game</title>
+                <item><title>News</title><guid>1</guid></item></channel></rss>"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}", feed.len()).unwrap();
+        });
+
+        // 手元のネットワークを許可したソースでも、アイコンは公開 URL に限るので失敗する。
+        let icon = "http://127.0.0.1/icon.png";
+        let mut source = news_source(&services).config;
+        source.icon = Some(icon.into());
+        services
+            .save_local_source("game", &source.to_yaml().unwrap(), true)
+            .unwrap();
+        services.images().write(icon, b"old").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(services.images().path_for(icon))
+            .unwrap()
+            .set_modified(SystemTime::now() - StdDuration::from_secs(2 * 86400))
+            .unwrap();
+        let checked = services.images().checked_at(icon);
+
+        let summaries = services.fetch_once_blocking();
+        assert_eq!(summaries[0].status, RunStatus::Ok);
+        assert_eq!(summaries[0].added, 1);
+        assert_eq!(services.0.image_failures.lock()[icon].count, 1);
+        assert_eq!(services.images().read(icon).unwrap(), b"old");
+        assert_eq!(services.images().checked_at(icon), checked);
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, ServiceEvent::ImagesCached { .. }))
         );
     }
 

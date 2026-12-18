@@ -205,7 +205,10 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   Windows は、置き換える先をほかのプログラム (ウイルス対策の検査など) が開いていると置き換えを断ることがある
   (`ERROR_ACCESS_DENIED`) が、前の画像が残るだけなので待ってやり直さない (呼び出し元は async の中で同期のまま呼ぶ)。
   書き込みの途中で落ちたり終了で切れたりしても書きかけが残るだけで、`prune` が 1 時間たったものを消す。
-- 取得のあとの先読み (`Services::prefetch_images`) は、キャッシュにない画像を先に取り、確かめてから 24 時間たった
+- ゲームのアイコンは、端末の日付が変わってから最初の取得で確かめる (`Services::plan_icon`)。購読を反映した
+  `icon` の HTTP(S) URL だけを使い、切り抜いた画像は触らない。再起動後も画像の更新時刻で当日の確認が分かる。
+  同じ URL の同時取得と失敗後の繰り返しは起動中の `IconChecks` で抑える。手動の再取得はいつでもできる。
+- 記事の画像の先読み (`Services::prefetch_images`) は、キャッシュにない画像を先に取り、確かめてから 24 時間たった
   画像 (参照も普通の URL も) を古い順に 32 枚・64 MB まで条件付きで確かめ直す。失敗した確かめ直しはメモリで
   待たせる (`ImageFailure`)。入れた・入れ直した鍵は `ServiceEvent::ImagesCached { available, changed }` で画面へ送る。
 - 画面の HTTP クライアントは、参照を記録した取得 URL で取って 401・403・404・410 なら `ReferenceImages::request_recovery`
