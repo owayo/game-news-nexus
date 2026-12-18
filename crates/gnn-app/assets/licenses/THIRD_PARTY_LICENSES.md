@@ -16,7 +16,7 @@ Game News Nexus の実行ファイル (Windows 版と macOS 版) に組み込ん
 
 | ライセンス | SPDX | クレート |
 | --- | --- | ---: |
-| MIT License | MIT | 484 |
+| MIT License | MIT | 471 |
 | Apache License 2.0 | Apache-2.0 | 25 |
 | Unicode License v3 | Unicode-3.0 | 24 |
 | BSD 3-Clause "New" or "Revised" License | BSD-3-Clause | 20 |
@@ -2768,46 +2768,33 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 - [windows-collections 0.101.0](https://crates.io/crates/windows-collections/0.101.0)
 - [windows-collections 0.3.2](https://crates.io/crates/windows-collections/0.3.2)
 - [windows-core 0.101.0](https://crates.io/crates/windows-core/0.101.0)
-- [windows-core 0.57.0](https://crates.io/crates/windows-core/0.57.0)
 - [windows-core 0.62.2](https://crates.io/crates/windows-core/0.62.2)
 - [windows-future 0.101.0](https://crates.io/crates/windows-future/0.101.0)
 - [windows-future 0.3.2](https://crates.io/crates/windows-future/0.3.2)
 - [windows-implement 0.101.0](https://crates.io/crates/windows-implement/0.101.0)
-- [windows-implement 0.57.0](https://crates.io/crates/windows-implement/0.57.0)
 - [windows-implement 0.60.2](https://crates.io/crates/windows-implement/0.60.2)
 - [windows-interface 0.101.0](https://crates.io/crates/windows-interface/0.101.0)
-- [windows-interface 0.57.0](https://crates.io/crates/windows-interface/0.57.0)
 - [windows-interface 0.59.3](https://crates.io/crates/windows-interface/0.59.3)
-- [windows-link 0.1.3](https://crates.io/crates/windows-link/0.1.3)
 - [windows-link 0.101.0](https://crates.io/crates/windows-link/0.101.0)
 - [windows-link 0.2.1](https://crates.io/crates/windows-link/0.2.1)
 - [windows-numerics 0.101.0](https://crates.io/crates/windows-numerics/0.101.0)
 - [windows-numerics 0.3.1](https://crates.io/crates/windows-numerics/0.3.1)
 - [windows-reference 0.101.0](https://crates.io/crates/windows-reference/0.101.0)
 - [windows-registry 0.101.0](https://crates.io/crates/windows-registry/0.101.0)
-- [windows-registry 0.4.0](https://crates.io/crates/windows-registry/0.4.0)
 - [windows-registry 0.6.1](https://crates.io/crates/windows-registry/0.6.1)
-- [windows-result 0.1.2](https://crates.io/crates/windows-result/0.1.2)
 - [windows-result 0.101.0](https://crates.io/crates/windows-result/0.101.0)
-- [windows-result 0.3.4](https://crates.io/crates/windows-result/0.3.4)
 - [windows-result 0.4.1](https://crates.io/crates/windows-result/0.4.1)
 - [windows-strings 0.101.0](https://crates.io/crates/windows-strings/0.101.0)
-- [windows-strings 0.3.1](https://crates.io/crates/windows-strings/0.3.1)
 - [windows-strings 0.5.1](https://crates.io/crates/windows-strings/0.5.1)
 - [windows-sys 0.48.0](https://crates.io/crates/windows-sys/0.48.0)
-- [windows-sys 0.52.0](https://crates.io/crates/windows-sys/0.52.0)
 - [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2)
 - [windows-targets 0.48.5](https://crates.io/crates/windows-targets/0.48.5)
-- [windows-targets 0.52.6](https://crates.io/crates/windows-targets/0.52.6)
-- [windows-targets 0.53.5](https://crates.io/crates/windows-targets/0.53.5)
 - [windows-threading 0.101.0](https://crates.io/crates/windows-threading/0.101.0)
 - [windows-threading 0.2.1](https://crates.io/crates/windows-threading/0.2.1)
 - [windows-time 0.101.0](https://crates.io/crates/windows-time/0.101.0)
 - [windows 0.101.0](https://crates.io/crates/windows/0.101.0)
 - [windows 0.62.2](https://crates.io/crates/windows/0.62.2)
 - [windows_x86_64_msvc 0.48.5](https://crates.io/crates/windows_x86_64_msvc/0.48.5)
-- [windows_x86_64_msvc 0.52.6](https://crates.io/crates/windows_x86_64_msvc/0.52.6)
-- [windows_x86_64_msvc 0.53.1](https://crates.io/crates/windows_x86_64_msvc/0.53.1)
 
 ````text
     MIT License
@@ -4054,8 +4041,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [libsqlite3-sys 0.40.0](https://crates.io/crates/libsqlite3-sys/0.40.0)
-- [rusqlite 0.43.0](https://crates.io/crates/rusqlite/0.43.0)
+- [libsqlite3-sys 0.41.0](https://crates.io/crates/libsqlite3-sys/0.41.0)
+- [rusqlite 0.44.0](https://crates.io/crates/rusqlite/0.44.0)
 
 ````text
 Copyright (c) 2014 The rusqlite developers
@@ -8370,7 +8357,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-- [chrono 0.4.45](https://crates.io/crates/chrono/0.4.45)
+- [chrono 0.4.46](https://crates.io/crates/chrono/0.4.46)
 
 ````text
 Rust-chrono is dual-licensed under The MIT License [1] and
