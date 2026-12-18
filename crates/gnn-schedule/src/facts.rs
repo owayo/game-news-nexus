@@ -134,6 +134,10 @@ pub(crate) struct MaintFact {
     pub extended_from: Slot,
     /// 「実施中」と述べている (`現在メンテナンスを実施しております` `終了していません` `延長しております`)。
     pub ongoing: bool,
+    /// ほかの対象 (お詫び・補填) の説明の中の言及 (本文の `PC版メンテナンス延長のお詫び`)。延長があったことだけを
+    /// 持ち、状態も時も持たない。統合では、同じ対象の記述がほかにあるときだけその対象の記述として扱い、
+    /// なければ対象のない言及にする (言及だけから、対象の名前の付いた件を作らない)。
+    pub mention: bool,
     /// 所要時間 (分)。
     pub duration: Option<u32>,
     /// 題名の日付 (完了のお知らせの日付。開始の日とは決めない)。
@@ -165,6 +169,7 @@ impl MaintFact {
             extended_end: Slot::Unspecified,
             extended_from: Slot::Unspecified,
             ongoing: false,
+            mention: false,
             duration: None,
             label_date: None,
             before: false,
@@ -1394,6 +1399,39 @@ impl Reader<'_> {
             };
             match kind {
                 TargetKind::Maint { update } => {
+                    // 本文の `メンテナンス延長のお詫び` `メンテナンスの補填` のように、ほかの対象 (お詫び・補填・
+                    // 受け取り) の名詞を修飾するメンテナンスの名詞は、その対象のことを書いている。メンテナンスの
+                    // 記述にしない (名前の付いた対象の「延長中」を作ると、完了のお知らせのお詫びの見出しから、
+                    // 終わっていないメンテナンスができる)。題名は記事の主題なので、今までどおり読む。
+                    if field == Field::Body
+                        && group
+                            .iter()
+                            .all(|reading| reading.nominal && reading.owner.is_some())
+                    {
+                        // 名詞に係る日付 (`11/12 緊急メンテナンスのお詫び` の 11/12) はメンテナンスの日。
+                        // 修飾する先の対象 (お詫び) の期間の時として読まれないよう、読んだことにする。
+                        for reading in &group {
+                            for &(temporal, _) in &reading.times {
+                                consumed[temporal] = true;
+                            }
+                        }
+                        // 延長に触れていれば (`PC版メンテナンス延長のお詫び`)、延長があったことだけを言及として
+                        // 残す。対象の名前は、その対象のメンテナンスの記述がほかにあるときだけ効く。
+                        let extension = group.iter().any(|reading| {
+                            reading.action == Some(Action::Extend)
+                                || reading.modifier_actions.contains(&Action::Extend)
+                        });
+                        if extension && self.title_maint {
+                            let mut fact = MaintFact::new(position, region, false);
+                            fact.before = before;
+                            fact.extended = true;
+                            fact.mention = true;
+                            fact.evidence.push(evidence);
+                            let names = group_names(&group, text);
+                            self.push_maint(fact, &names);
+                        }
+                        continue;
+                    }
                     if explicit.is_some() && !maint_semantics(&group, field == Field::Title) {
                         // `メンテナンスにて修正します` `メンテナンスを伴わないデータ更新` のように、
                         // メンテナンスを主語・目的語にして何かを述べていない。

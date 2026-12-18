@@ -668,6 +668,123 @@ fn partial_extension_applies_to_its_scope_only() {
     assert_eq!(instant(&android.planned.end), Some(jst("2026-11-12 19:00")));
 }
 
+#[test]
+fn apology_heading_for_an_extension_is_not_an_ongoing_report() {
+    // 完了のお知らせ。緊急メンテナンスと、対象 1 つで延長していたメンテナンスの完了を 1 つの文で述べ、
+    // そのあとに「…メンテナンス延長のお詫び」の見出しで補填を書く。見出しの「メンテナンス延長」はお詫びの
+    // 説明で、延長中の報告ではない (対象の名前の付いた、終わっていないメンテナンスを作らない)。
+    let schedule = read_with(
+        "緊急メンテナンス完了のお知らせ",
+        "11月12日(木)18:30より実施しておりました緊急メンテナンス、およびPC版にて延長しておりましたメンテナンスは、19:30に完了いたしました。\n\n◆緊急メンテナンス実施およびPC版メンテナンス延長のお詫び\n緊急メンテナンス実施およびPC版メンテナンス延長のお詫びとして、下記のアイテムを配布いたしました。\n・石×300\n配布期間：11月19日(木) 23:59まで",
+        context("2026-11-12 19:30"),
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        maintenance.disposition,
+        Disposition::Completed,
+        "{}",
+        describe(&schedule)
+    );
+    assert!(maintenance.ongoing.is_none(), "{}", describe(&schedule));
+    assert_eq!(
+        instant(&maintenance.actual.end),
+        Some(jst("2026-11-12 19:30")),
+        "{}",
+        describe(&schedule)
+    );
+    // 延長があったことは残す。補填の受け取り期限はメンテナンスの時間にしない。
+    assert!(has_extended(maintenance), "{}", describe(&schedule));
+    let claims = periods(&schedule, PeriodKind::Claim);
+    assert_eq!(claims.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(&claims[0].window.end),
+        Some(jst("2026-11-19 23:59"))
+    );
+
+    // お詫びの見出しだけの補填の記事 (前の日のメンテナンスの延長のお詫び) からも、延長中のメンテナンスを
+    // 作らない。
+    let apology = read_with(
+        "アイテム配布のお知らせ",
+        "◆PC版メンテナンス延長のお詫び\n下記のアイテムを配布いたしました。\n・石×300\n配布期間：11月19日(木) 23:59まで",
+        context("2026-11-13 12:00"),
+    );
+    assert!(apology.maintenance.is_empty(), "{}", describe(&apology));
+
+    // 見出しの日付 (`11/12 緊急メンテナンスのお詫び` の 11/12) はメンテナンスの日。その日のメンテナンスの
+    // 予定を作らず、お詫びの受け取りの期間の始まりにもしない (期間は、下に書かれた受け取りの期間)。
+    let dated = read_with(
+        "アイテム配布のお知らせ",
+        "◆11/12 緊急メンテナンスのお詫び\n下記のアイテムを配布いたしました。\n・石×300\n※お受け取り可能期間\n2026年11月12日21:30 ~ 2026年11月14日 23:59まで",
+        context("2026-11-12 21:30"),
+    );
+    assert!(dated.maintenance.is_empty(), "{}", describe(&dated));
+    let claims = periods(&dated, PeriodKind::Claim);
+    assert_eq!(claims.len(), 1, "{}", describe(&dated));
+    assert_eq!(
+        instant(&claims[0].window.start),
+        Some(jst("2026-11-12 21:30")),
+        "{}",
+        describe(&dated)
+    );
+    assert_eq!(
+        instant(&claims[0].window.end),
+        Some(jst("2026-11-14 23:59"))
+    );
+    // 完了のお知らせの中でも同じ。日付と対象の名前の付いた「…メンテナンス延長のお詫び」から、その対象の
+    // 延長中のメンテナンスを作らない。
+    let completed = read_with(
+        "緊急メンテナンス完了のお知らせ",
+        "本日15:05頃より実施しておりました緊急メンテナンスが完了いたしました。\n\n◆11/12 PC版メンテナンス延長のお詫び\n・石×300",
+        context("2026-11-12 21:30"),
+    );
+    let maintenance = only(&completed);
+    assert_eq!(
+        maintenance.disposition,
+        Disposition::Completed,
+        "{}",
+        describe(&completed)
+    );
+    assert!(maintenance.ongoing.is_none(), "{}", describe(&completed));
+
+    // その対象のメンテナンスをほかの文で述べている記事では、お詫びの見出しの「延長」を、その対象の件に
+    // 延長があったこととして残す (状態は変えない)。
+    let scoped = read_with(
+        "メンテナンス終了のお知らせ",
+        "Android版のメンテナンスは、本日19:00頃に終了いたしました。\n\n◆Android版メンテナンス延長のお詫び\n・石×300",
+        context("2026-11-12 19:10"),
+    );
+    let android = find(&scoped, "Android版");
+    assert_eq!(
+        android.disposition,
+        Disposition::Completed,
+        "{}",
+        describe(&scoped)
+    );
+    assert!(has_extended(android), "{}", describe(&scoped));
+    assert!(android.ongoing.is_none(), "{}", describe(&scoped));
+
+    // 延長している最中のお知らせは、お詫びの見出しがあっても、延長を述べた文から今までどおり読む。
+    let ongoing = read_with(
+        "メンテナンス延長のお知らせ",
+        "現在実施しておりますPC版のメンテナンスを延長いたします。終了時刻は未定です。\n\n◆メンテナンス延長のお詫び\n後日アイテムを配布いたします。",
+        context("2026-11-12 17:00"),
+    );
+    let pc = find(&ongoing, "PC版");
+    assert_eq!(
+        pc.disposition,
+        Disposition::Scheduled,
+        "{}",
+        describe(&ongoing)
+    );
+    assert!(has_extended(pc), "{}", describe(&ongoing));
+    assert_eq!(
+        instant(&Slot::Value(ongoing_as_of(pc).clone())),
+        Some(jst("2026-11-12 17:00")),
+        "{}",
+        describe(&ongoing)
+    );
+}
+
 // ---- 記事どうし ----
 
 fn article<'a>(id: i64, published: &str, schedule: &'a Schedule) -> SourceArticle<'a> {

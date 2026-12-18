@@ -68,6 +68,10 @@ pub(crate) struct Reading {
     /// 後ろの行に書いた時を指す語 (`以下の日時にて` `下記日程で` `以下のとおり`)。述語に係る名詞か、
     /// 対象の名詞を修飾する名詞から読む (比べるための正規表現だけの読みでは読まない)。
     pub cataphora: Option<Cataphora>,
+    /// 述語のない名詞句で、対象の名詞が `の` で修飾する先の、メンテナンスではない対象の種類
+    /// (`メンテナンス延長のお詫び` `メンテナンス延長のご協力のお詫び` のお詫び = 受け取り)。その名詞句は
+    /// 修飾する先の対象 (お詫び・補填) のことを書いていて、メンテナンスについて述べていない。
+    pub owner: Option<PeriodKind>,
 }
 
 /// 後ろの行に書いた時を指す語。前置きの文 (`下記の日程にて、メンテナンスを実施いたします。`) の次の
@@ -393,6 +397,7 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
             phrase_head,
             foreign_subject,
             cataphora,
+            owner: None,
         });
     }
     // 述語のない名詞句 (見出し・題名・値の行) の、メンテナンスの名詞。
@@ -455,11 +460,35 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
                 phrase_head: false,
                 foreign_subject: false,
                 cataphora: None,
+                owner: owner_kind(parse, index),
             });
         }
     }
     let _ = text;
     out
+}
+
+/// 名詞の塊が `の` で修飾する先の、メンテナンスではない対象の名詞の種類 (`メンテナンス延長のお詫び` の
+/// お詫び = 受け取り)。対象の分からない名詞 (`メンテナンス延長のご協力のお詫び` の ご協力) は、その先まで
+/// たどる。時の名詞 (`メンテナンスの終了予定`) やメンテナンスの名詞を修飾しているなら `None`。
+fn owner_kind(parse: &Parse, chunk: usize) -> Option<PeriodKind> {
+    let mut current = chunk;
+    // 修飾の連なりは短い。係り先が輪になっていても止まるよう、たどる数を限る。
+    for _ in 0..4 {
+        if parse.chunks[current].marker() != Marker::No {
+            return None;
+        }
+        let head = parse.heads[current]?;
+        if parse.chunks[head].kind != ChunkKind::Noun {
+            return None;
+        }
+        match noun_sense(&parse.chunks[head].bare).kind {
+            TargetKind::Other { kind, .. } => return Some(kind),
+            TargetKind::None => current = head,
+            TargetKind::Maint { .. } | TargetKind::Role(_) => return None,
+        }
+    }
+    None
 }
 
 /// 名詞の塊が、後ろの行に書いた時を指す語か (`以下の` `下記の` `次の` が `の` で係る時の名詞 (`以下の日時`)、
@@ -649,6 +678,7 @@ pub(crate) fn baseline(text: &str, span: Range<usize>, temporals: &[Temporal]) -
             phrase_head: false,
             foreign_subject: false,
             cataphora: None,
+            owner: None,
         });
     }
     if inside.is_empty()
@@ -679,6 +709,7 @@ pub(crate) fn baseline(text: &str, span: Range<usize>, temporals: &[Temporal]) -
             phrase_head: false,
             foreign_subject: false,
             cataphora: None,
+            owner: None,
         });
     }
     out

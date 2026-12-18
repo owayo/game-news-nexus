@@ -92,6 +92,7 @@ pub(crate) fn merge(collected: Collected, resolver: &mut Resolver) -> Schedule {
         fact.order = order;
     }
     let mut maintenance = assign_scopes(maintenance, &scope_lists);
+    demote_lone_mentions(&mut maintenance);
     propagate_title_scopes(&mut maintenance);
     let (before_facts, current): (Vec<MaintFact>, Vec<MaintFact>) =
         maintenance.into_iter().partition(|fact| fact.before);
@@ -161,6 +162,25 @@ fn assign_scopes(facts: Vec<MaintFact>, lists: &[ScopeList]) -> Vec<MaintFact> {
         }
     }
     out
+}
+
+/// ほかの対象の説明の中の言及 (本文の `PC版メンテナンス延長のお詫び`。[`MaintFact::mention`]) は、同じ対象の
+/// メンテナンスの記述がほかにあるときだけ、その対象の記述として扱う。なければ対象のない言及にする。
+///
+/// 言及は状態も時も持たないので、言及だけの対象を 1 件にすると、対象のない記述の開始を借りた「予定どおり・
+/// 終わりの記載なし」のメンテナンスができる (完了のお知らせのお詫びの見出しから、終わっていない件ができる)。
+fn demote_lone_mentions(facts: &mut [MaintFact]) {
+    let described: Vec<Scope> = facts
+        .iter()
+        .filter(|fact| !fact.mention)
+        .map(|fact| fact.scope.clone())
+        .collect();
+    for fact in facts.iter_mut() {
+        if fact.mention && matches!(fact.scope, Scope::Named(_)) && !described.contains(&fact.scope)
+        {
+            fact.scope = Scope::Unknown;
+        }
+    }
 }
 
 /// 記述を対象ごとに分ける (`None` は全体)。
