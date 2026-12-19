@@ -57,10 +57,6 @@ impl MainWindow {
 
 impl Global for MainWindow {}
 
-struct TrayHolder(Tray);
-
-impl Global for TrayHolder {}
-
 /// 終わるときの後始末。1 度だけ行う。終了の操作 (トレイの「終了」・Ctrl+Q・`--quit`・
 /// 残さない設定でウィンドウを閉じる) は、どれも [`quit`] (`cx.quit()`) からここに来る。
 ///
@@ -193,18 +189,11 @@ pub fn run(
         crate::ui::theme::apply(services.settings().theme, cx);
 
         match Tray::install(services.clone()) {
-            Ok(tray) => {
-                cx.set_global(TrayHolder(tray));
-                // 未読数と取得中かどうかをトレイのツールチップに出す。
-                cx.observe(&app_state, |state, cx| {
+            Ok(mut tray) => {
+                // ウィンドウを閉じている間も、アプリの状態を監視してトレイを更新する。
+                cx.observe(&app_state, move |state, cx| {
                     let state = state.read(cx);
-                    let unread = state.unread_total(Channel::News);
-                    let text = match state.running_count() {
-                        0 if unread > 0 => format!("Game News Nexus - 未読 {unread} 件"),
-                        0 => "Game News Nexus".to_string(),
-                        running => format!("Game News Nexus - 取得中 ({running})"),
-                    };
-                    cx.global::<TrayHolder>().0.set_tooltip(&text);
+                    tray.update(state.unread_total(Channel::News), state.running_count());
                 })
                 .detach();
             }

@@ -63,6 +63,9 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// ライトテーマのリンクと同じ青。予定の文字とトレイの未読バッジに使う。
+    pub const LINK_BLUE: u32 = 0x244DA5;
+
     pub fn of(cx: &App) -> Self {
         Self::for_mode(cx.theme().is_dark())
     }
@@ -95,7 +98,7 @@ impl Palette {
             (rgb(foreground).into(), rgb(background).into())
         };
         match (tone, self.dark) {
-            (Tone::Scheduled | Tone::Starting, false) => pair(0x244DA5, 0xEAF1FF),
+            (Tone::Scheduled | Tone::Starting, false) => pair(Self::LINK_BLUE, 0xEAF1FF),
             (Tone::Scheduled | Tone::Starting, true) => pair(0xBDD2FF, 0x233451),
             (Tone::Ending | Tone::Attention, false) => pair(0x935007, 0xFFF0DE),
             (Tone::Ending | Tone::Attention, true) => pair(0xFFD29B, 0x422F1F),

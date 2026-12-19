@@ -862,7 +862,7 @@ impl NewsPage {
                     .gap_2()
                     .when_some(source, |this, source| {
                         this.child(
-                            SourceAvatar::new(source.name.clone(), source.icon.clone()).small(),
+                            SourceAvatar::new(source.name.clone(), source.icon.clone()).large(),
                         )
                     })
                     .child(
