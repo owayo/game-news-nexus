@@ -158,7 +158,6 @@ jobs:
       - name: Commit and tag
         if: ${{ !inputs.dry_run }}
         env:
-          VERSION: ${{ steps.bump.outputs.version }}
           TAG: ${{ steps.bump.outputs.tag }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
@@ -166,9 +165,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
-          git commit -m "chore(release): ${TAG}" \
-            -m "Release ワークフローが、ワークスペースの版 (Cargo.toml) と Cargo.lock の各クレートの版を ${VERSION} にする。"
-          git tag -a "${TAG}" -m "Release ${TAG}"
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "${TAG}"
           # ブランチとタグを 1 回で送る。--atomic で、ブランチが先に進んでいて片方だけが通ることを防ぐ
           git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${TAG}"
 
@@ -325,8 +323,8 @@ jobs:
             echo "::error::release/ has ${#files[@]} assets, expected ${EXPECTED} (one per build target)"
             exit 1
           fi
-          sha256sum -- "${files[@]}" > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum -- "${files[@]}" > "SHA256SUMS-${VERSION}.txt"
+          sha256sum --check "SHA256SUMS-${VERSION}.txt"
           echo "assets=$(printf '%s ' *)" >> "$GITHUB_OUTPUT"
 
       # タイトルはタグ名だけ。本文は導入の手順で、変更点は generate_release_notes が後ろに足す
@@ -343,7 +341,7 @@ jobs:
             | Windows 10 / 11 (x64) | `game-news-nexus-${{ needs.prepare-release.outputs.version }}-windows-x64-setup.exe` |
             | macOS (Apple Silicon) | `game-news-nexus-${{ needs.prepare-release.outputs.version }}-macos-arm64.dmg` |
 
-            添付のチェックサムは `SHA256SUMS` にあります。どちらもコード署名と Apple の公証をしていないので、初めて開くときに OS の確認が出ます。
+            添付のチェックサムは `SHA256SUMS-${{ needs.prepare-release.outputs.version }}.txt` にあります。どちらもコード署名と Apple の公証をしていないので、初めて開くときに OS の確認が出ます。
 
             ### Windows
 

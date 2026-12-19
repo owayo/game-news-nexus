@@ -127,7 +127,7 @@ version=$(awk -F '"' '
 
 # 配るのは Apple Silicon (arm64) だけ
 archs=$(lipo -archs "$binary" 2>/dev/null || true)
-[[ " $archs " == *" arm64 "* ]] || die "Apple Silicon (arm64) 向けの実行ファイルではありません: $binary (${archs:-不明})"
+[[ $archs == arm64 ]] || die "Apple Silicon (arm64) 向けの実行ファイルではありません: $binary (${archs:-不明})"
 # 実行ファイルのロードコマンド。最小の macOS と、Info.plist が埋め込まれていないかを読む
 load_commands=$(otool -arch arm64 -l "$binary" 2>/dev/null || true)
 min_macos=$(awk '

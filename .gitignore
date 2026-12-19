@@ -23,5 +23,8 @@ rustc-ice-*.txt
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
+mise.local.toml
+.mise.local.toml
+
 # hasami の辞書 (mise run dict が取得する。crates/gnn-schedule/dict/README.md)
 /crates/gnn-schedule/dict/*.hsd

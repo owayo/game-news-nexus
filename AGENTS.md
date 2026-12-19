@@ -1,8 +1,8 @@
 # 開発と保守
 
-構成、UI・取得・保存の制約、配布手順は [CLAUDE.md](CLAUDE.md) を参照する。
+構成、UI・取得・保存の制約、配布手順は [開発ガイド](AGENT_GUIDE.md) を参照する。
 
-- ツールは `mise install`、辞書は `mise run dict` で用意する。
+- ツールと辞書は `make setup` で用意する。Windows では `mise install` と `mise run dict` も使える。
 - 検証は `mise run lint`、`mise run test`、`mise run licenses -- --check`。配信用の取得定義は隣の `game-news-nexus-config` で管理し、`mise run catalog-check` で検査する。
 - 動作確認には一時ディレクトリを `GNN_HOME` に指定し、利用者のデータを使わない。
 - 画面はお知らせ・今日の予定・ソース・設定。`GNN_DEV_PAGE` は `news`・`agenda`・`sources`・`settings` を使う。

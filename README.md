@@ -8,6 +8,7 @@
   ゲームのお知らせを集め、メンテナンスやイベントの予定を読み取る Windows・macOS 向け常駐型デスクトップアプリ
 </p>
 
+<!-- standard:badges:start -->
 <h3 align="center">対応プラットフォーム</h3>
 
 <p align="center">
@@ -20,6 +21,7 @@
   <a href="https://github.com/owayo/game-news-nexus/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/game-news-nexus" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/owayo/game-news-nexus" alt="License"></a>
 </p>
+<!-- standard:badges:end -->
 
 ---
 
@@ -42,14 +44,36 @@
 
 ## インストール
 
-配布版は [Releases](https://github.com/owayo/game-news-nexus/releases) の添付から取得します。公開済みの版がない場合は、[ソースから動かす手順](docs/development.md#ソースから動かす)を使ってください。添付のチェックサムは `SHA256SUMS` にあります。
+<!-- standard:install:start -->
+### GitHub Releases から
 
-| 対応環境 | 配布物 |
-| --- | --- |
-| macOS（Apple Silicon） | `game-news-nexus-<版>-macos-arm64.dmg` |
-| Windows 10 / 11（x64） | `game-news-nexus-<版>-windows-x64-setup.exe` |
+[Releases](https://github.com/owayo/game-news-nexus/releases/latest)から自分の環境の配布ファイルを取得し、同梱の案内に従ってインストールします。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+
+| プラットフォーム | ファイル |
+|---|---|
+| macOS (Apple Silicon) | `game-news-nexus-<版>-macos-arm64.dmg` |
+| Windows (x86_64) | `game-news-nexus-<版>-windows-x64-setup.exe` |
+
+Apple Silicon の Mac では、DMG を開いてアプリを「アプリケーション」にドラッグします。
+
+Windows では `-setup.exe` を実行します。現在のユーザーだけにインストールでき、管理者権限は不要です。
+
+### ソースから
+
+[mise](https://mise.jdx.dev/) が必要です (Rust のツールチェーンは `mise.toml` で固定しています)。
+
+```bash
+git clone https://github.com/owayo/game-news-nexus.git
+cd game-news-nexus
+make install
+```
+
+`make install` は macOS では `/Applications` にアプリを入れます。場所を変えるときは `INSTALL_DIR` を指定します (例: `make install INSTALL_DIR="$HOME/Applications"`)。
+<!-- standard:install:end -->
 
 コード署名と Apple の公証はしていないため、初回起動時に OS の確認が出ます。
+
+ソースからのビルドでは最初に辞書を取得します。Windows では Inno Setup を使い、エクスプローラーからは `install.bat` でもインストールできます。[開発環境の準備](docs/development.md#ソースから動かす)を確認してください。
 
 ### Windows
 
@@ -115,17 +139,37 @@ $app = Join-Path $env:LOCALAPPDATA 'Programs\Game News Nexus\game-news-nexus.exe
 
 ## 開発
 
-ツールとタスクは [mise](https://mise.jdx.dev) で管理しています。ビルドには Windows の MSVC 環境、または macOS の Xcode Command Line Tools が必要です。
+<!-- standard:dev:start -->
+[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
 
 ```bash
-mise install
-mise run build
+make setup   # ツールチェーン (mise) と依存を取得する
+make ci      # CI と同じ検査 (書き換えない)
 ```
 
-```bash
-mise run lint
-mise run test
-```
+| コマンド | 説明 |
+|---|---|
+| `make setup` | ツールチェーン (mise) と依存を取得する |
+| `make build` | デバッグ版をビルドする |
+| `make release` | リリース版をビルドする |
+| `make bundle` | リリース版をアプリにまとめる |
+| `make dev` | デバッグ版のアプリを起動する |
+| `make test` | テストを実行する |
+| `make lint` | clippy を警告ゼロで通す |
+| `make fmt` | コードを整形する (書き換える) |
+| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
+| `make check` | 整形と静的検査 (書き換えない) |
+| `make ci` | CI と同じ検査 (書き換えない) |
+| `make install` | リリース版のアプリを INSTALL_DIR に入れる |
+| `make uninstall` | INSTALL_DIR からアプリを取り除く |
+| `make clean` | ビルド成果物を消す |
+
+`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
+<!-- standard:dev:end -->
+
+### プロジェクト固有のタスク
+
+ビルドには Windows の MSVC 環境または macOS の Xcode Command Line Tools が必要です。Windows のインストーラーの作成と Mac の DMG の作成は `mise run installer`、`mise run dmg` で実行できます。
 
 | コマンド | 内容 |
 | --- | --- |
@@ -140,4 +184,8 @@ mise run test
 
 ## ライセンス
 
-[MIT License](LICENSE)。配布物には、組み込んだ Rust のクレートと辞書のライセンスも含みます。[第三者のライセンス](crates/gnn-app/assets/licenses/README.md)を参照してください。
+<!-- standard:license:start -->
+[MIT](LICENSE)
+<!-- standard:license:end -->
+
+配布物には、組み込んだ Rust のクレートと辞書のライセンスも含みます。[第三者のライセンス](crates/gnn-app/assets/licenses/README.md)を参照してください。

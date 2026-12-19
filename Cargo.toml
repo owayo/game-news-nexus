@@ -10,6 +10,11 @@ authors = ["Yohei"]
 repository = "https://github.com/owayo/game-news-nexus"
 rust-version = "1.99"
 
+# 日本語の公式告知から日本語の予定を抽出するアプリ。
+[workspace.metadata.project-standard]
+readme-languages = ["ja"]
+desktop-bin = "game-news-nexus"
+
 [workspace.dependencies]
 gnn-core = { path = "crates/gnn-core" }
 gnn-fetch = { path = "crates/gnn-fetch" }
