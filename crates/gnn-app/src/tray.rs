@@ -14,6 +14,10 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::services::{ServiceEvent, Services};
+use crate::shortcut::APP_NAME;
+
+#[cfg(any(windows, test))]
+mod badge;
 
 /// 常駐する場所の呼び名 (Windows はタスクトレイ、macOS はメニューバー)。
 /// 文言を `concat!` で組み立てるので、文字列のリテラルに展開するマクロにする。
@@ -60,6 +64,15 @@ const MENU_BAR_HEIGHT_PX: u32 = 44;
 pub struct Tray {
     /// これを持っている間だけトレイにアイコンが出る。
     icon: TrayIcon,
+    #[cfg(windows)]
+    original: image::RgbaImage,
+    badge: Option<String>,
+    tooltip: String,
+}
+
+fn to_icon(image: image::RgbaImage) -> Result<Icon> {
+    let (width, height) = image.dimensions();
+    Icon::from_rgba(image.into_raw(), width, height).context("トレイのアイコンを作れません")
 }
 
 impl Tray {
@@ -69,9 +82,9 @@ impl Tray {
             .into_rgba8();
         #[cfg(target_os = "macos")]
         let image = menu_bar_canvas(image);
-        let (width, height) = image.dimensions();
-        let icon = Icon::from_rgba(image.into_raw(), width, height)
-            .context("トレイのアイコンを作れません")?;
+        #[cfg(windows)]
+        let original = image.clone();
+        let icon = to_icon(image)?;
 
         let open = MenuItem::new("開く", true, None);
         let fetch = MenuItem::new("今すぐ取得", true, None);
@@ -115,7 +128,7 @@ impl Tray {
             }
         }));
 
-        let builder = TrayIconBuilder::new().with_tooltip("Game News Nexus");
+        let builder = TrayIconBuilder::new().with_tooltip(APP_NAME);
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(icon);
         #[cfg(not(target_os = "macos"))]
@@ -125,12 +138,54 @@ impl Tray {
             .with_menu_on_left_click(MENU_ON_LEFT_CLICK)
             .build()
             .context("トレイのアイコンを置けません")?;
-        Ok(Self { icon })
+        Ok(Self {
+            icon,
+            #[cfg(windows)]
+            original,
+            badge: None,
+            tooltip: APP_NAME.to_owned(),
+        })
     }
 
-    /// ツールチップに状況を出す。
-    pub fn set_tooltip(&self, text: &str) {
-        let _ = self.icon.set_tooltip(Some(text));
+    /// 取得中も未読数を出す。100 件から 101 件になったときなど、表示が同じ画像は作り直さない。
+    pub fn update(&mut self, unread: usize, running: usize) {
+        let tooltip = status_text(unread, running);
+        if self.tooltip != tooltip && self.icon.set_tooltip(Some(&tooltip)).is_ok() {
+            self.tooltip = tooltip;
+        }
+
+        let label = unread_label(unread, cfg!(windows));
+        if self.badge == label {
+            return;
+        }
+        #[cfg(windows)]
+        if let Err(err) = to_icon(badge::render(&self.original, label.as_deref()))
+            .and_then(|icon| self.icon.set_icon(Some(icon)).map_err(Into::into))
+        {
+            tracing::warn!("トレイの未読件数を更新できません: {err:#}");
+            return;
+        }
+        // macOS はテンプレート画像を保ち、隣に OS の書体で件数を出す。
+        #[cfg(not(windows))]
+        self.icon.set_title(label.as_deref());
+        self.badge = label;
+    }
+}
+
+fn unread_label(unread: usize, compact: bool) -> Option<String> {
+    match unread {
+        0 => None,
+        100.. if compact => Some("99+".to_owned()),
+        _ => Some(unread.to_string()),
+    }
+}
+
+fn status_text(unread: usize, running: usize) -> String {
+    match (unread, running) {
+        (0, 0) => APP_NAME.to_owned(),
+        (_, 0) => format!("{APP_NAME} - 未読 {unread} 件"),
+        (0, _) => format!("{APP_NAME} - 取得中 ({running})"),
+        _ => format!("{APP_NAME} - 未読 {unread} 件・取得中 ({running})"),
     }
 }
 
@@ -175,6 +230,31 @@ fn menu_bar_canvas(icon: image::RgbaImage) -> image::RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_windows_badge_abbreviates_the_count() {
+        for compact in [false, true] {
+            assert_eq!(unread_label(0, compact), None);
+            for unread in 1..=99 {
+                assert_eq!(unread_label(unread, compact), Some(unread.to_string()));
+            }
+        }
+        for unread in [100, 101, usize::MAX] {
+            assert_eq!(unread_label(unread, true).as_deref(), Some("99+"));
+            assert_eq!(unread_label(unread, false), Some(unread.to_string()));
+        }
+    }
+
+    #[test]
+    fn tooltip_keeps_the_exact_count_while_fetching() {
+        assert_eq!(status_text(0, 0), APP_NAME);
+        assert_eq!(status_text(0, 2), "Game News Nexus - 取得中 (2)");
+        assert_eq!(status_text(124, 0), "Game News Nexus - 未読 124 件");
+        assert_eq!(
+            status_text(124, 2),
+            "Game News Nexus - 未読 124 件・取得中 (2)"
+        );
+    }
 
     #[test]
     fn template_icon_is_drawn_at_18pt_on_a_22pt_canvas() {

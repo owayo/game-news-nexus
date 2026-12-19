@@ -549,6 +549,9 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   メインスレッドを要る処理 (画面の更新) を入れない。
 - macOS の Dock は、メインウィンドウを出すときに Regular、閉じたら Accessory にする (`macos.rs`)。メニューバーの
   アイコンは `tray-template.png` (黒と透明、36px = 18pt) をテンプレート画像として使う。
+- トレイの未読数はウィンドウを閉じている間も `app.rs` で `AppState::unread_total(Channel::News)` を監視する。
+  Windows は `tray.png` に数字を重ねる (100 件以上は「99+」)。macOS はテンプレート画像の横に
+  `set_title` で実数を出す。0 件では数字を消す。ツールチップには取得中も実数を出す。
 - キーやメニューの操作のハンドラ (`cx.on_action`) の中では、そのウィンドウを `update` できない (gpui が取り出して
   いる)。ウィンドウを触るときは `cx.defer` で後から行う (`macos.rs` の `with_active_window`)。
 - macOS 向けのビルドは Mac で行う。Windows からの `cargo check --target aarch64-apple-darwin` は、C のコードを含む
