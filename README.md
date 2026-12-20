@@ -54,12 +54,12 @@
 ## インストール
 
 <!-- standard:install:start -->
-[GitHub Releases](https://github.com/owayo/game-news-nexus/releases/latest) の **Assets** からお使いの環境に合うファイルをダウンロードします。インストーラーを実行するか、アーカイブを展開してアプリを起動します。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[GitHub Releases](https://github.com/owayo/game-news-nexus/releases/latest) の **Assets** からお使いの環境に合うファイルをダウンロードします。インストーラーを実行するか、アーカイブを展開してアプリを起動します。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Apple Silicon) | `game-news-nexus-<版>-macos-arm64.dmg` |
-| Windows (x86_64) | `game-news-nexus-<版>-windows-x64-setup.exe` |
+| macOS (Apple Silicon) | `game-news-nexus-<バージョン>-macos-arm64.dmg` |
+| Windows (x86_64) | `game-news-nexus-<バージョン>-windows-x64-setup.exe` |
 
 Apple Silicon の Mac では、DMG を開いてアプリを「アプリケーション」にドラッグします。
 
