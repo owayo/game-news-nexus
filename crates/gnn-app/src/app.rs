@@ -7,19 +7,21 @@ use std::sync::Arc;
 use gnn_core::source::Channel;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, QuitMode, SharedString,
-    SystemNotification, Window, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, QuitMode, SystemNotification,
+    Window, WindowBounds, WindowOptions, px, size,
 };
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::http_client::{CachingHttpClient, ImageLoader};
 use crate::instance::Quitting;
-use crate::services::{AddedEntry, SHUTDOWN_TIMEOUT, ServiceEvent, Services, StartupNotes};
+use crate::services::{SHUTDOWN_TIMEOUT, ServiceEvent, Services, StartupNotes};
 use crate::shortcut;
 use crate::state::{AppEvent, AppState};
 use crate::tray::Tray;
 use crate::ui::actions::{Quit, bind_keys};
 use crate::ui::workspace::Workspace;
+
+mod notifications;
 
 #[derive(Default)]
 enum MainWindow {
@@ -200,20 +202,11 @@ pub fn run(
             Err(err) => tracing::warn!("トレイにアイコンを置けません: {err:#}"),
         }
 
-        cx.on_system_notification_response(|response, cx| {
-            if response.tag.as_str() == APP_UPDATE_TAG {
-                crate::ui::components::open_web_url(gnn_fetch::app_update::RELEASE_PAGE, cx);
-                return;
-            }
-            open_main_window(cx);
-            if let Some((channel, id)) = parse_tag(&response.tag) {
-                reveal(id, channel, cx);
-            }
-        });
+        cx.on_system_notification_response(|response, cx| open_notification(&response.tag, cx));
 
         cx.subscribe(&app_state, |_, event, cx| {
             if let AppEvent::NewEntries(added) = event {
-                notify_new_entries(added, cx);
+                notifications::notify_new_entries(added, cx);
             }
         })
         .detach();
@@ -431,38 +424,15 @@ fn reveal(entry_id: i64, channel: Channel, cx: &mut App) {
     });
 }
 
-/// 新着を OS の通知で知らせる。
-fn notify_new_entries(added: &[AddedEntry], cx: &mut App) {
-    let app_state = AppState::global(cx);
-    if !app_state.read(cx).settings().notify_new_entries || added.is_empty() {
+fn open_notification(tag: &str, cx: &mut App) {
+    if tag == APP_UPDATE_TAG {
+        crate::ui::components::open_web_url(gnn_fetch::app_update::RELEASE_PAGE, cx);
         return;
     }
-    let first = &added[0];
-    let title: SharedString = if added.len() == 1 {
-        format!("{} の新着", first.source_name).into()
-    } else {
-        format!("新着 {} 件", added.len()).into()
-    };
-    let mut lines: Vec<String> = added
-        .iter()
-        .take(3)
-        .map(|entry| {
-            if added.len() == 1 {
-                entry.title.clone()
-            } else {
-                format!("・{} {}", entry.source_name, entry.title)
-            }
-        })
-        .collect();
-    if added.len() > 3 {
-        lines.push(format!("ほか {} 件", added.len() - 3));
+    open_main_window(cx);
+    if let Some((channel, id)) = parse_tag(tag) {
+        reveal(id, channel, cx);
     }
-    cx.show_system_notification(SystemNotification {
-        tag: format!("gnn/{}/{}", first.channel.as_str(), first.entry_id).into(),
-        title,
-        body: lines.join("\n").into(),
-        actions: Vec::new(),
-    });
 }
 
 const APP_UPDATE_TAG: &str = "gnn/app-update";

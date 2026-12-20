@@ -14,8 +14,9 @@
 | ログ | `%APPDATA%\game-news-nexus\data\logs\` |
 | 起動中のアプリのロックと連絡先 (二重起動の防止と `--quit`。`instance.port` には起動ごとの合言葉が入る) | `%APPDATA%\game-news-nexus\data\instance.lock`・`instance.port` |
 | 画像キャッシュ | `%LOCALAPPDATA%\game-news-nexus\cache\images\` (最大 1 GB、最後に確かめてから 180 日。配信元の ETag・Last-Modified と、書いたときの長さ・SHA-256 は画像の横の `.meta`) |
+| 新着通知に添えるアイコン | `%LOCALAPPDATA%\game-news-nexus\cache\notification-icons\` (新着を通知するときに、作成から 7 日以上たった画像を削除します) |
 
-macOS では、Windows の `config` と `data` に置くものを `~/Library/Application Support/game-news-nexus/` にまとめて置き (例: `settings.toml`・`sources/<id>.yaml`・`nexus.db`・`logs/`)、画像キャッシュは `~/Library/Caches/game-news-nexus/images/` に置きます。
+macOS では、Windows の `config` と `data` に置くものを `~/Library/Application Support/game-news-nexus/` にまとめて置きます (例: `settings.toml`・`sources/<id>.yaml`・`nexus.db`・`logs/`)。`~/Library/Caches/game-news-nexus/` の下に、画像キャッシュは `images/`、通知用のアイコンは `notification-icons/` を使います。
 
 環境変数 `GNN_HOME` を指定すると、すべてをそのディレクトリの下 (`config`・`data`・`cache`) に置きます。手で編集した場合は、アプリを起動し直すと読み込みます。
 

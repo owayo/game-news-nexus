@@ -2753,6 +2753,7 @@ name = "gnn-app"
 version = "26.12.108"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "chrono",
  "chrono-tz",
  "directories",
@@ -2767,6 +2768,9 @@ dependencies = [
  "gpui-kit",
  "hex",
  "image",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "parking_lot 0.13.0",
  "pretty_assertions",
  "regex",

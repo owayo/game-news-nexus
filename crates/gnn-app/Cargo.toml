@@ -47,7 +47,13 @@ getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-registry.workspace = true
-windows = { workspace = true, features = ["Win32_Graphics_Imaging", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Graphics_Imaging", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-user-notifications.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true

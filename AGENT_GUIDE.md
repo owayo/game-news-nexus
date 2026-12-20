@@ -208,6 +208,10 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - ゲームのアイコンは、端末の日付が変わってから最初の取得で確かめる (`Services::plan_icon`)。購読を反映した
   `icon` の HTTP(S) URL だけを使い、切り抜いた画像は触らない。再起動後も画像の更新時刻で当日の確認が分かる。
   同じ URL の同時取得と失敗後の繰り返しは起動中の `IconChecks` で抑える。手動の再取得はいつでもできる。
+- 新着通知 (`app/notifications.rs`) はソース ID ごとにまとめ、先頭の記事のタグを使う。購読を反映した
+  アイコンを手元のファイルか `ImageCache::read_checked` から読み、通知ごとに `cache/notification-icons` に
+  PNG を作る。Windows は `appLogoOverride`、macOS は `UNNotificationAttachment` で渡す。macOS が添付ファイルを
+  移動するので原本は渡さない。画像を用意できないときは gpui の通知を使う。送信直前にも通知設定と購読を確かめる。
 - 記事の画像の先読み (`Services::prefetch_images`) は、キャッシュにない画像を先に取り、確かめてから 24 時間たった
   画像 (参照も普通の URL も) を古い順に 32 枚・64 MB まで条件付きで確かめ直す。失敗した確かめ直しはメモリで
   待たせる (`ImageFailure`)。入れた・入れ直した鍵は `ServiceEvent::ImagesCached { available, changed }` で画面へ送る。

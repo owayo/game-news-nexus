@@ -5,9 +5,12 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+use gnn_fetch::ImageCache;
+use image::GenericImageView as _;
 use image::imageops::FilterType;
 
 #[cfg(windows)]
@@ -94,6 +97,51 @@ pub fn save_cropped(
     Ok(path)
 }
 
+/// 通知に渡す PNG を作る。macOS は添付したファイルを移動するので、手元のアイコンも
+/// キャッシュの画像も直接渡さない。通知のためだけに通信はしない。
+pub fn notification_icon(cache: &ImageCache, dir: &Path, icon: &str) -> Result<PathBuf> {
+    let icon = icon.trim();
+    let image = if icon.starts_with("https://") || icon.starts_with("http://") {
+        let cached = cache.read_checked(icon);
+        decode_icon(
+            cached
+                .state
+                .bytes()
+                .context("アイコンをキャッシュから読めません")?,
+        )?
+    } else {
+        let path = if icon.starts_with("file://") {
+            url::Url::parse(icon)?
+                .to_file_path()
+                .ok()
+                .context("アイコンのパスが不正です")?
+        } else {
+            PathBuf::from(icon)
+        };
+        decode_icon(&fs::read(path)?)?
+    };
+    // 一覧と同じく中央の正方形を使う。ICO や WebP も OS が読める PNG にそろえる。
+    let (w, h) = image.dimensions();
+    let side = w.min(h);
+    let square = image.view((w - side) / 2, (h - side) / 2, side, side);
+    let png = gnn_icons::resize_icon(&*square, 128);
+    fs::create_dir_all(dir)?;
+    let id = getrandom::u64().map_err(|err| anyhow::anyhow!("{err}"))?;
+    let path = dir.join(format!("{id:016x}.png"));
+    png.save(&path)?;
+    Ok(path)
+}
+
+fn decode_icon(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+
 /// 作ったばかりのアイコンは消さない。切り抜いて保存してから購読に書くまでの間に、
 /// ほかの変更で片付けが走っても消えないようにする。
 const PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -104,7 +152,7 @@ pub fn prune(icons_dir: &Path, in_use: &[String]) -> Result<usize> {
     prune_older_than(icons_dir, in_use, PRUNE_GRACE)
 }
 
-fn prune_older_than(
+pub(crate) fn prune_older_than(
     icons_dir: &Path,
     in_use: &[String],
     grace: std::time::Duration,
@@ -143,6 +191,55 @@ fn prune_older_than(
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn notification_converts_a_cached_favicon_and_rejects_damaged_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImageCache::new(dir.path().join("images"));
+        let output = dir.path().join("notification-icons");
+        let url = "https://example.com/favicon.ico";
+        assert!(notification_icon(&cache, &output, url).is_err());
+        cache
+            .write(url, include_bytes!("../assets/icons/app.ico"))
+            .unwrap();
+        let path = notification_icon(&cache, &output, &format!(" {url}#icon ")).unwrap();
+        assert_eq!(path.extension().unwrap(), "png");
+        assert_eq!(image::open(&path).unwrap().dimensions(), (128, 128));
+        // 画像としては読めても、保存時の情報と違っていれば通知に使わない。
+        fs::write(
+            cache.path_for(url),
+            include_bytes!("../assets/icons/tray.png"),
+        )
+        .unwrap();
+        assert!(notification_icon(&cache, &output, url).is_err());
+        cache.write(url, b"invalid").unwrap();
+        assert!(notification_icon(&cache, &output, url).is_err());
+    }
+
+    #[test]
+    fn notification_copies_the_center_without_moving_the_local_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImageCache::new(dir.path().join("images"));
+        let output = dir.path().join("notification-icons");
+        let path = dir.path().join("ゲーム #1.png");
+        let image = image::RgbaImage::from_fn(256, 128, |x, _| {
+            if (64..192).contains(&x) {
+                image::Rgba([0, 0, 255, 128])
+            } else {
+                image::Rgba([255, 0, 0, 255])
+            }
+        });
+        image.save(&path).unwrap();
+        let first = notification_icon(&cache, &output, path.to_str().unwrap()).unwrap();
+        let url = url::Url::from_file_path(&path).unwrap();
+        let second = notification_icon(&cache, &output, url.as_str()).unwrap();
+        assert_ne!(first, second);
+        fs::remove_file(first).unwrap();
+        assert_eq!(image::open(path).unwrap().into_rgba8(), image);
+        let saved = image::open(second).unwrap().into_rgba8();
+        assert_eq!(saved.dimensions(), (128, 128));
+        assert!(saved.pixels().all(|p| p.0 == [0, 0, 255, 128]));
+    }
 
     #[test]
     fn selection_starts_centered_and_stays_inside() {
