@@ -3,3 +3,6 @@ crates/gnn-cli
 crates/gnn-core
 crates/gnn-fetch
 crates/gnn-schedule
+tools/dict
+tools/icons
+tools/licenses
