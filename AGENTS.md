@@ -3,6 +3,9 @@
 構成、UI・取得・保存の制約、配布手順は [開発ガイド](AGENT_GUIDE.md) を参照する。
 
 - ツールと辞書は `make setup` で用意する。Windows では `mise install` と `mise run dict` も使える。
+- Rust の版は `mise.toml` で固定し、`Cargo.toml` の `workspace.package.rust-version` はそのメジャー・マイナーに合わせる。
+  [依存とツールの更新](docs/development.md#依存とツールの更新)では、ライブラリの更新が 0 件でも
+  ルートで `depup --github-actions --dry-run --diff` を確認してから `depup --github-actions` を実行する。
 - 検証は `mise run lint`、`mise run test`、`mise run licenses -- --check`。配信用の取得定義は隣の `game-news-nexus-config` で管理し、`mise run catalog-check` で検査する。
 - 動作確認には一時ディレクトリを `GNN_HOME` に指定し、利用者のデータを使わない。
 - 画面はお知らせ・今日の予定・ソース・設定。`GNN_DEV_PAGE` は `news`・`agenda`・`sources`・`settings` を使う。

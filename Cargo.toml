@@ -8,7 +8,7 @@ edition = "2024"
 license = "MIT"
 authors = ["Yohei"]
 repository = "https://github.com/owayo/game-news-nexus"
-rust-version = "1.99"
+rust-version = "1.100"
 
 # 日本語の公式告知から日本語の予定を抽出するアプリ。
 [workspace.metadata.project-standard]
@@ -42,7 +42,7 @@ tracing-appender = "0.2.5"
 parking_lot = "0.13.0"
 directories = "6.0.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 reqwest = { version = "0.13.5", features = ["gzip", "brotli", "deflate", "cookies", "json"] }
 scraper = "0.29.0"
@@ -62,7 +62,7 @@ tar = "0.4.46"
 percent-encoding = "2.3.2"
 clap = { version = "4.6.10", features = ["derive"] }
 schemars = "1.2.3"
-hasami = { git = "https://github.com/owayo/hasami", tag = "v26.12.103", default-features = false, features = ["analyzer"] }
+hasami = { git = "https://github.com/owayo/hasami", tag = "v26.12.104", default-features = false, features = ["analyzer"] }
 gpui-kit = "0.13.0"
 tray-icon = "0.28.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }

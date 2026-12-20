@@ -262,7 +262,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
    END OF TERMS AND CONDITIONS
 ````
 
-- [hasami 26.12.103](https://github.com/owayo/hasami)
+- [hasami 26.12.104](https://github.com/owayo/hasami)
 
 ````text
                                  Apache License
@@ -1843,7 +1843,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ````
 
-- [hasami 26.12.103](https://github.com/owayo/hasami)
+- [hasami 26.12.104](https://github.com/owayo/hasami)
 
 ````text
 Copyright (c) 2011-2013, The UniDic Consortium
@@ -4681,7 +4681,7 @@ DEALINGS IN THE SOFTWARE.
 ````
 
 - [hyper-rustls 0.27.10](https://crates.io/crates/hyper-rustls/0.27.10)
-- [rustls 0.23.46](https://crates.io/crates/rustls/0.23.46)
+- [rustls 0.23.49](https://crates.io/crates/rustls/0.23.49)
 
 ````text
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -7775,7 +7775,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [hasami 26.12.103](https://github.com/owayo/hasami)
+- [hasami 26.12.104](https://github.com/owayo/hasami)
 
 ````text
 MIT License
@@ -7875,7 +7875,7 @@ SOFTWARE.
 ````
 
 - [tokio-util 0.7.20](https://crates.io/crates/tokio-util/0.7.20)
-- [tokio 1.54.1](https://crates.io/crates/tokio/1.54.1)
+- [tokio 1.54.2](https://crates.io/crates/tokio/1.54.2)
 
 ````text
 MIT License
@@ -11023,7 +11023,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## Nara Institute of Science and Technology License (2003) (NAIST-2003)
 
-- [hasami 26.12.103](https://github.com/owayo/hasami)
+- [hasami 26.12.104](https://github.com/owayo/hasami)
 
 ````text
 hasami: 文分割の組み込みの例外表の NOTICE

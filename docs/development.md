@@ -2,25 +2,82 @@
 
 ## ソースから動かす
 
-ツールのバージョンは [mise](https://mise.jdx.dev) で固定しています。
+Game News Nexus は Rust と [gpui](https://gpui.rs)（[gpui-kit](https://gpui-kit.com)）で作っています。ビルドには [mise](https://mise.jdx.dev/) と、Windows では MSVC の x64 ビルド環境、macOS では Xcode Command Line Tools が必要です。
 
 ```bash
+git clone https://github.com/owayo/game-news-nexus.git
+cd game-news-nexus
 mise install
 ```
+
+動作確認用の設定と記事を普段のデータから分けるには、起動前に環境変数 `GNN_HOME` に一時ディレクトリを指定します。
 
 ```bash
 mise run run
 ```
 
-ビルドするタスク (`build`・`run`・`test`・`lint`・`release`・`fetch-once`) は、先に予定の読み取りに使う辞書 (hasami のリリースの IPAdic、約 15 MB) を `crates/gnn-schedule/dict/` に取得します (`mise run dict`)。 `crates/gnn-schedule/dict/bundled.json` に固定した大きさと SHA-256 で照らし、2 回目からは照合だけです。 `cargo` を直接使うときは、先に `mise run dict` を実行してください。
+ビルドするタスク (`build`・`run`・`test`・`lint`・`release`・`fetch-once`) は最初に `mise run dict` を実行します。予定の読み取りに使う辞書 (IPAdic、約 15 MB) を hasami のリリースから `crates/gnn-schedule/dict/` に取得し、`bundled.json` に記録した大きさと SHA-256 で照合します。辞書が一致すれば再取得しません。`cargo` を直接使うときは、先に `mise run dict` を実行してください。
 
-リリース版のビルド:
+リリース版をビルドするには次のコマンドを使います。
 
 ```bash
 mise run release
 ```
 
-`target/release/game-news-nexus.exe` (macOS は `target/release/game-news-nexus`) ができます。辞書も埋め込むので、 1 つの実行ファイルで動きます。インストーラーと DMG の作り方は「開発」の「配布物を作る」にあります。
+`target/release/game-news-nexus.exe` (macOS は `target/release/game-news-nexus`) ができます。辞書も埋め込むので、1 つの実行ファイルで動きます。インストーラーと DMG の作り方は[配布物を作る](#配布物を作る)を参照してください。
+
+### 手元にインストールする
+
+Windows ではエクスプローラーから `install.bat` を実行できます。[Inno Setup の準備と更新時の動作](#配布物を作る)を確認してください。
+
+macOS では次のコマンドでビルドし、アプリを `/Applications` に入れます。場所を変えるには `INSTALL_DIR` を指定します (例 `make install INSTALL_DIR="$HOME/Applications"`)。
+
+```bash
+make install
+```
+
+## 開発用コマンド
+
+<!-- standard:dev:start -->
+[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
+
+```bash
+make setup   # ツールチェーン (mise) と依存を取得する
+make ci      # CI と同じ検査 (書き換えない)
+```
+
+| コマンド | 説明 |
+|---|---|
+| `make setup` | ツールチェーン (mise) と依存を取得する |
+| `make build` | デバッグ版をビルドする |
+| `make release` | リリース版をビルドする |
+| `make bundle` | リリース版をアプリにまとめる |
+| `make dev` | デバッグ版のアプリを起動する |
+| `make test` | テストを実行する |
+| `make lint` | clippy を警告ゼロで通す |
+| `make fmt` | コードを整形する (書き換える) |
+| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
+| `make check` | 整形と静的検査 (書き換えない) |
+| `make ci` | CI と同じ検査 (書き換えない) |
+| `make install` | リリース版のアプリを INSTALL_DIR に入れる |
+| `make uninstall` | INSTALL_DIR からアプリを取り除く |
+| `make clean` | ビルド成果物を消す |
+
+`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
+<!-- standard:dev:end -->
+
+### プロジェクト固有のタスク
+
+| コマンド | 内容 |
+| --- | --- |
+| `mise run run` | アプリを起動 |
+| `mise run catalog-check` | 隣にクローンした game-news-nexus-config を検査 |
+| `mise run icons` | アプリアイコンを書き出す |
+| `mise run licenses -- --check` | 第三者のライセンスの一覧を確認 |
+| `mise run installer` | Windows のインストーラーを作成 |
+| `mise run dmg` | macOS の DMG を作成 |
+
+性能の測定方法と結果は、[購読の更新](benchmarks/subscriptions.md)と[検索と強調表示](benchmarks/search.md)にまとめています。
 
 ## 構成と検証
 
@@ -89,9 +146,11 @@ Windows のインストーラー (Inno Setup) と macOS の DMG は、リリー�
 
 Windows では Inno Setup 6.3 以降が必要です。Winget では `winget install --id JRSoftware.InnoSetup -e` で入れられます。
 
-手元の Windows に入れるときは、リポジトリの `install.bat` を実行します。mise と MSVC の x64 ビルド環境が必要です。Inno Setup が見つからなければ、公式のポータブル版を取得して SHA-256 を確認し、Cargo の出力先の `tools/` に置きます。リリースビルドとインストーラーの作成が済むと、更新先で起動中のアプリを `taskkill /F` で終了させ、確認画面を出さずに現在のユーザー向けに上書きします。更新前に動いていたアプリはトレイに起動し直します。最後にインストール先の実行ファイルをビルドしたものと照合します。Inno Setup を任意の場所に置いた場合は、環境変数 `ISCC` に `ISCC.exe` のパスを指定できます。
+Windows の `install.bat` は、Inno Setup が見つからなければ公式のポータブル版を取得し、SHA-256 を確認して Cargo の出力先の `tools/` に置きます。Inno Setup を任意の場所に置いた場合は、環境変数 `ISCC` に `ISCC.exe` のパスを指定できます。
 
-インストーラーの作成だけを行う場合は、次のコマンドを使います。
+ビルドとインストーラーの作成が済むと、`install.bat` は更新先で起動中のアプリを `taskkill /F` で終了させます。現在のユーザー向けに確認画面なしで上書きし、更新前に動いていたアプリはトレイに戻ります。最後にインストール先の実行ファイルをビルドしたものと照合します。
+
+インストーラーだけを作る場合は、次のコマンドを使います。
 
 ```powershell
 mise run dict
@@ -99,7 +158,7 @@ mise run release
 mise run installer
 ```
 
-macOS (Apple Silicon。ad-hoc で署名し、公証はしません。`mise run bundle` は .app だけを作ります):
+macOS (Apple Silicon) では次のコマンドで DMG を作ります。配布用のアプリは ad-hoc で署名し、公証はしません。`.app` だけを作る場合は、最後に `mise run bundle` を使います。
 
 ```bash
 mise run dict
@@ -121,7 +180,9 @@ mise run dmg
 
 ### 第三者のライセンスの一覧
 
-配布物には `LICENSE` と `crates/gnn-app/assets/licenses/` をそのまま入れます (Windows は入れた場所の `licenses`、 macOS は `Game News Nexus.app/Contents/Resources/licenses`)。実行ファイルに組み込んだ Rust のクレート (間接の依存を含む約 550 個) のライセンスの一覧 `THIRD_PARTY_LICENSES.md` は [cargo-about](https://github.com/EmbarkStudios/cargo-about) で作ってコミットしてあり、依存か `packaging/licenses/` を変えたら作り直します (古いままだと CI が止まります)。
+配布物には `LICENSE` と `crates/gnn-app/assets/licenses/` をそのまま入れます。Windows ではインストール先の `licenses`、macOS では `Game News Nexus.app/Contents/Resources/licenses` にあります。
+
+実行ファイルに組み込む Rust のクレートは間接の依存を含めて約 550 個あります。[cargo-about](https://github.com/EmbarkStudios/cargo-about) でライセンス一覧 `THIRD_PARTY_LICENSES.md` を作り、リポジトリに含めています。依存か `packaging/licenses/` を変えたら作り直してください。古いままだと CI が止まります。
 
 ```bash
 mise run licenses
@@ -148,8 +209,16 @@ mise run licenses
 - 配布物の CI では代わりの実行ファイルでインストーラーと DMG を作ります。Windows ではインストール・起動中の更新・アンインストールも試します。起動中のアプリは `--quit` で終了させ、応答しない場合の終了処理も確認します。ワークフローとシェルスクリプトは `mise run lint-scripts` (actionlint・shellcheck) で検査します。
 - リリースは、Actions の「Release」を `main` で実行します (`dry_run` にすると版の計算だけ)。CI が通ったコミットからだけ出し、 版を日本時間の `yy.m.連番` (連番は月ごとに 100 から) で決めて `Cargo.toml` と `Cargo.lock` に書き、タグを付けます。 Windows のインストーラー・macOS の DMG・`SHA256SUMS-<version>.txt` を Release に添付し、公開した添付を照らします。
 
-依存とツールの更新は [depup](https://github.com/owayo/depup) で行います。依存を上げたら、クレートのライセンスの一覧も 作り直します (`mise run licenses`)。mise のタスクごとに固定したツール (`lint-scripts` の actionlint・shellcheck と `licenses` の cargo-about) は depup が上げないので、公開から 14 日以上たった版に手で上げます。
+### 依存とツールの更新
+
+[depup](https://github.com/owayo/depup) で依存とツールを更新します。ライブラリの更新が 0 件でも、リポジトリのルートで GitHub Actions の差分を確認し、別のコマンドで適用します。
 
 ```bash
-depup
+depup --install
+depup --github-actions --dry-run --diff
+depup --github-actions
 ```
+
+hasami を更新したときは、`Cargo.toml` と `Cargo.lock` のタグに合わせて[辞書の固定情報](../crates/gnn-schedule/dict/README.md)を更新し、`mise run dict` を実行します。依存を更新したら `mise run licenses` でライセンス一覧を作り直します。
+
+mise のタスクに固定したツールは depup の更新対象外です。`lint-scripts` の actionlint・shellcheck と `licenses` の cargo-about は、公開から 14 日以上たった版に手で上げます。

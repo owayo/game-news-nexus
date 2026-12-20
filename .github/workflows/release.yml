@@ -329,7 +329,7 @@ jobs:
 
       # タイトルはタグ名だけ。本文は導入の手順で、変更点は generate_release_notes が後ろに足す
       - name: Create the release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           name: ${{ needs.prepare-release.outputs.tag }}
@@ -339,9 +339,9 @@ jobs:
             | 環境 | 添付 |
             |---|---|
             | Windows 10 / 11 (x64) | `game-news-nexus-${{ needs.prepare-release.outputs.version }}-windows-x64-setup.exe` |
-            | macOS (Apple Silicon) | `game-news-nexus-${{ needs.prepare-release.outputs.version }}-macos-arm64.dmg` |
+            | macOS 11.0 以降 (Apple Silicon) | `game-news-nexus-${{ needs.prepare-release.outputs.version }}-macos-arm64.dmg` |
 
-            添付のチェックサムは `SHA256SUMS-${{ needs.prepare-release.outputs.version }}.txt` にあります。どちらもコード署名と Apple の公証をしていないので、初めて開くときに OS の確認が出ます。
+            添付のチェックサムは `SHA256SUMS-${{ needs.prepare-release.outputs.version }}.txt` にあります。Windows のインストーラーは未署名です。macOS のアプリは ad-hoc 署名で、Apple の公証を受けていません。初めて開くときに OS の確認が出る場合があります。
 
             ### Windows
 

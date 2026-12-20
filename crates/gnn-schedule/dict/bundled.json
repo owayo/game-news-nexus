@@ -1,16 +1,16 @@
 {
-  "hasami_tag": "v26.12.103",
+  "hasami_tag": "v26.12.104",
   "format_version": 6,
   "dictionary": {
     "name": "ipadic",
     "summary": "IPAdic",
     "file": "ipadic.hsd",
     "size": 15714338,
-    "sha256": "de77f346775b67e1932b8fcf3fc5bd51baa92d017f0ad3889409187aecf4e3ad",
+    "sha256": "f2c5e56b300fae5767a6d559dc0f1b6d454218aa8b3db4fa7033ebc321396b3e",
     "compressed": {
       "file": "ipadic.hsd.zst",
-      "size": 5807170,
-      "sha256": "53b9c1fe706ff30e66a354ff14bfbfbf2eabadb9a7a4c87f2126043eebb20ca6"
+      "size": 5807059,
+      "sha256": "ecaa3c6ae4318e0bac33fc9fd44a4b4ac41622b1f997785437c9614f94ea10bd"
     },
     "sources": "ipadic@61b90ba6e669"
   }
