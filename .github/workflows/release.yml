@@ -145,7 +145,7 @@ jobs:
           fi
 
           # [workspace.package] の version の行だけを書き換える。各クレートは version.workspace = true で継ぐ
-          sed -i "/^\[workspace\.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"${VERSION}\"/" Cargo.toml
+          sed -i "/^\[workspace\.package\]/,/^\[/ s/^version = \"[0-9.]*\"/version = \"${VERSION}\"/" Cargo.toml
           test "$(read_version)" = "${VERSION}"
           # Cargo.lock は自分のクレートの版だけを合わせる (lockfile を作り直すと全依存が最新へ解決し直され、
           # CI で確かめていない版が配布物に入る)
