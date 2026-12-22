@@ -185,7 +185,37 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
             reference: false,
         };
         for &candidate in &candidates {
-            let candidate_sense = noun_sense(&parse.chunks[candidate].bare);
+            // 「イベントの後編を開始」では「後編」を修飾するイベント名を対象にする。
+            let part = &parse.chunks[candidate];
+            let candidate = if clause.action == Some(Action::Start)
+                && part.marker() == Marker::Wo
+                && matches!(part.bare.as_str(), "前編" | "後編")
+            {
+                parse
+                    .modifiers(candidate)
+                    .into_iter()
+                    .find(|&noun| {
+                        let modifier = &parse.chunks[noun];
+                        modifier.marker() == Marker::No
+                            && matches!(noun_sense(&modifier.bare).kind, TargetKind::Other { .. })
+                    })
+                    .unwrap_or(candidate)
+            } else {
+                candidate
+            };
+            let chunk = &parse.chunks[candidate];
+            let mut candidate_sense = noun_sense(&chunk.bare);
+            // 「クエスト」は作品名や更新の説明にもある。「～を開催」の目的語のときだけ補う。
+            if candidate_sense.kind == TargetKind::None
+                && chunk.marker() == Marker::Wo
+                && pred.lemma == "開催"
+                && chunk.bare.contains("クエスト")
+            {
+                candidate_sense.kind = TargetKind::Other {
+                    kind: PeriodKind::Event,
+                    generic: false,
+                };
+            }
             if candidate_sense.reference && candidate != clause.pred {
                 continue;
             }
@@ -210,10 +240,10 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
                 chunk.kind == ChunkKind::Noun
                     && candidate_sense.kind == TargetKind::None
                     && !candidate_sense.reference
-                    && matches!(
+                    && (matches!(
                         chunk.marker(),
                         Marker::Ga | Marker::Wa | Marker::Wo | Marker::Mo
-                    )
+                    ) || matches!(clause.relation, Relation::Relative(noun) if noun == candidate && chunk.marker() == Marker::Ni))
                     && chunk.bare.chars().count() >= 2
             });
         let mut role = None;
@@ -329,6 +359,12 @@ pub(crate) fn from_parse(parse: &Parse, span: Range<usize>, text: &str) -> Vec<R
                 .iter()
                 .any(|&arg| parse.chunks[arg].text.ends_with("未定"));
         let mut action = clause.action;
+        // 「予定どおり開催」は開催の表明。「予定」だけでメンテナンスの予告にしない。
+        if (action == Some(Action::Plan) && pred.lemma == "開催")
+            || (pred.lemma == "決定" && target_text.ends_with("開催"))
+        {
+            action = Some(Action::Hold);
+        }
         if pred.copula && pred.text.contains("未定") {
             action = None;
         }

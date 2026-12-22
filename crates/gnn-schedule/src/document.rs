@@ -65,7 +65,7 @@ impl Line {
     pub fn heading_text(&self) -> &str {
         let text = self.text().trim();
         let text = text.trim_start_matches(|ch: char| {
-            ch.is_whitespace() || HEADING_MARKS.contains(ch) || ITEM_MARKS.contains(ch)
+            ch.is_whitespace() || HEADING_MARKS.contains(ch) || ITEM_MARKS.contains(ch) || ch == '※'
         });
         text.trim_end_matches(|ch: char| {
             ch.is_whitespace() || HEADING_CLOSERS.contains(ch) || matches!(ch, ':' | '〓')
@@ -96,9 +96,9 @@ pub(crate) struct Region {
 }
 
 /// 見出しの記号 (行の先頭に来る)。
-const HEADING_MARKS: &str = "■□◆◇▼▽▲△●○◎◼◾▪▌▍▎▐〓★☆♦◉▶►〇【[<〈《≪「";
+const HEADING_MARKS: &str = "■□◆◇▼▽▲△●○◎◼◾▪▌▍▎▐〓★☆♦◉▶►〇【[<〈《≪「⭐✦";
 /// 見出しを閉じる括弧。
-const HEADING_CLOSERS: &str = "】]>〉》≫」";
+const HEADING_CLOSERS: &str = "】]>〉》≫」⭐✦";
 /// リスト項目の記号。
 pub(crate) const ITEM_MARKS: &str = "・•･‐◦";
 
@@ -539,13 +539,25 @@ fn classify(document: &mut Document) {
         let first = text.chars().next().unwrap_or(' ');
         let chars = text.chars().count();
         let ends_sentence = text.ends_with(['。', '!', '?', '！', '？']);
-        if is_bracket_heading(&text) {
+        // 「※お受け取り可能期間」の次の行は受取期間の値。注意書きの文は注記のままにする。
+        if is_bracket_heading(&text)
+            || text.strip_prefix('※').is_some_and(|label| {
+                let label = label.trim().trim_end_matches(':');
+                crate::lexicon::is_time_label(label)
+                    && crate::lexicon::period_kind(label)
+                        == Some(gnn_core::schedule::PeriodKind::Claim)
+            })
+        {
             line.kind = LineKind::Heading;
         } else if first == '※' || first == '*' || first == '＊' {
             line.kind = LineKind::Note;
         } else if ITEM_MARKS.contains(first) || line.kind == LineKind::Item {
             line.kind = LineKind::Item;
-        } else if (HEADING_MARKS.contains(first) && chars <= 48 && !ends_sentence)
+        } else if (HEADING_MARKS.contains(first)
+            && (!matches!(first, '⭐' | '✦')
+                || (text.ends_with(first) && crate::lexicon::is_time_label(line.heading_text())))
+            && chars <= 48
+            && !ends_sentence)
             || (text.ends_with(':') && chars <= 30 && !has_digit_before_colon(&text))
             // 記号のない短い項目名だけの行 (`開催期間` `メンテナンス時間`)。
             || (chars <= 16
@@ -871,6 +883,8 @@ pub(crate) fn units(document: &Document) -> Vec<Unit> {
 /// 文が次の行へ続く終わり方か (読点、`につきまして` `ですが` `のため` などの続く形)。
 fn continues(text: &str) -> bool {
     text.ends_with(['、', ','])
+        // 開始日時と区切りの直後で改行された範囲。次の日時は終端として同じ文で読む。
+        || (text.ends_with('~') && crate::temporal::starts_with_temporal(text))
         || [
             "につきまして",
             "につきましては",

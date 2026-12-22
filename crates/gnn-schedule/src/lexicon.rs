@@ -119,7 +119,8 @@ pub(crate) fn time_role(text: &str) -> Option<TimeRole> {
     // 形態素から来る名詞句には空白がないので、取り除いても変わらない。
     let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
     let text = compact.trim_end_matches(['(', ')', ' ', ':']);
-    if text.ends_with("対象") || text.ends_with("条件") {
+    if text.ends_with("対象") || text.ends_with("条件") || text.ends_with("ログイン日数")
+    {
         return Some(TimeRole::Eligibility);
     }
     if text.contains("予備日") {
@@ -382,8 +383,10 @@ pub(crate) fn period_kind_with_end(text: &str) -> Option<(usize, PeriodKind)> {
         ("スカウト", PeriodKind::Gacha),
         ("ピックアップ", PeriodKind::Gacha),
         ("変調", PeriodKind::Gacha),
+        ("集音", PeriodKind::Gacha),
+        ("集音(イベント)", PeriodKind::Gacha),
         ("イベント", PeriodKind::Event),
-        ("開催", PeriodKind::Event),
+        ("クエスト開催", PeriodKind::Event),
         ("解放", PeriodKind::Event),
         ("開放", PeriodKind::Event),
         ("公開", PeriodKind::Event),
@@ -432,11 +435,22 @@ pub(crate) fn period_kind_with_end(text: &str) -> Option<(usize, PeriodKind)> {
         ("使用期限", PeriodKind::Other),
         ("有効期限", PeriodKind::Other),
         ("有効期間", PeriodKind::Other),
+        ("事前ダウンロード", PeriodKind::Other),
+        ("事前DL", PeriodKind::Other),
+        // 「ガチャ開催期間」「ログインボーナスの開催」では開催の対象を優先する。
+        ("開催", PeriodKind::Event),
     ];
     let mut best: Option<(usize, PeriodKind)> = None;
     for (word, kind) in WORDS {
         if let Some(at) = text.rfind(word) {
             let end = at + word.len();
+            if *word == "開催"
+                && let Some((subject_end, _)) = best
+                && subject_end <= at
+                && matches!(text[subject_end..at].trim(), "" | "の" | "」" | "』")
+            {
+                continue;
+            }
             // 後ろの語ほど優先 (同じ位置なら長い語)。
             if best.is_none_or(|(best_end, _)| end > best_end) {
                 best = Some((end, *kind));

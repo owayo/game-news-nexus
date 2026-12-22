@@ -151,6 +151,8 @@ pub(crate) enum Anchor {
     MaintenanceUntil,
     /// `Ver.4.6アップデート後` `アップデート後`。
     UpdateAfter,
+    /// 日付に続く正式リリース後。時刻は告知されていない。
+    LaunchAfter,
 }
 
 /// 文字列の中の日時の表記を、前から順に拾う。
@@ -435,6 +437,10 @@ fn parse_anchor(cursor: &mut Cursor<'_>) -> Option<Anchor> {
     let save = cursor.pos;
     cursor.skip_spaces();
     cursor.eat("の");
+    if cursor.eat("正式リリース後") || cursor.eat("リリース後") || cursor.eat("サービス開始後")
+    {
+        return Some(Anchor::LaunchAfter);
+    }
     if !(cursor.eat("メンテナンス") || cursor.eat("メンテ")) {
         cursor.pos = save;
         return None;

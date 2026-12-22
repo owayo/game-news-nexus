@@ -503,6 +503,239 @@ fn case23_event_only() {
 }
 
 #[test]
+fn a_range_split_after_the_tilde_has_only_one_start() {
+    let schedule = read(
+        "冬のガチャと交換所",
+        "■ガチャ開催期間\n2026/12/10 12:00 ～\n2026/12/30 23:59\n\
+         ■メダル交換期間\n2026/12/10 12:00 ～\n2027/01/10 23:59",
+    );
+    for (kind, end) in [
+        (PeriodKind::Gacha, "2026-12-30 23:59"),
+        (PeriodKind::Claim, "2027-01-10 23:59"),
+    ] {
+        let rows = periods(&schedule, kind);
+        assert_eq!(rows.len(), 1, "{}", describe(&schedule));
+        assert_eq!(
+            instant(&rows[0].window.start),
+            Some(jst("2026-12-10 12:00"))
+        );
+        assert_eq!(instant(&rows[0].window.end), Some(jst(end)));
+    }
+}
+
+#[test]
+fn reporting_a_planned_reopening_does_not_confirm_completion() {
+    let schedule = read(
+        "緊急メンテナンスのお詫びと補填について",
+        "運営会社は本日、2026年11月3日から緊急メンテナンスが続く「空の島」のサービスを11月6日11:00頃に再開する予定だと発表した。",
+    );
+    let maintenance = only(&schedule);
+    assert_eq!(
+        maintenance.disposition,
+        Disposition::Scheduled,
+        "{}",
+        describe(&schedule)
+    );
+    assert_eq!(
+        instant(&maintenance.planned.end),
+        Some(jst("2026-11-06 11:00"))
+    );
+    assert!(maintenance.actual.end.value().is_none());
+}
+
+#[test]
+fn completion_prefix_in_the_title_overrides_the_word_execute() {
+    let schedule = read(
+        "【終了】臨時メンテナンス実施",
+        "○終了時間\n2026/11/05 16:00\n■実施日時\n2026/11/05 12:00 ～ 2026/11/05 16:00",
+    );
+    assert_eq!(
+        only(&schedule).disposition,
+        Disposition::Completed,
+        "{}",
+        describe(&schedule)
+    );
+}
+
+#[test]
+fn unrelated_times_do_not_schedule_another_maintenance() {
+    for extra in [
+        "【事前ダウンロード】\n✦事前ダウンロードの開始時間：2026年11月2日10:00（UTC+8）",
+        "また、11/8および11/9の「秋祭り」につきましては、予定どおり開催いたします。",
+        "10月2日より実施いたしましたアンケートにご協力いただいた皆様にお礼を配布しました。",
+        "■メンテナンス終了後の通算ログイン日数\n再開時から11/12 4:59までの期間を猶予期間といたします。",
+    ] {
+        let schedule = read(
+            "定期メンテナンスのお知らせ",
+            &format!("【メンテナンス日時】\n2026年11月5日10:00 ～ 2026年11月5日13:00\n\n{extra}"),
+        );
+        assert_eq!(
+            schedule.maintenance.len(),
+            1,
+            "{extra}\n{}",
+            describe(&schedule)
+        );
+        let window = &schedule.maintenance[0].planned;
+        assert_eq!(instant(&window.start), Some(jst("2026-11-05 10:00")));
+        assert_eq!(instant(&window.end), Some(jst("2026-11-05 13:00")));
+    }
+}
+
+#[test]
+fn period_heading_keeps_its_subject_next_to_a_sale() {
+    for (subject, kind) in [
+        ("ガチャ", PeriodKind::Gacha),
+        ("ログインボーナス", PeriodKind::Campaign),
+        ("召喚の", PeriodKind::Gacha),
+    ] {
+        let schedule = read(
+            "新登場のガチャとチケットパック販売",
+            &format!(
+                "◆{subject}開催期間\n2026年11月5日 12:00 ～ 11月12日 15:00まで\n\
+                 ◆チケットパック販売期間\n11月5日 12:00 ～ 11月9日 18:00まで\n\
+                 ◆ガチャポイント交換期間\n11月5日 12:00 ～ 11月19日 15:00まで"
+            ),
+        );
+        for (kind, end) in [
+            (kind, "2026-11-12 15:00"),
+            (PeriodKind::Sale, "2026-11-09 18:00"),
+            (PeriodKind::Claim, "2026-11-19 15:00"),
+        ] {
+            let found = periods(&schedule, kind);
+            assert_eq!(found.len(), 1, "{}", describe(&schedule));
+            assert_eq!(instant(&found[0].window.end), Some(jst(end)));
+        }
+        assert_eq!(schedule.periods.len(), 3);
+    }
+}
+
+#[test]
+fn period_after_launch_keeps_the_date_without_inventing_a_time() {
+    let schedule = read(
+        "年越しのお知らせ",
+        "⭐イベント期間⭐\n2026年12月22日 正式リリース後 ～ 2027年1月6日 9:00（JST）",
+    );
+    assert!(schedule.maintenance.is_empty());
+    let found = periods(&schedule, PeriodKind::Event);
+    assert_eq!(found.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        date(&found[0].window.start).unwrap().to_string(),
+        "2026-12-22"
+    );
+    assert_eq!(instant(&found[0].window.end), Some(jst("2027-01-06 09:00")));
+}
+
+#[test]
+fn period_heading_does_not_take_the_name_of_an_unrelated_item() {
+    let schedule = read(
+        "夏空ガチャ開催のお知らせ",
+        "■チケットパックも販売\n◆ガチャ開催期間\n11月6日 12:00 ～ 11月9日 18:00",
+    );
+    let draws = periods(&schedule, PeriodKind::Gacha);
+    assert_eq!(draws.len(), 1, "{}", describe(&schedule));
+    assert_eq!(draws[0].label.as_deref(), Some("夏空ガチャ"));
+}
+
+#[test]
+fn period_does_not_start_when_a_quest_is_just_updated() {
+    let schedule = read(
+        "メインクエストの追加について",
+        "本日、メインクエスト「船旅」に新しいステージを追加いたしました。",
+    );
+    assert!(schedule.periods.is_empty(), "{}", describe(&schedule));
+}
+
+#[test]
+fn period_of_a_reward_in_a_note_after_completion() {
+    for label in ["※お受け取り可能期間", "※お受け取り期間"] {
+        let schedule = read(
+            "メンテナンス完了のお知らせ",
+            &format!(
+                "11月5日 10:00より実施しておりましたメンテナンスは14:00に終了しました。\n\
+                 ◆メンテナンスのお礼\n・花びら 10個\n{label}\n\
+                 2026年11月5日 15:00 ～ 2026年11月12日 14:59まで"
+            ),
+        );
+        let claims = periods(&schedule, PeriodKind::Claim);
+        assert_eq!(claims.len(), 1, "{}", describe(&schedule));
+        assert_eq!(
+            instant(&claims[0].window.end),
+            Some(jst("2026-11-12 14:59"))
+        );
+        assert_eq!(schedule.maintenance.len(), 1);
+        assert_eq!(schedule.maintenance[0].disposition, Disposition::Completed);
+    }
+}
+
+#[test]
+fn period_of_a_limited_draw_with_an_event_qualifier() {
+    for title in [
+        "武器集音（イベント）「雪の杖」",
+        "武器集音（コラボ）「氷の盾」",
+    ] {
+        let schedule = read(
+            title,
+            "✦開催期間✦\n2026年11月7日11:00 ～ 2026年11月21日12:59（日本標準時）",
+        );
+        let found = periods(&schedule, PeriodKind::Gacha);
+        assert_eq!(found.len(), 1, "{}", describe(&schedule));
+        assert!(periods(&schedule, PeriodKind::Event).is_empty());
+    }
+}
+
+#[test]
+fn period_between_decorated_headings() {
+    let schedule = read(
+        "新しい挑戦",
+        "✦開催期間✦\n2026年11月7日11:00 ～ 2026年11月21日12:59（日本標準時）\n✦参加条件✦\nレベル5以上",
+    );
+    let events = periods(&schedule, PeriodKind::Event);
+    assert_eq!(events.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(&events[0].window.start),
+        Some(jst("2026-11-07 11:00"))
+    );
+    assert_eq!(
+        instant(&events[0].window.end),
+        Some(jst("2026-11-21 12:59"))
+    );
+}
+
+#[test]
+fn period_of_an_event_part_or_a_confirmed_opening() {
+    for body in [
+        "2026年11月6日メンテナンス後より\nイベント「海の大冒険」の後編を開始いたします。",
+        "2026年11月6日より、『山頂レイド』の開催が決定いたしました！",
+    ] {
+        let schedule = read("冒険のお知らせ", body);
+        assert!(schedule.maintenance.is_empty(), "{}", describe(&schedule));
+        let found = periods(&schedule, PeriodKind::Event);
+        assert_eq!(found.len(), 1, "{}", describe(&schedule));
+        assert_eq!(
+            date(&found[0].window.start).unwrap().to_string(),
+            "2026-11-06"
+        );
+    }
+    let report = read("更新内容", "11月6日より小説の後編を開始いたします。");
+    assert!(report.periods.is_empty());
+}
+
+#[test]
+fn period_of_a_named_quest_with_an_explicit_start() {
+    let schedule = read(
+        "イベント「青空の旅」の予告",
+        "2026年11月7日 13:00より、特別クエスト「山の頂へ」を開催いたします。",
+    );
+    let found = periods(&schedule, PeriodKind::Event);
+    assert_eq!(found.len(), 1, "{}", describe(&schedule));
+    assert_eq!(
+        instant(&found[0].window.start),
+        Some(jst("2026-11-07 13:00"))
+    );
+    assert!(found[0].window.end.value().is_none());
+}
+
+#[test]
 fn case24_after_maintenance_is_not_maintenance() {
     let schedule = read(
         "お知らせ",

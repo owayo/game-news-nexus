@@ -1723,6 +1723,14 @@ impl Reader<'_> {
             ) && reading.relation != ReadingRelation::Subordinate;
             // 時。
             for &(temporal, marker) in &reading.times {
+                // 「本日、明日11時に再開予定と発表」の「本日」は発表日。
+                if reading.action == Some(Action::Resume)
+                    && reading.mood == Mood::Plan
+                    && marker == Marker::None
+                    && reading.times.iter().any(|&(_, m)| m == Marker::Ni)
+                {
+                    continue;
+                }
                 let Some(value) = resolved.get(temporal) else {
                     continue;
                 };
@@ -2122,9 +2130,20 @@ impl Reader<'_> {
         target_text: Option<&str>,
     ) -> Option<String> {
         for (_, sense) in heading_senses {
-            if matches!(sense.noun.kind, TargetKind::Other { .. })
+            if let TargetKind::Other {
+                kind: heading,
+                generic,
+            } = sense.noun.kind
                 && !is_generic_label(&sense.label)
             {
+                // 開催の対象が題名と一致するとき、外側の販売見出しなどより題名を優先する。
+                if matches!(kind, PeriodKind::Gacha | PeriodKind::Campaign)
+                    && self.title_period == Some(kind)
+                    && !generic
+                    && heading != kind
+                {
+                    break;
+                }
                 return Some(clean_label(&sense.label));
             }
         }
@@ -2600,6 +2619,17 @@ fn place_time(
 
 /// 主節の動作から状態を決める。記述に何か足したら `true`。
 fn status_from(fact: &mut MaintFact, reading: &Reading, action: Action, title: bool) -> bool {
+    // 題名の「【終了】定期メンテナンス実施」では、末尾の実施より先頭の完了表示が新しい。
+    if title
+        && reading.nominal
+        && action == Action::Execute
+        && ["【終了】", "【完了】", "[終了]", "[完了]"]
+            .iter()
+            .any(|mark| reading.target_text.starts_with(mark))
+    {
+        fact.set_status(Status::Completed);
+        return true;
+    }
     let past = matches!(reading.tense, Tense::Past | Tense::PastProgressive);
     let progressive = matches!(reading.tense, Tense::Progressive | Tense::PastProgressive);
     let plan = reading.mood == Mood::Plan;
@@ -2607,6 +2637,9 @@ fn status_from(fact: &mut MaintFact, reading: &Reading, action: Action, title: b
         Action::End | Action::Resume => {
             if reading.negated {
                 fact.set_status(Status::Ongoing);
+            } else if action == Action::Resume && plan {
+                // 「再開する予定だと発表した」は発表が過去形でも再開は予定。
+                fact.set_status(Status::Announced);
             } else if past || progressive || title {
                 fact.set_status(Status::Completed);
             } else if !plan {
