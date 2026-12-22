@@ -22,6 +22,22 @@ pub fn normalize(text: &str) -> String {
 }
 
 fn push_normalized(out: &mut String, grapheme: &str) {
+    // 1 文字で 1 書記素を構成する場合だけ、変換不要な文字と ASCII を直接書く。
+    // 濁点や異体字セレクタが付く場合は、書記素全体を正規化する。
+    if let [byte] = grapheme.as_bytes() {
+        out.push(byte.to_ascii_lowercase() as char);
+        return;
+    }
+    // ひらがな、カタカナ、長音符、CJK 統合漢字のうち、単独で UTF-8 の 3 バイトになるもの。
+    if grapheme.len() == 3
+        && matches!(
+            grapheme.chars().next(),
+            Some('ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '\u{4e00}'..='\u{9fff}')
+        )
+    {
+        out.push_str(grapheme);
+        return;
+    }
     for ch in grapheme.nfkc() {
         for lower in ch.to_lowercase() {
             out.push(lower);
@@ -74,13 +90,15 @@ fn find_normalized(text: &str, needle: &str) -> Vec<Range<usize>> {
         }
     };
 
-    let mut matches = Vec::new();
+    let mut matches: Vec<Range<usize>> = Vec::new();
     for (start, _) in normalized.match_indices(needle) {
         let range = boundary(start).start..boundary(start + needle.len()).end;
-        if matches
-            .last()
-            .is_none_or(|previous: &Range<usize>| previous.end <= range.start)
+        // 同じ書記素に広がった一致は、後ろの一致だけが含む文字も残す。
+        if let Some(previous) = matches.last_mut()
+            && range.start < previous.end
         {
+            previous.end = previous.end.max(range.end);
+        } else {
             matches.push(range);
         }
     }
@@ -365,6 +383,30 @@ mod tests {
         assert_eq!(normalize("Maintenance"), "maintenance");
         assert_eq!(normalize("ΟΣ"), "οσ");
         assert_eq!(find_matches("ABCabc", "ＡｂＣ"), vec![0..3, 3..6]);
+    }
+
+    #[test]
+    fn normalizes_mixed_japanese_like_the_unicode_tables() {
+        // 全角文字を含め、書記素ごとに処理する経路を通す。
+        let mut text = String::from("ＡＢＣabcXYZ １２３ ｶﾞ か\u{3099} 葛\u{E0100} ㍿");
+        text.extend('ぁ'..='ヿ');
+        text.extend('\u{4e00}'..='\u{9fff}');
+        let expected: String = text
+            .graphemes(true)
+            .flat_map(|g| g.nfkc())
+            .flat_map(char::to_lowercase)
+            .collect();
+        assert_eq!(normalize(&text), expected);
+    }
+
+    #[test]
+    fn combines_matches_that_share_an_expanded_grapheme() {
+        // 「‼」は「!!」に展開される。前後の一致を元に戻すと真ん中の文字が重なる。
+        assert_eq!(
+            mark_html("<p>!‼! 続き</p>", "!!"),
+            "<p><mark>!‼!</mark> 続き</p>"
+        );
+        assert_eq!(mark_html("<p>ﬃ</p>", "f"), "<p><mark>ﬃ</mark></p>");
     }
 
     #[test]
