@@ -387,22 +387,31 @@ fn split_zone(text: &str) -> Option<(&str, Zone)> {
     })
 }
 
+// 「分」「秒」も時刻に含め、直後の時差を読み始める位置をそろえる。
+// 「9時05」のように「分」を省く書き方は、従来どおり分が 2 桁のときだけ読む。
+const CLOCK: &str = concat!(
+    r"(?P<hour>\d{1,2})\s*(?:",
+    r"時\s*(?P<jp_minute>\d{1,2})\s*分(?:\s*(?P<jp_second>\d{1,2})\s*秒)?",
+    r"|[:時]\s*(?P<minute>\d{2})(?::(?P<second>\d{2})(?:[.,]\d+)?)?)",
+);
+
+fn date_with_time(date: &str, separator: &str) -> Regex {
+    let weekday = r"(?:\s*[(（][^)）]{1,4}[)）])?";
+    Regex::new(&format!(r"{date}{weekday}(?:{separator}{CLOCK})?")).expect("regex")
+}
+
 static FULL_DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    date_with_time(
         r"(?P<year>\d{4})\s*[年/.\-]\s*(?P<month>\d{1,2})\s*[月/.\-]\s*(?P<day>\d{1,2})\s*日?",
-        r"(?:\s*[(（][^)）]{1,4}[)）])?",
-        r"(?:(?:\s*|(?P<t>T))(?P<hour>\d{1,2})\s*[:時]\s*(?P<minute>\d{2})",
-        r"(?::(?P<second>\d{2})(?:[.,]\d+)?)?)?",
-    ))
-    .expect("regex")
+        r"(?:\s*|(?P<t>T))",
+    )
 });
 
 static MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?P<month>\d{1,2})\s*[月/]\s*(?P<day>\d{1,2})\s*日?(?:\s*[(（][^)）]{1,4}[)）])?",
-        r"(?:\s*(?P<hour>\d{1,2})\s*[:時]\s*(?P<minute>\d{2})(?::(?P<second>\d{2})(?:[.,]\d+)?)?)?",
-    ))
-    .expect("regex")
+    date_with_time(
+        r"(?P<month>\d{1,2})\s*[月/]\s*(?P<day>\d{1,2})\s*日?",
+        r"\s*",
+    )
 });
 
 /// 文中で見つけた日付 (と時刻)。
@@ -433,9 +442,9 @@ fn find_japanese(text: &str, ctx: DateContext) -> Option<Found> {
     };
     let time = caps
         .name("hour")
-        .zip(caps.name("minute"))
+        .zip(caps.name("minute").or_else(|| caps.name("jp_minute")))
         .and_then(|(hour, minute)| {
-            let second = match caps.name("second") {
+            let second = match caps.name("second").or_else(|| caps.name("jp_second")) {
                 Some(second) => second.as_str().parse().ok()?,
                 None => 0,
             };
@@ -453,9 +462,8 @@ fn find_japanese(text: &str, ctx: DateContext) -> Option<Found> {
 }
 
 /// 時間帯の終わりの時刻 (`12:00〜15:00 UTC` の `〜15:00`)。
-static RANGE_END: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*[~〜\-–—―]\s*\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?").expect("regex")
-});
+static RANGE_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^\s*[~〜\-–—―]\s*{CLOCK}")).expect("regex"));
 
 /// 文中の日本語の書き方の日時を読む (最後の手段)。時刻のすぐ後ろ (時間帯ならその終わりの時刻のすぐ後ろ) に
 /// 時差が書かれていればその時差で読み、どの時差か決められない名前なら推測せずに読まない。
@@ -608,6 +616,38 @@ mod tests {
         assert_eq!(
             parse("2026-11-06 00:00 UTC", ctx()),
             Some(Published::datetime(utc(2026, 11, 6, 0, 0)))
+        );
+    }
+
+    #[test]
+    fn reads_offsets_after_japanese_minutes_and_seconds() {
+        for (text, expected) in [
+            (
+                "2026年11月6日(金) 3時00分 (UTC) 更新",
+                utc(2026, 11, 6, 3, 0),
+            ),
+            ("１１月６日 ０時０分 ＵＴＣ", utc(2026, 11, 6, 0, 0)),
+            (
+                "公開 11/06 3時5分9秒 UTC",
+                utc(2026, 11, 6, 3, 5) + Duration::seconds(9),
+            ),
+            ("2026年11月6日 3時00分〜5時30分 UTC", utc(2026, 11, 6, 3, 0)),
+        ] {
+            assert_eq!(
+                parse(text, ctx()),
+                Some(Published::datetime(expected)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_guess_offsets_after_japanese_minutes() {
+        assert_eq!(parse("11月6日 3時00分 IST", ctx()), None);
+        assert_eq!(parse("2026年11月6日 3時00分～5時00分 (BST)", ctx()), None);
+        assert_eq!(
+            parse("11月6日 3時00分 更新 UTC", ctx()),
+            Some(Published::datetime(utc(2026, 11, 5, 18, 0)))
         );
     }
 
