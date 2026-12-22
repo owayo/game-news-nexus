@@ -22,12 +22,17 @@
   同じ処理内で再取得せず、ロック取得済みの内部関数を使う。
 - 投稿日時は書かれた時差で読み (決められない時差の名前は読まない)、数字だけの日時は桁の数で決める。
   日付だけの投稿日時はソースの地域時刻でその日のいちばん早い時刻にし、取得する期間は保存期間までにする。
+  「3時00分〜5時30分 UTC」のような時間帯では、終了時刻の後ろの時差を開始時刻にも適用する。
+  投稿日時の読み取りを変えたら `mise exec -- cargo test -p gnn-fetch dates::tests` で確認する。
 - 予定の読み取りの規則 (語・構文・統合・突き合わせ) を変えたら、`crates/gnn-schedule/src/lib.rs` の
   `RULES_VERSION` を上げる。hasami の更新時は `Cargo.toml`・`Cargo.lock`・`crates/gnn-schedule/dict/bundled.json`
   のタグをそろえ、`mise run dict` と `mise run licenses` で辞書とライセンスを更新する。
+  期間の見出しを変えたら、同じ記事の開催・販売・交換と、メンテナンス完了後の受け取り期間を
+  `mise exec -- cargo test -p gnn-schedule --test cases period_` で確認する。
 - 一覧の差し替えや記事内の画像の整理では、保存済みの ID や画像の鍵を読めなければ取得結果を保存しない。
   読み取りに失敗した行を飛ばすと、一部だけを照合した状態で記事や画像を削除してしまう。
 - 検索の正規化と強調表示を変えたときは、元の書記素の範囲を `mise exec -- cargo test -p gnn-core text::tests` で確認する。
+  正規化で 1 文字が複数に展開され、元の表記に戻した一致範囲が重なるときは、両方の範囲を合わせて強調する。
   [検索のベンチマーク](docs/benchmarks/search.md) で短い題名と長い本文を別々に測れる。
 - コード分析は `astro-sight`、コミットは日本語の Conventional Commits と詳細な本文を使う。
 - 購読更新の手動ベンチマークと測定条件は [docs/benchmarks/subscriptions.md](docs/benchmarks/subscriptions.md)。

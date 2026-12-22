@@ -94,7 +94,7 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 ## 守ること
 
 - **gpui-kit の API は推測で書かない。** 依存は `gpui-kit` だけ。シグネチャは
-  `~/.cargo/registry/src/*/gpui-pre-*`・`gpui-base-*`・`gpui-component-*` のソースか、
+  `~/.cargo/registry/src/*/gpui-0.3.*`・`gpui-base-*`・`gpui-component-*` のソースか、
   gpui-kit リポジトリの `skills/gpui-kit` と `examples` で確かめる。
 - アイコンは `gpui_kit::assets::IconName` (Lucide 全種) を使う。名前は
   `gpui-kit-assets-*/assets/icons/*.svg` で確かめる (`file-warning` などは改名されている)。
@@ -389,6 +389,12 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   起動時に読み直す)。
 - 予告番組や生放送は「配信」として読み、「今日の予定」に数える。番組や生放送を示す語を手がかりにする。
 - 本文の日時の読み取りの決まり (規則の版 4):
+  - 規則の版 14 では、`ガチャ開催期間` のような見出しは「開催」の直前の対象で分類する。同じ記事にある販売期間や
+    交換期間は別に読む。`※お受け取り可能期間` だけの行は次の日時の見出しにする。完了したメンテナンスの下に
+    あっても、その期間をメンテナンスにしない。日付のあとの「正式リリース後」は日付だけの起点として扱う。
+    同じ段落の日時が「～」直後で改行されていれば、次の行を期間の終わりとして読む。
+    題名が「【終了】」で始まるメンテナンスの実施報告は完了として扱う。事前ダウンロードの開始、
+    別の催しの開催、ログイン日数の説明にはメンテナンスの日時を引き継がせない。
   - 時刻だけの値は、同じ見出しの値・同じ段落の直前の単位で決まった日付を引き継ぐ (`▼メンテナンス日時` の
     次の行の `14:00~17:00`)。引き継ぐ日付がなければ投稿日を入れず、決めないままにする。日付だけの値は、
     同じ件の同じ日の時刻のある値で詳しくする。
@@ -521,8 +527,8 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   OS で違う文言は定数にして各モジュールに置く (`autostart::SETTING_LABEL`、`tray::CLOSE_TO_TRAY_LABEL`・
   `tray::START_IN_TRAY_LABEL`、常駐する場所の呼び名の `tray::resident_place!()`、`shortcut::NOTIFY_SETTING_LABEL`、
   `ui::actions::REFRESH_TOOLTIP`)。
-- Ctrl (macOS は ⌘) のキーは `ui/mod.rs` の `secondary!("r")` で書く。gpui-pre の `KeyBinding::new` に
-  `"secondary-r"` を渡すと起動時に panic する (0.3.11 で見つけ、0.3.14 でも OS を渡さないと読めないことを確かめた)。
+- Ctrl (macOS は ⌘) のキーは `ui/mod.rs` の `secondary!("r")` で書く。旧版の gpui-pre では `KeyBinding::new` に
+  `"secondary-r"` を渡すと起動時に panic した (0.3.11 で見つけ、0.3.14 でも OS を渡さないと読めないことを確かめた)。
 - ウィンドウを閉じる操作 (閉じるボタン・Ctrl+W・メニューの「閉じる」) は、`app::close_main_window` と
   `on_window_should_close` で同じ規則にする (「ウィンドウを閉じても残る」を切っていれば終了する)。
 - `--hidden` の 2 つ目の起動は、起動中のアプリにウィンドウを出させずに終わる (`instance::ask_primary_to_show` を
@@ -559,7 +565,7 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - キーやメニューの操作のハンドラ (`cx.on_action`) の中では、そのウィンドウを `update` できない (gpui が取り出して
   いる)。ウィンドウを触るときは `cx.defer` で後から行う (`macos.rs` の `with_active_window`)。
 - macOS 向けのビルドは Mac で行う。Windows からの `cargo check --target aarch64-apple-darwin` は、C のコードを含む
-  依存 (aws-lc-sys・libsqlite3-sys) と gpui-pre-apple のシェーダーの生成 (build.rs が macOS でだけ動く) で止まる。
+  依存 (aws-lc-sys・libsqlite3-sys) や GPUI のシェーダーの生成に macOS のビルド環境が必要になる。
 
 ### 配布物とリリース
 
