@@ -329,6 +329,32 @@ fn case13_duration_and_explicit_zone_differing_from_source() {
 }
 
 #[test]
+fn maintenance_duration_combines_hours_and_minutes() {
+    for duration in ["約1時間30分", "1時間30分程度", "約90分", "約1.5時間"] {
+        let schedule = read(
+            "メンテナンスのお知らせ",
+            &format!("■メンテナンス日時\n2026/11/06 14:00から{duration}を予定。"),
+        );
+        let planned = &only(&schedule).planned;
+        assert_eq!(
+            instant(&planned.start),
+            Some(jst("2026-11-06 14:00")),
+            "{duration}"
+        );
+        assert_eq!(
+            instant(&planned.end),
+            Some(jst("2026-11-06 15:30")),
+            "{duration}"
+        );
+        assert_eq!(
+            certainty(&planned.end),
+            Some(Certainty::Approximate),
+            "{duration}"
+        );
+    }
+}
+
+#[test]
 fn case14_update_with_duration_counts_as_downtime() {
     let schedule = read(
         "Ver.3.3アップデート詳細",
