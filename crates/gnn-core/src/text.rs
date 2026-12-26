@@ -1,5 +1,6 @@
 //! 検索用の正規化と、HTML からの文字列抽出。
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
@@ -10,6 +11,9 @@ use unicode_segmentation::UnicodeSegmentation;
 /// 全角英数と半角カナを揃え、大文字小文字を区別しない。書記素単位にするのは、
 /// 半角カナの濁点のような結合文字を、元の文字列の位置へ対応づけられるようにするため。
 pub fn normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     // 既に NFKC なら書記素ごとに分けず、各文字の小文字化だけで済む。
     if is_nfkc_quick(text.chars()) == IsNormalized::Yes {
         return text.chars().flat_map(char::to_lowercase).collect();
@@ -21,6 +25,14 @@ pub fn normalize(text: &str) -> String {
     out
 }
 
+/// 単独で 1 書記素を構成し、NFKC と小文字化で変わらない日本語の文字。
+fn plain_japanese(ch: char) -> bool {
+    matches!(
+        ch,
+        'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '\u{4e00}'..='\u{9fff}' | '、' | '。' | '「' | '」' | '・'
+    )
+}
+
 fn push_normalized(out: &mut String, grapheme: &str) {
     // 1 文字で 1 書記素を構成する場合だけ、変換不要な文字と ASCII を直接書く。
     // 濁点や異体字セレクタが付く場合は、書記素全体を正規化する。
@@ -28,13 +40,7 @@ fn push_normalized(out: &mut String, grapheme: &str) {
         out.push(byte.to_ascii_lowercase() as char);
         return;
     }
-    // ひらがな、カタカナ、長音符、CJK 統合漢字のうち、単独で UTF-8 の 3 バイトになるもの。
-    if grapheme.len() == 3
-        && matches!(
-            grapheme.chars().next(),
-            Some('ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '\u{4e00}'..='\u{9fff}')
-        )
-    {
+    if grapheme.len() == 3 && grapheme.chars().next().is_some_and(plain_japanese) {
         out.push_str(grapheme);
         return;
     }
@@ -56,8 +62,11 @@ fn find_normalized(text: &str, needle: &str) -> Vec<Range<usize>> {
     if needle.is_empty() {
         return Vec::new();
     }
-    // ASCII だけなら小文字化してもバイト位置はそのまま。CRLF は 1 書記素なので通常の経路に残す。
-    if text.is_ascii() && !text.contains("\r\n") {
+    // 位置が変わらない文字だけなら書記素の分割と元の位置の記録を省く。
+    // 濁点や異体字セレクタ、CR (CRLF で 1 書記素) があれば元の範囲を調べる。
+    if (text.is_ascii() || text.chars().all(|ch| ch.is_ascii() || plain_japanese(ch)))
+        && !text.contains('\r')
+    {
         return text
             .to_ascii_lowercase()
             .match_indices(needle)
@@ -230,7 +239,7 @@ const BLOCK_TAGS: &[&str] = &[
 ];
 
 fn push_text(out: &mut String, raw: &str) {
-    let decoded = decode_entities(raw);
+    let decoded = decoded_text(raw);
     for ch in decoded.chars() {
         // 改行も含め、空白の並びは 1 つの空白にする。改行はブロック要素と <br> だけで作る。
         if ch.is_whitespace() {
@@ -260,8 +269,13 @@ fn push_separator(out: &mut String) {
 
 /// HTML の文字参照を戻す。
 pub fn decode_entities(raw: &str) -> String {
+    decoded_text(raw).into_owned()
+}
+
+// 文字参照がなければ、テキストノードを読み取るだけのために複製しない。
+fn decoded_text(raw: &str) -> Cow<'_, str> {
     if !raw.contains('&') {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -306,7 +320,7 @@ pub fn decode_entities(raw: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// HTML の文字の部分で `query` に一致する箇所を `<mark>` で囲む。タグの中は触らない。
@@ -340,7 +354,7 @@ pub fn mark_html(html: &str, query: &str) -> String {
 }
 
 fn mark_text(out: &mut String, escaped: &str, needle: &str) {
-    let text = decode_entities(escaped);
+    let text = decoded_text(escaped);
     let matches = find_normalized(&text, needle);
     if matches.is_empty() {
         out.push_str(escaped);
@@ -348,18 +362,23 @@ fn mark_text(out: &mut String, escaped: &str, needle: &str) {
     }
     let mut last = 0;
     for range in matches {
-        out.push_str(&escape_html(&text[last..range.start]));
+        push_escaped(out, &text[last..range.start]);
         out.push_str("<mark>");
-        out.push_str(&escape_html(&text[range.clone()]));
+        push_escaped(out, &text[range.clone()]);
         out.push_str("</mark>");
         last = range.end;
     }
-    out.push_str(&escape_html(&text[last..]));
+    push_escaped(out, &text[last..]);
 }
 
 /// HTML の特殊文字を逃がす。
 pub fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    push_escaped(&mut out, text);
+    out
+}
+
+fn push_escaped(out: &mut String, text: &str) {
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -370,7 +389,6 @@ pub fn escape_html(text: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -399,6 +417,26 @@ mod tests {
             .flat_map(char::to_lowercase)
             .collect();
         assert_eq!(normalize(&text), expected);
+    }
+
+    #[test]
+    fn matches_keep_byte_positions_in_mixed_titles() {
+        let title = "「予告」ABC・第二弾、abc。";
+        let matches = find_matches(title, "ＡＢＣ");
+        assert_eq!(matches, vec![12..15, 30..33]);
+        // 異体字セレクタの途中や結合された濁点の手前で強調を切らない。
+        let text = "葛\u{E0100}とか\u{3099}く";
+        assert_eq!(&text[find_matches(text, "葛")[0].clone()], "葛\u{E0100}");
+        assert_eq!(&text[find_matches(text, "が")[0].clone()], "か\u{3099}");
+        assert!(find_matches("告知\r\n本文", "告知\n本文").is_empty());
+    }
+
+    #[test]
+    fn escapes_matches_and_surrounding_text_once() {
+        assert_eq!(
+            mark_html("<p>&lt;A&amp;B&gt; &amp;</p>", "&"),
+            "<p>&lt;A<mark>&amp;</mark>B&gt; <mark>&amp;</mark></p>"
+        );
     }
 
     #[test]
