@@ -936,6 +936,15 @@ impl Store {
         Ok(removed)
     }
 
+    /// 旧形式から取り込んだ記事かどうか。取得元が決める外部 ID だけでは判別できない。
+    pub fn is_legacy_entry(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT origin = 'legacy' FROM entries WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// 旧形式で書き出すための全お知らせ。新しい順。
     pub fn legacy_rows(&self) -> Result<Vec<(String, Entry)>> {
         let mut statement = self

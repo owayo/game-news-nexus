@@ -12,6 +12,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Datelike as _, NaiveDate};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::entry::{Entry, EntryDraft, Published, list_signature};
 
@@ -90,6 +91,58 @@ pub fn read_jsonl(path: &Path) -> Result<LegacyImport> {
     Ok(LegacyImport { rows, skipped })
 }
 
+/// 書き出した画像の名前。JSONL のあるフォルダ以外のパスは受け付けない。
+pub const IMAGE_PREFIX: &str = "game_info-image-";
+
+fn image_digest(name: &str) -> Option<&str> {
+    let (digest, extension) = name.strip_prefix(IMAGE_PREFIX)?.split_once('.')?;
+    (matches!(extension, "png" | "jpg" | "gif" | "webp" | "bmp" | "ico")
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(digest)
+}
+
+/// 旧形式で書き出した画像を読む。別のファイルへのリンクや、内容が違うものは使わない。
+pub fn read_image(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    let digest = image_digest(name)?;
+    let path = dir.join(name);
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    (hex::encode(Sha256::digest(&bytes)) == digest).then_some(bytes)
+}
+
+/// JSONL と同じフォルダに画像を置き、本文用の相対参照を返す。既存ファイルは上書きしない。
+pub fn write_image(dir: &Path, bytes: &[u8], extension: &str) -> Result<String> {
+    let name = format!(
+        "{IMAGE_PREFIX}{}.{extension}",
+        hex::encode(Sha256::digest(bytes))
+    );
+    anyhow::ensure!(image_digest(&name).is_some(), "画像の拡張子が不正です");
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(&name);
+    match File::create_new(&path) {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(err.into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::ensure!(
+                read_image(dir, &name).as_deref() == Some(bytes),
+                "{name} がすでにあり、画像の内容を確認できません"
+            );
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(name)
+}
+
 /// 旧形式で書き出す。新しい順に並べた記事と、記事ごとの `time_range` の日付
 /// (`agenda::legacy_dates` で予定の表から作る) を受け取る。
 pub fn write_jsonl(
@@ -127,6 +180,49 @@ mod tests {
     use crate::source::Channel;
     use crate::store::{EntryQuery, Store};
     use chrono::Utc;
+
+    #[test]
+    fn legacy_image_round_trip_needs_only_the_jsonl_and_its_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"image bytes";
+        let src = write_image(dir.path(), bytes, "png").unwrap();
+        assert_eq!(write_image(dir.path(), bytes, "png").unwrap(), src);
+        let body = format!(r#"<img src="{src}">"#);
+        let path = dir.path().join("game_info.jsonl");
+        let row = serde_json::json!({"game":"game","time":1770908400,"title":"告知","body":body});
+        std::fs::write(&path, row.to_string()).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .import_legacy(&read_jsonl(&path).unwrap().rows, Utc::now())
+            .unwrap();
+        write_jsonl(&path, &store.legacy_rows().unwrap(), &HashMap::new()).unwrap();
+        let loaded = read_jsonl(&path).unwrap();
+        assert_eq!(loaded.rows[0].1.body_html.as_ref(), Some(&body));
+        assert_eq!(read_image(dir.path(), &src).unwrap(), bytes);
+    }
+
+    #[test]
+    fn legacy_images_reject_other_paths_and_do_not_overwrite_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"image bytes";
+        let src = write_image(dir.path(), bytes, "png").unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(read_image(&child, &format!("../{src}")).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join(&src), child.join(&src)).unwrap();
+            assert!(read_image(&child, &src).is_none());
+            assert!(write_image(&child, bytes, "png").is_err());
+        }
+        assert!(read_image(dir.path(), &format!("./{src}")).is_none());
+        assert!(write_image(dir.path(), bytes, "png/../other").is_err());
+        let path = dir.path().join(&src);
+        std::fs::write(&path, b"other bytes").unwrap();
+        assert!(read_image(dir.path(), &src).is_none());
+        assert!(write_image(dir.path(), bytes, "png").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"other bytes");
+    }
 
     #[test]
     fn imports_and_exports_legacy_rows() {

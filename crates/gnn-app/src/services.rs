@@ -1779,18 +1779,9 @@ impl Services {
         {
             // 使わない成人向けのソースの記事と予定は書き出さない。
             let hidden = self.hidden_sources();
+            let images = self.0.images.clone();
             let result = self
-                .blocking(move |store| -> Result<()> {
-                    let mut rows = store.legacy_rows()?;
-                    rows.retain(|(source_id, _)| !hidden.contains(source_id));
-                    // 旧アプリの「今日・明日」の並べ替え用の日付は、予定の表から作る。
-                    let now = Utc::now();
-                    let mut items =
-                        store.agenda(None, now - agenda::LOAD_BEHIND, now + agenda::LOAD_AHEAD)?;
-                    items.retain(|item| !hidden.contains(&item.source_id));
-                    let dates = legacy_dates(&items);
-                    gnn_core::legacy::write_jsonl(&dir.join("game_info.jsonl"), &rows, &dates)
-                })
+                .blocking(move |store| write_legacy(store, &dir, &hidden, &images))
                 .await;
             if let Err(err) = result
                 && !is_stopped(&err)
@@ -2535,6 +2526,32 @@ fn legacy_dates(items: &[AgendaItem]) -> HashMap<i64, Vec<chrono::NaiveDate>> {
         .collect()
 }
 
+/// 書き出す記事と予定を絞ってから画像を用意する。途中で失敗したら以前の JSONL を残す。
+fn write_legacy(
+    store: &Store,
+    dir: &std::path::Path,
+    hidden: &BTreeSet<String>,
+    images: &ImageCache,
+) -> Result<()> {
+    let mut rows = store.legacy_rows()?;
+    rows.retain(|(source_id, _)| !hidden.contains(source_id));
+    // 旧アプリの「今日・明日」の並べ替え用の日付は、予定の表から作る。
+    let now = Utc::now();
+    let mut items = store.agenda(None, now - agenda::LOAD_BEHIND, now + agenda::LOAD_AHEAD)?;
+    items.retain(|item| !hidden.contains(&item.source_id));
+    let dates = legacy_dates(&items);
+
+    for (_, entry) in &mut rows {
+        if entry.body_html.contains("<img") {
+            // 配信元が本文に内部 URL を書き込んでも手元の画像を書き出さない。
+            let legacy = entry.body_html.contains(LEGACY_IMAGE_HOST)
+                && store.is_legacy_entry(entry.summary.id)?;
+            export_legacy_images(&mut entry.body_html, images, dir, legacy)?;
+        }
+    }
+    gnn_core::legacy::write_jsonl(&dir.join("game_info.jsonl"), &rows, &dates)
+}
+
 /// 旧形式を取り込んだ結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LegacyImportSummary {
@@ -2549,13 +2566,16 @@ impl Services {
     /// `game_info.jsonl` の記事を取り込む。同期的に動くので画面のスレッドでは呼ばない。
     pub fn import_legacy(&self, path: &std::path::Path) -> Result<LegacyImportSummary> {
         let import = gnn_core::legacy::read_jsonl(path)?;
+        let dir = path
+            .parent()
+            .context("旧形式ファイルの場所が分かりません")?;
         let mut images = 0;
         let rows: Vec<(String, EntryDraft)> = import
             .rows
             .into_iter()
             .map(|(source_id, mut draft)| {
                 if let Some(body) = draft.body_html.as_mut() {
-                    let (localized, count) = localize_legacy_images(body, &self.0.images);
+                    let (localized, count) = localize_legacy_images(body, &self.0.images, dir);
                     *body = localized;
                     images += count;
                 }
@@ -2623,20 +2643,89 @@ impl Services {
 /// もので、キャッシュから消えると取り直せない。
 pub const LEGACY_IMAGE_HOST: &str = "legacy-image.invalid";
 
+const MISSING_LEGACY_IMAGE: &str = "[画像を復元できません]";
+
+static LEGACY_IMG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(<img\b[^>]*?\ssrc=")([^"]+)("[^>]*>)"#).expect("regex")
+});
+
+fn legacy_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    use image::ImageFormat;
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Png => Some("png"),
+        ImageFormat::Jpeg => Some("jpg"),
+        ImageFormat::Gif => Some("gif"),
+        ImageFormat::WebP => Some("webp"),
+        ImageFormat::Bmp => Some("bmp"),
+        ImageFormat::Ico => Some("ico"),
+        _ => None,
+    }
+}
+
+/// 本文の内部参照はキャッシュだけから取り出す。元ファイルの再読込や通信はしない。
+fn export_legacy_images(
+    body: &mut String,
+    images: &ImageCache,
+    dir: &std::path::Path,
+    legacy: bool,
+) -> Result<()> {
+    let mut out = String::new();
+    let mut last = 0;
+    for caps in LEGACY_IMG.captures_iter(body) {
+        let src = gnn_core::text::decode_entities(&caps[2]);
+        let key = src.strip_prefix("https://legacy-image.invalid/");
+        if key.is_none() && legacy_local_path(&src).is_none() {
+            continue;
+        }
+        let tag = caps.get(0).expect("img");
+        out.push_str(&body[last..tag.start()]);
+        last = tag.end();
+
+        if legacy
+            && key.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && images
+                .path_for(&src)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+            && let Some(bytes) = images.read_checked(&src).state.bytes()
+            && let Some(ext) = legacy_image_extension(bytes)
+        {
+            let name = gnn_core::legacy::write_image(dir, bytes, ext)?;
+            out.push_str(&caps[1]);
+            out.push_str(&name);
+            out.push_str(&caps[3]);
+        } else {
+            out.push_str(MISSING_LEGACY_IMAGE);
+        }
+    }
+    if last > 0 {
+        out.push_str(&body[last..]);
+        *body = out;
+    }
+    Ok(())
+}
+
 /// 旧形式の本文にある手元の画像 (`http://asset.localhost/C:/...` や `file:///C:/...`) を
 /// 画像キャッシュに入れ、`src` をキャッシュの URL に置き換える。
 ///
 /// gpui の画像は URL として読み込まれるため、手元のパスのままでは表示できない。
 /// キャッシュの URL は `.invalid` ドメインなので、キャッシュになければ外へは取りに行かない。
-fn localize_legacy_images(body: &str, images: &ImageCache) -> (String, usize) {
-    static IMG_SRC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(<img\b[^>]*?\bsrc=")([^"]+)(")"#).expect("regex")
-    });
+fn localize_legacy_images(
+    body: &str,
+    images: &ImageCache,
+    dir: &std::path::Path,
+) -> (String, usize) {
     let mut count = 0;
-    let localized = IMG_SRC.replace_all(body, |caps: &regex::Captures<'_>| {
+    let localized = LEGACY_IMG.replace_all(body, |caps: &regex::Captures<'_>| {
         let src = gnn_core::text::decode_entities(&caps[2]);
-        let replaced = legacy_local_path(&src).and_then(|path| {
-            let bytes = std::fs::read(&path).ok()?;
+        let file = if let Some(path) = legacy_local_path(&src) {
+            std::fs::read(&path).ok().map(|bytes| (path, bytes))
+        } else {
+            gnn_core::legacy::read_image(dir, &src)
+                .filter(|bytes| legacy_image_extension(bytes).is_some())
+                .map(|bytes| (dir.join(&src), bytes))
+        };
+        let replaced = file.and_then(|(path, bytes)| {
             let digest = sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(
                 path.display().to_string().as_bytes(),
             ));
@@ -2648,6 +2737,11 @@ fn localize_legacy_images(body: &str, images: &ImageCache) -> (String, usize) {
             Some(url) => {
                 count += 1;
                 format!("{}{url}{}", &caps[1], &caps[3])
+            }
+            None if src.starts_with("https://legacy-image.invalid/")
+                || src.starts_with(gnn_core::legacy::IMAGE_PREFIX) =>
+            {
+                MISSING_LEGACY_IMAGE.to_string()
             }
             None => caps[0].to_string(),
         }
@@ -2884,7 +2978,7 @@ mod tests {
         let body = format!(
             r#"<p><img src="{asset}"><img src="https://example.com/x.png"><img src="file:///Z:/missing.png"></p>"#
         );
-        let (localized, count) = localize_legacy_images(&body, &cache);
+        let (localized, count) = localize_legacy_images(&body, &cache, dir.path());
         assert_eq!(count, 1);
         assert!(!localized.contains("asset.localhost"), "{localized}");
         assert!(localized.contains("https://example.com/x.png"));
@@ -2892,6 +2986,103 @@ mod tests {
         let url = image_sources(&localized).into_iter().next().unwrap();
         assert!(url.starts_with("https://legacy-image.invalid/"));
         assert_eq!(cache.read(&url).as_deref(), Some(&b"png-bytes"[..]));
+    }
+
+    #[test]
+    fn legacy_image_round_trip_between_independent_caches() {
+        let (dir, first, _events) = offline_services();
+        let png = include_bytes!("../assets/icons/tray.png");
+        let original = dir.path().join("private image.png");
+        std::fs::write(&original, png).unwrap();
+        let url = url::Url::from_file_path(&original).unwrap();
+        let input = dir.path().join("old.jsonl");
+        let row = serde_json::json!({
+            "game": "game", "time": 1770908400, "title": "告知",
+            "body": format!(r#"<img alt="告知" src="{url}"><img src="https://example.org/next.png">"#),
+        });
+        std::fs::write(&input, row.to_string()).unwrap();
+        assert_eq!(first.import_legacy(&input).unwrap().images, 1);
+        std::fs::remove_file(&original).unwrap();
+
+        let out = dir.path().join("export");
+        let export =
+            |hidden| first.with_store(|store| write_legacy(store, &out, &hidden, first.images()));
+        let jsonl = out.join("game_info.jsonl");
+        export(BTreeSet::from(["game".to_string()])).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&jsonl).unwrap().len(), 0);
+
+        export(BTreeSet::new()).unwrap();
+        let rows = gnn_core::legacy::read_jsonl(&jsonl).unwrap().rows;
+        let body = rows[0].1.body_html.as_deref().unwrap();
+        assert!(!body.contains(LEGACY_IMAGE_HOST) && !body.contains("private"));
+        assert!(body.contains(r#"alt="告知""#));
+        let sources = image_sources(body);
+        assert_eq!(sources[1], "https://example.org/next.png");
+        let image = out.join(&sources[0]);
+        assert_eq!(std::fs::read(&image).unwrap(), png.as_slice());
+
+        let (other, second, _events) = offline_services();
+        let copy = other.path().join("game_info.jsonl");
+        std::fs::copy(&jsonl, &copy).unwrap();
+        std::fs::copy(&image, other.path().join(&sources[0])).unwrap();
+        assert_eq!(second.import_legacy(&copy).unwrap().images, 1);
+        let rows = second.with_store(|store| store.legacy_rows()).unwrap();
+        let url = &image_sources(&rows[0].1.body_html)[0];
+        assert!(url.starts_with("https://legacy-image.invalid/"));
+        assert_eq!(second.images().read(url).as_deref(), Some(png.as_slice()));
+        second.shutdown(SHUTDOWN_TIMEOUT);
+
+        // 画像を書けないときは、前の JSONL と同名のファイルを両方残す。
+        std::fs::write(&image, b"other").unwrap();
+        std::fs::write(&jsonl, b"previous").unwrap();
+        assert!(export(BTreeSet::new()).is_err());
+        assert_eq!(std::fs::read(&image).unwrap(), b"other");
+        assert_eq!(std::fs::read(&jsonl).unwrap(), b"previous");
+        first.shutdown(SHUTDOWN_TIMEOUT);
+    }
+
+    #[test]
+    fn legacy_export_does_not_resolve_missing_images_or_fetched_cache_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = ImageCache::new(dir.path().join("cache"));
+        let url = format!("https://{LEGACY_IMAGE_HOST}/{}", "0".repeat(32));
+        images
+            .write(&url, include_bytes!("../assets/icons/tray.png"))
+            .unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        // 旧形式の入力に書かれた内部 URL も、この環境で取り込んだ画像の鍵とみなさない。
+        let html = format!(r#"<img src="{url}">"#);
+        let (localized, count) = localize_legacy_images(&html, &images, dir.path());
+        assert_eq!(count, 0);
+        assert_eq!(localized, MISSING_LEGACY_IMAGE);
+
+        let fetched = draft("legacy:fake", "取得", &html);
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[fetched],
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        let missing = format!("https://{LEGACY_IMAGE_HOST}/{}", "1".repeat(32));
+        let old = draft(
+            "legacy:old",
+            "旧形式",
+            &format!(r#"<img src="{missing}"><img src="file:///Z:/private.png">"#),
+        );
+        store
+            .import_legacy(&[("game".into(), old)], Utc::now())
+            .unwrap();
+        let out = dir.path().join("export");
+        write_legacy(&store, &out, &BTreeSet::new(), &images).unwrap();
+        let json = std::fs::read_to_string(out.join("game_info.jsonl")).unwrap();
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
+        assert_eq!(json.matches("画像を復元できません").count(), 3);
+        assert!(!json.contains(LEGACY_IMAGE_HOST) && !json.contains("private"));
     }
 
     #[test]
