@@ -90,7 +90,7 @@ pub enum RecheckMiss {
     NotFound,
     /// 詳細が 404・410 だった (記事が消えた)。
     Gone,
-    /// 詳細を取れなかった (通信の失敗・5xx・429 など。時間をおけば取れるかもしれない)。
+    /// 詳細、または詳細の取得に必要な一覧を取れなかった (通信の失敗・5xx・429 など)。
     Failed,
 }
 
@@ -420,7 +420,7 @@ impl Engine {
             total,
             unidentified,
             mut recheck_misses,
-        } = merge_candidates(items, input)?;
+        } = merge_candidates(items, input, warnings.is_empty())?;
         if unidentified > 0 {
             warnings.push(format!(
                 "一覧の {unidentified} 件から ID・URL・タイトルを読めませんでした"
@@ -1107,7 +1107,11 @@ struct Merged {
 /// 保存済みの値 (URL・題名など) から詳細を取る候補にする。一覧そのものを置き換えるソース (詳細のない
 /// ソース) では補わない (一覧にない記事を残してしまうため)。詳細を取れなくても (消えた記事など)、ソースの
 /// 失敗には数えない。
-fn merge_candidates(items: Vec<(ListItem, Url)>, input: &RunInput<'_>) -> Result<Merged> {
+fn merge_candidates(
+    items: Vec<(ListItem, Url)>,
+    input: &RunInput<'_>,
+    lists_complete: bool,
+) -> Result<Merged> {
     let total = items.len();
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
@@ -1166,7 +1170,14 @@ fn merge_candidates(items: Vec<(ListItem, Url)>, input: &RunInput<'_>) -> Result
                 Some((known, base))
             });
         let Some((known, base)) = stored else {
-            recheck_misses.insert(external_id.clone(), RecheckMiss::NotFound);
+            // 読めなかった一覧やページに、詳細の取得に必要な値があるかもしれない。
+            // 保存済みの値で詳細を取り直せる記事は、その取得結果で判定する。
+            let reason = if lists_complete {
+                RecheckMiss::NotFound
+            } else {
+                RecheckMiss::Failed
+            };
+            recheck_misses.insert(external_id.clone(), reason);
             continue;
         };
         candidates.push(Candidate {
@@ -3242,13 +3253,14 @@ max_items: 1
     }
 
     #[tokio::test]
-    async fn rechecks_are_not_found_when_the_detail_url_needs_the_list_json() {
+    async fn rechecks_needing_list_json_distinguish_missing_entries_from_list_failures() {
         let list = serde_json::json!({"items": [
             {"id": "1", "slug": "a-1", "title": "新着", "date": "2026-11-05 10:00"}
         ]})
         .to_string();
-        let (base, hits) = serve(vec![
+        let (base, hits, routes) = serve_changing(vec![
             ("/list", "application/json", list),
+            ("/other", "application/json", r#"{"items":[]}"#.into()),
             (
                 "/detail/a-1",
                 "text/html",
@@ -3264,6 +3276,10 @@ lists:
       url: '{base}/list'
     items: /items
     fields: { id: /id, title: /title, published: /date }
+  - kind: json
+    request: { url: '{base}/other' }
+    items: /items
+    fields: { id: /id, title: /title }
 detail:
   kind: html
   request:
@@ -3300,7 +3316,20 @@ detail:
             HashMap::from([("9".to_string(), RecheckMiss::NotFound)])
         );
         // 一覧にある新着の詳細は取り、一覧にない 9 は取りに行かない。
-        assert_eq!(hits.lock().as_slice(), ["/list", "/detail/a-1"]);
+        assert_eq!(hits.lock().as_slice(), ["/list", "/other", "/detail/a-1"]);
+        assert_eq!(output.status, RunStatus::Ok);
+
+        // 一覧の一部が読めないときも、実際に詳細が 404 だった記事は再試行しない。
+        routes.lock().retain(|(path, _, _)| *path == "/list");
+        let output = engine()
+            .run(RunInput {
+                recheck_ids: HashSet::from(["1".to_string(), "9".to_string()]),
+                ..input(&config, &known)
+            })
+            .await;
+        assert_eq!(output.status, RunStatus::Partial);
+        assert_eq!(output.recheck_misses["9"], RecheckMiss::Failed);
+        assert_eq!(output.recheck_misses["1"], RecheckMiss::Gone);
     }
 
     #[tokio::test]
@@ -3694,6 +3723,7 @@ lists:
                 (ListItem::default(), page.clone()),
             ],
             &input(&config, &known),
+            true,
         )
         .unwrap();
         assert_eq!(merged.total, 4);
@@ -3716,11 +3746,15 @@ lists:
         assert!(merged.recheck_misses.is_empty());
 
         // 一覧が空なのは正常。記事があるのにどれも見分けられなければ誤り。
-        let empty = merge_candidates(Vec::new(), &input(&config, &known)).unwrap();
+        let empty = merge_candidates(Vec::new(), &input(&config, &known), true).unwrap();
         assert_eq!((empty.total, empty.candidates.len()), (0, 0));
-        let err = merge_candidates(vec![(ListItem::default(), page)], &input(&config, &known))
-            .err()
-            .expect("見分けられない一覧は誤り");
+        let err = merge_candidates(
+            vec![(ListItem::default(), page)],
+            &input(&config, &known),
+            true,
+        )
+        .err()
+        .expect("見分けられない一覧は誤り");
         assert!(format!("{err:#}").contains("ページの構造"), "{err:#}");
     }
 
@@ -3755,6 +3789,7 @@ lists:
                 recheck_ids: recheck_ids.clone(),
                 ..input(&with_detail, &known)
             },
+            true,
         )
         .unwrap();
         // 一覧にない取り直す記事は、一覧の記事のあとに外部 ID の順で足す。一覧で見つけた記事には数えない。
@@ -3791,6 +3826,7 @@ lists:
                 recheck_ids,
                 ..input(&without_detail, &known)
             },
+            true,
         )
         .unwrap();
         assert_eq!(candidate_ids(&merged.candidates), ["listed"]);

@@ -3264,6 +3264,110 @@ mod tests {
     }
 
     #[test]
+    fn image_recovery_retries_when_the_list_needed_for_details_failed() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (_dir, services, _events) = offline_services();
+        let listener = services
+            .runtime()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = services.runtime().spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                let size = stream.read(&mut buffer).await.unwrap();
+                let (status, body) = if buffer[..size].starts_with(b"GET /offline ") {
+                    ("503 Service Unavailable", "")
+                } else {
+                    ("200 OK", r#"{"items":[]}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let retry = RecoveryOutcome::Transient { not_before: None };
+        for (first, second, status, expected) in [
+            ("ok", "offline", RunStatus::Partial, retry),
+            ("offline", "offline", RunStatus::Failed, retry),
+            ("ok", "ok", RunStatus::Ok, RecoveryOutcome::NotFound),
+        ] {
+            let yaml = r#"
+schema: 2
+id: game
+name: Test
+lists:
+  - kind: json
+    request: { url: '{base}/{first}' }
+    items: /items
+    fields: { id: /id, title: /title }
+  - kind: json
+    request: { url: '{base}/{second}' }
+    items: /items
+    fields: { id: /id, title: /title }
+detail:
+  kind: json
+  request: { url: '{base}/detail/{{/slug}}' }
+  fields: { body: /body }
+"#
+            .replace("{base}", &base)
+            .replace("{first}", first)
+            .replace("{second}", second);
+            services.save_local_source("game", &yaml, true).unwrap();
+            services
+                .update_subscriptions(|subscriptions| {
+                    subscriptions.entry("game").allow_private_network = true;
+                })
+                .unwrap();
+            let source = news_source(&services);
+            let mut entry = draft("9", "お知らせ", "本文");
+            entry.url = Some(format!("{base}/news/9"));
+            services
+                .with_store(|store| {
+                    store.apply_fetch(
+                        source.id(),
+                        Channel::News,
+                        &ImageIdentity::default(),
+                        &[entry],
+                        None,
+                        Utc::now(),
+                    )
+                })
+                .unwrap();
+            let outcome = services
+                .runtime()
+                .block_on(services.fetch_source(
+                    &source,
+                    &services.settings(),
+                    HashSet::from(["9".into()]),
+                ))
+                .unwrap();
+            assert_eq!(
+                outcome.summary.status, status,
+                "{:?}",
+                outcome.summary.message
+            );
+            let misses = outcome.recheck_misses.get("9").copied();
+            assert_eq!(
+                recovery_outcome(&RecoveryFacts {
+                    renewed: false,
+                    failure: None,
+                    status: outcome.summary.status,
+                    has_detail: source.config.detail.is_some(),
+                    misses: misses.as_slice(),
+                }),
+                expected,
+                "{status:?}"
+            );
+        }
+        server.abort();
+    }
+
+    #[test]
     fn decides_what_to_do_with_images_still_missing_after_a_recovery() {
         let failure = |transient, not_before| ImageFailure {
             transient,
@@ -3298,6 +3402,10 @@ mod tests {
         // 新しい取得 URL が記録されなかった: 詳細が消えた・本文から画像が外れたなら諦める。
         assert_eq!(
             facts(false, None, RunStatus::Ok, true, &[RecheckMiss::Gone]),
+            RecoveryOutcome::NotFound
+        );
+        assert_eq!(
+            facts(false, None, RunStatus::Partial, true, &[RecheckMiss::Gone]),
             RecoveryOutcome::NotFound
         );
         assert_eq!(

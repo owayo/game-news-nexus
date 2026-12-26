@@ -243,8 +243,9 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - `next_link` の次のページは、一覧のページの URL を基準に http(s) に解決できなければ次のページなしとして
   止める (`javascript:void(0)` を生の値で取りに行くと、毎回「一部失敗」になる)。
 - 詳細のリクエスト (URL・問い合わせ・ヘッダ・本文) に一覧の JSON の差し込み (`{{/pointer}}`) があるソースでは、
-  一覧にない記事を保存済みの値から取り直さない (組み立てが必ず失敗するため。`RecheckMiss::NotFound` で返し、
-  画像の取り直しを繰り返させない)。
+  一覧にない記事を保存済みの値から取り直さない。全一覧を読めたら `RecheckMiss::NotFound` を返す。
+  一覧や途中のページを読めなければ `RecheckMiss::Failed` を返し、画像の復旧を時間をおいて再試行する。
+  詳細を取得して 404・410 だった記事は、ほかの一覧が失敗しても `RecheckMiss::Gone` のままにする。
 - **カタログの定義は第三者が書く前提で扱う。** 秘密の値 (`{{secret:...}}`) は使わせず
   (`RunInput::allow_secrets`)、取得は `NetworkPolicy::PublicOnly` で行う。手元の定義も既定は
   `PublicOnly` で、利用者が許したときだけ `Any`。本文の画像は常に `PublicOnly`。
