@@ -3841,6 +3841,48 @@ lists:
     }
 
     #[test]
+    fn json_filters_distinguish_large_integer_categories() {
+        use gnn_core::source::Condition;
+        use serde_json::json;
+
+        let n = 1_u64 << 53;
+        let fields = JsonFields {
+            id: Some("/id".into()),
+            ..JsonFields::default()
+        };
+        let filtered = |middle: Value, eq, ne| {
+            let items = json!([
+                {"id": "a", "category": n},
+                {"id": "b", "category": middle},
+                {"id": "c", "category": n + 2},
+            ]);
+            let condition = Condition {
+                pointer: "/category".into(),
+                eq,
+                ne,
+                ..Condition::default()
+            };
+            json_items(
+                &items,
+                "",
+                &fields,
+                &[condition],
+                test_ctx(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|item| item.id.unwrap())
+            .collect::<Vec<_>>()
+        };
+        for middle in [json!(n + 1), json!("9007199254740993"), json!(1.5)] {
+            assert_eq!(filtered(middle.clone(), Some(json!(n)), None), ["a"]);
+            assert_eq!(filtered(middle, None, Some(json!(n))), ["b", "c"]);
+        }
+    }
+
+    #[test]
     fn json_numbers_are_read_like_digit_strings() {
         let fields = JsonFields {
             published: Some("/date".into()),
