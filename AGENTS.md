@@ -33,6 +33,7 @@
   読み取りに失敗した行を飛ばすと、一部だけを照合した状態で記事や画像を削除してしまう。
 - 検索の正規化と強調表示を変えたときは、元の書記素の範囲を `mise exec -- cargo test -p gnn-core text::tests` で確認する。
   正規化で 1 文字が複数に展開され、元の表記に戻した一致範囲が重なるときは、両方の範囲を合わせて強調する。
+  本文の抽出と強調は `split_markup` で同じ範囲を読み飛ばす。`script` と `style` の終了タグに空白があっても、後続の本文を残す。
   [検索のベンチマーク](docs/benchmarks/search.md) で短い題名と長い本文を別々に測れる。
 - コード分析は `astro-sight`、コミットは日本語の Conventional Commits と詳細な本文を使う。
 - 購読更新の手動ベンチマークと測定条件は [docs/benchmarks/subscriptions.md](docs/benchmarks/subscriptions.md)。

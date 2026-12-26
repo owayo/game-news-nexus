@@ -123,26 +123,48 @@ fn markup_end(raw: &str) -> Option<usize> {
     None
 }
 
+/// 本文の抽出と強調で同じ範囲を読み飛ばす。script と style の中の「<」はタグの始まりではない。
+fn split_markup(raw: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = raw.split_at(markup_end(raw)? + 1);
+    if !matches!(tag.as_bytes().get(1), Some(b's' | b'S')) {
+        return Some((tag, rest));
+    }
+    let name = tag_name(tag);
+    if !name.eq_ignore_ascii_case("script") && !name.eq_ignore_ascii_case("style") {
+        return Some((tag, rest));
+    }
+
+    // 終了タグは大文字小文字を区別せず、名前と「>」の間に空白があってもよい。
+    for (index, _) in rest.match_indices("</") {
+        let Some((candidate, tail)) = rest[index + 2..].split_at_checked(name.len()) else {
+            continue;
+        };
+        if candidate.eq_ignore_ascii_case(name)
+            && let Some(after) = tail.trim_ascii_start().strip_prefix('>')
+        {
+            return Some((&raw[..raw.len() - after.len()], after));
+        }
+    }
+    Some((raw, ""))
+}
+
+/// 「script-info」のような別の要素を先頭の英数字だけで判定しない。
+fn tag_name(tag: &str) -> &str {
+    tag[1..]
+        .trim_start_matches('/')
+        .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'))
+        .next()
+        .unwrap_or_default()
+}
+
 /// HTML から表示文字列を取り出す。ブロック要素と `<br>` は改行にする。
 ///
 /// 検索と一覧の抜粋に使う。崩れた HTML でも止まらないことを優先した簡易な実装。
 pub fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
-    let mut skip_until: Option<&'static str> = None;
 
     while !rest.is_empty() {
-        if let Some(end_tag) = skip_until {
-            match find_ascii_case_insensitive(rest, end_tag) {
-                Some(index) => {
-                    rest = &rest[index + end_tag.len()..];
-                    skip_until = None;
-                }
-                None => break,
-            }
-            continue;
-        }
-
         let Some(lt) = rest.find('<') else {
             push_text(&mut out, rest);
             break;
@@ -150,28 +172,16 @@ pub fn html_to_text(html: &str) -> String {
         push_text(&mut out, &rest[..lt]);
         rest = &rest[lt..];
 
-        let Some(gt) = markup_end(rest) else {
+        let Some((markup, tail)) = split_markup(rest) else {
             if !rest.starts_with("<!--") {
                 push_text(&mut out, rest);
             }
             break;
         };
-        let tag = &rest[1..gt];
-        rest = &rest[gt + 1..];
-
-        let closing = tag.starts_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric())
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect();
-
-        match name.as_str() {
-            "script" if !closing => skip_until = Some("</script>"),
-            "style" if !closing => skip_until = Some("</style>"),
+        rest = tail;
+        match tag_name(markup).to_ascii_lowercase().as_str() {
             "br" => push_newline(&mut out),
-            "td" | "th" if !closing => push_separator(&mut out),
+            "td" | "th" if !markup.starts_with("</") => push_separator(&mut out),
             name if BLOCK_TAGS.contains(&name) => push_newline(&mut out),
             _ => {}
         }
@@ -248,14 +258,6 @@ fn push_separator(out: &mut String) {
     }
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let haystack = haystack.as_bytes();
-    let needle = needle.as_bytes();
-    haystack
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle))
-}
-
 /// HTML の文字参照を戻す。
 pub fn decode_entities(raw: &str) -> String {
     if !raw.contains('&') {
@@ -320,9 +322,9 @@ pub fn mark_html(html: &str, query: &str) -> String {
     while !rest.is_empty() {
         match rest.find('<') {
             Some(0) => {
-                let end = markup_end(rest).map_or(rest.len(), |index| index + 1);
-                out.push_str(&rest[..end]);
-                rest = &rest[end..];
+                let (markup, tail) = split_markup(rest).unwrap_or((rest, ""));
+                out.push_str(markup);
+                rest = tail;
             }
             Some(lt) => {
                 mark_text(&mut out, &rest[..lt], &needle);
@@ -475,6 +477,27 @@ mod tests {
             "<p>a<mark>&lt;</mark>b</p>"
         );
         assert_eq!(mark_html("<p>x</p>", " "), "<p>x</p>");
+    }
+
+    #[test]
+    fn text_resumes_after_script_and_style_end_tags_with_spaces() {
+        for tag in ["script", "style"] {
+            let html = format!("<{tag}>告知</{} \t><p>本文</p>", tag.to_ascii_uppercase());
+            assert_eq!(html_to_text(&html), "本文");
+        }
+        assert_eq!(html_to_text("<script-info>本文</script-info>"), "本文");
+    }
+
+    #[test]
+    fn marks_only_visible_text_around_script_and_style() {
+        let hidden = "<STYLE>/* 告知 */</style><script>if (a < b) '告知';</script>";
+        let html = format!("告知{hidden}告知");
+        assert_eq!(
+            mark_html(&html, "告知"),
+            format!("<mark>告知</mark>{hidden}<mark>告知</mark>")
+        );
+        assert_eq!(mark_html("<script>告知", "告知"), "<script>告知");
+        assert_eq!(html_to_text("<script>告知"), "");
     }
 
     #[test]
