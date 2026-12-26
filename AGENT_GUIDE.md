@@ -381,6 +381,9 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   `RunInput::recheck_ids` で渡す (期限は `agenda::needs_recheck`)。
 - 取得の定義の `timezone` は投稿日時、`schedule.timezone` は本文の日時、`schedule.server_timezone` は
   「サーバー時間」の地域時刻。`schedule` を変えても取り直さず、保存済みの記事を読み直す。
+- 記事の ID は解析中の結果・通知・既読取消が保持するため、削除後も別の記事に割り当てない。
+  DB の版 6 から `entries.id` に `AUTOINCREMENT` を使う。旧版から移すときは記事の ID を保ち、
+  予定・画像・検索索引が同じ記事を指すようにする。
 - データベースの形を変えたら `store.rs` の `DATABASE_VERSION` (SQLite の `user_version`) を上げ、`migrate`
   (列の有無で足し引きする) と、前の版のデータ入りの移行テストを足す。取得の定義の書式の版 (`source::SCHEMA_VERSION`)
   とは別物。
