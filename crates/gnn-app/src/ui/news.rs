@@ -51,7 +51,7 @@ use crate::ui::news_hero::{NewsHero, OpenPickup};
 use crate::ui::theme::Palette;
 
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
-/// 一覧に読み込む記事の上限 (新しい順)。今日・明日の予定がある記事は、この外にあっても足す。
+/// 一覧に読み込む記事の上限 (新しい順)。予定優先の記事と選択中の記事は、この外にあっても足す。
 const LIST_LIMIT: usize = 5000;
 /// まだ測っていない行の高さのめやす (スクロールバーの大きさに使う)。
 const ROW_HEIGHT_HINT: f32 = 76.;
@@ -158,6 +158,52 @@ impl SearchUnread {
     }
 }
 
+/// 上限で隠れた予定優先の記事と、復元・通知・ピックアップなどで選んだ記事を一覧に補う。
+fn load_entries(
+    store: &Store,
+    query: EntryQuery,
+    prioritized: Vec<i64>,
+    selected: Option<i64>,
+) -> anyhow::Result<(Vec<EntrySummary>, Option<SearchUnread>)> {
+    let mut entries = store.query(&query)?;
+    let unread = SearchUnread::load(store, &query, &entries)?;
+    // 予定で絞ったときは対象の ID の数まで読み込んでいる。別の ID で絞り直すと予定の条件が外れる。
+    if query.ids.is_none() && entries.len() == query.limit {
+        let mut listed: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
+        let missing: Vec<i64> = prioritized
+            .into_iter()
+            .chain(selected)
+            .filter(|id| listed.insert(*id))
+            .collect();
+        if !missing.is_empty() {
+            // ソース (非表示の設定を含む)・検索・未読の条件は一覧と同じものを使う。
+            let extra = EntryQuery {
+                limit: missing.len(),
+                ids: Some(missing),
+                ..query
+            };
+            entries.extend(store.query(&extra)?);
+        }
+    }
+    Ok((entries, unread))
+}
+
+/// 選んだ記事が消えたか、表示条件から外れたときだけ、並べ替え後の先頭の記事に戻る。
+fn selection_after_reload(
+    selected: Option<i64>,
+    entries: &[EntrySummary],
+    rows: &[Row],
+) -> Option<i64> {
+    selected
+        .filter(|id| entries.iter().any(|entry| entry.id == *id))
+        .or_else(|| {
+            rows.iter().find_map(|row| match row {
+                Row::Entry(index) => Some(entries[*index].id),
+                Row::Header(_) => None,
+            })
+        })
+}
+
 pub struct NewsPage {
     app: Entity<AppState>,
     article: Entity<ArticleView>,
@@ -174,8 +220,6 @@ pub struct NewsPage {
     /// まとまりごとの記事の数 (見出しに出す)。
     group_counts: HashMap<Priority, usize>,
     selected: Option<i64>,
-    /// 一覧の上限より古い記事をピックアップから開いたとき、選択中だけ一覧に足す。
-    pickup_selection: Option<i64>,
     /// 本文を読み込んだら既読にする記事。
     read_on_open: Option<i64>,
     /// 狭いときに本文を出しているか。
@@ -262,7 +306,6 @@ impl NewsPage {
             rows: Vec::new(),
             group_counts: HashMap::new(),
             selected: None,
-            pickup_selection: None,
             read_on_open: None,
             showing_article: false,
             new_above: 0,
@@ -434,42 +477,19 @@ impl NewsPage {
         let services = app.services().clone();
         // 今日・明日の予定がある記事は、新しい順の上限の外にあっても一覧に足す
         // (1 か月前の告知に書かれた明日のメンテナンスなど)。予定で絞っているときは、絞った記事だけを出す。
-        let mut prioritized = if app.settings().prioritize_today && self.schedule_filter.is_none() {
+        let prioritized = if app.settings().prioritize_today && self.schedule_filter.is_none() {
             let now = Utc::now();
             app.agenda().prioritized(now, &AppState::days(now))
         } else {
             Vec::new()
         };
-        if let Some(id) = self.pickup_selection
-            && self.is_unfiltered()
-            && !prioritized.contains(&id)
-        {
-            prioritized.push(id);
-        }
+        let selected = self.selected;
         let query = self.entry_query(cx);
         self.load_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    services.with_store(|store| -> anyhow::Result<_> {
-                        let mut entries = store.query(&query)?;
-                        let unread = SearchUnread::load(store, &query, &entries)?;
-                        let listed: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
-                        let missing: Vec<i64> = prioritized
-                            .into_iter()
-                            .filter(|id| !listed.contains(id))
-                            .collect();
-                        if !missing.is_empty() {
-                            // 絞り込み (ソース・検索・未読) は同じものを使う。
-                            let extra = EntryQuery {
-                                limit: missing.len(),
-                                ids: Some(missing),
-                                ..query
-                            };
-                            entries.extend(store.query(&extra)?);
-                        }
-                        Ok((entries, unread))
-                    })
+                    services.with_store(|store| load_entries(store, query, prioritized, selected))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -478,25 +498,26 @@ impl NewsPage {
                         this.search_unread = unread;
                         this.apply_entries(entries, cx);
                     }
-                    Err(err) => tracing::error!("記事を読めません: {err:#}"),
+                    Err(err) => {
+                        // 読み込みの失敗を、選んだ記事が消えたとみなさない。
+                        tracing::error!("記事を読めません: {err:#}");
+                        this.loaded = true;
+                        cx.notify();
+                        return;
+                    }
                 }
                 this.loaded = true;
-                let still_listed = this
-                    .selected
-                    .is_some_and(|id| this.entries.iter().any(|entry| entry.id == id));
-                if !still_listed {
-                    // 見ていた記事が一覧から消えたら先頭を出す。既読にはしない。
-                    match this.first_entry() {
-                        Some(first) => this.open(first, false, cx),
-                        None => {
-                            this.selected = None;
-                            this.pickup_selection = None;
-                            this.article.update(cx, |article, cx| article.clear(cx));
-                        }
+                match selection_after_reload(this.selected, &this.entries, &this.rows) {
+                    Some(id) if this.selected == Some(id) => {
+                        // 開いている記事に追記が入ったかもしれないので、本文も読み直す。
+                        this.article.update(cx, |article, cx| article.refresh(cx));
                     }
-                } else {
-                    // 開いている記事に追記が入ったかもしれないので、本文も読み直す。
-                    this.article.update(cx, |article, cx| article.refresh(cx));
+                    Some(first) => this.open(first, false, cx),
+                    None => {
+                        this.selected = None;
+                        this.read_on_open = None;
+                        this.article.update(cx, |article, cx| article.clear(cx));
+                    }
                 }
                 if std::mem::take(&mut this.reveal_after_load)
                     && let Some(position) = this.selected.and_then(|id| this.row_of(id))
@@ -506,13 +527,6 @@ impl NewsPage {
                 cx.notify();
             });
         });
-    }
-
-    fn first_entry(&self) -> Option<i64> {
-        self.rows.iter().find_map(|row| match row {
-            Row::Entry(index) => Some(self.entries[*index].id),
-            Row::Header(_) => None,
-        })
     }
 
     /// 読み込んだ記事で一覧を作り直す。先頭に見えていた行の位置を保ち、それより上に増えた記事を数える。
@@ -623,9 +637,6 @@ impl NewsPage {
 
     fn open_pickup(&mut self, id: i64, cx: &mut Context<Self>) {
         let outside_list = self.row_of(id).is_none();
-        if outside_list {
-            self.pickup_selection = Some(id);
-        }
         self.select(id, true, cx);
         self.showing_article = true;
         if outside_list {
@@ -637,7 +648,6 @@ impl NewsPage {
     /// 記事を本文に出す。一覧を読み直して選んでいた記事が消えたときの自動の選択は、これだけを使う
     /// (見ている位置を動かさない)。
     fn open(&mut self, id: i64, mark_read: bool, cx: &mut Context<Self>) {
-        self.pickup_selection = self.pickup_selection.filter(|selection| *selection == id);
         self.selected = Some(id);
         self.read_on_open = mark_read.then_some(id);
         self.article.update(cx, |article, cx| article.show(id, cx));
@@ -1386,10 +1396,8 @@ mod tests {
     use super::*;
     use gnn_core::EntryDraft;
 
-    #[test]
-    fn search_unread_tracks_reads_and_undo_beyond_the_list_limit() {
-        let mut store = Store::open_in_memory().unwrap();
-        let drafts: Vec<_> = (0..=LIST_LIMIT)
+    fn news_drafts(count: usize) -> Vec<(String, EntryDraft)> {
+        (0..count)
             .map(|i| {
                 (
                     "game".into(),
@@ -1405,7 +1413,141 @@ mod tests {
                     },
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn restore_and_notification_keep_the_selection_at_and_beyond_the_list_limit() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut drafts = news_drafts(LIST_LIMIT + 1);
+        drafts[0].1.body_html = Some("最古の記事".into());
+        let now = Utc::now();
+        store
+            .import_legacy(&drafts[..1], now - chrono::Duration::days(1))
+            .unwrap();
+        store.import_legacy(&drafts[1..LIST_LIMIT], now).unwrap();
+
+        // 検索で開いた記事を覚え、検索語を引き継がずにゲームの絞り込みだけを戻す。
+        let query = EntryQuery {
+            source_ids: Some(vec!["game".into(), "other".into()]),
+            limit: LIST_LIMIT,
+            ..EntryQuery::channel(Channel::News)
+        };
+        let found = store
+            .query(&EntryQuery {
+                search: Some("最古の記事".into()),
+                ..query.clone()
+            })
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        let id = found[0].id;
+        let view = crate::state::ViewMemory {
+            news_selected: Some(id),
+            news_filter: Some("game".into()),
+            ..Default::default()
+        };
+        for count in [LIST_LIMIT, LIST_LIMIT + 1] {
+            if count > LIST_LIMIT {
+                store.import_legacy(&drafts[LIST_LIMIT..], now).unwrap();
+            }
+            let rows: Vec<_> = (0..count).map(Row::Entry).collect();
+            let restored = EntryQuery {
+                source_ids: Some(view.news_filter.clone().into_iter().collect()),
+                ..query.clone()
+            };
+            let (entries, _) =
+                load_entries(&store, restored, Vec::new(), view.news_selected).unwrap();
+            assert_eq!(entries.len(), count);
+            assert_eq!(entries.last().unwrap().id, id);
+            assert!(!entries.last().unwrap().read);
+            assert_eq!(
+                selection_after_reload(view.news_selected, &entries, &rows),
+                Some(id)
+            );
+
+            // 通知では絞り込みを外し、本文が開いて既読になったあとも同じ ID を選び続ける。
+            store.set_read(id, true, now).unwrap();
+            let (entries, _) = load_entries(&store, query.clone(), Vec::new(), Some(id)).unwrap();
+            assert_eq!(entries.len(), count);
+            assert!(entries.last().unwrap().read);
+            assert_eq!(selection_after_reload(Some(id), &entries, &rows), Some(id));
+            store.set_read(id, false, now).unwrap();
+        }
+
+        // 予定でも選択でも補う記事は 1 件だけ。一括既読の検索件数にも二重に足さない。
+        let search = EntryQuery {
+            search: Some("共通の題名".into()),
+            ..query.clone()
+        };
+        let (entries, unread) = load_entries(&store, search, vec![id], Some(id)).unwrap();
+        assert_eq!(entries.len(), LIST_LIMIT + 1);
+        assert_eq!(unread.unwrap().count, LIST_LIMIT + 1);
+
+        assert_eq!(store.prune(now).unwrap(), 1);
+        let (entries, _) = load_entries(&store, query, Vec::new(), Some(id)).unwrap();
+        assert_eq!(entries.len(), LIST_LIMIT);
+        assert_eq!(
+            selection_after_reload(
+                Some(id),
+                &entries,
+                &[Row::Header(Priority::Today), Row::Entry(1), Row::Entry(0)]
+            ),
+            Some(entries[1].id)
+        );
+    }
+
+    #[test]
+    fn selected_entry_must_still_match_the_current_filters() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut drafts = news_drafts(2);
+        drafts[0].0 = "other".into();
+        drafts[0].1.title = "別の題名".into();
+        let now = Utc::now();
+        store.import_legacy(&drafts, now).unwrap();
+        let all = EntryQuery::channel(Channel::News);
+        let entries = store.query(&all).unwrap();
+        let (first, selected) = (entries[0].id, entries[1].id);
+        store.set_read(selected, true, now).unwrap();
+        let one = EntryQuery { limit: 1, ..all };
+        for query in [
+            EntryQuery {
+                source_ids: Some(vec!["game".into()]),
+                ..one.clone()
+            },
+            EntryQuery {
+                search: Some("共通の題名".into()),
+                ..one.clone()
+            },
+            EntryQuery {
+                unread_only: true,
+                ..one.clone()
+            },
+            EntryQuery {
+                ids: Some(vec![first]),
+                ..one.clone()
+            },
+        ] {
+            let (entries, _) = load_entries(&store, query, Vec::new(), Some(selected)).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                selection_after_reload(Some(selected), &entries, &[Row::Entry(0)]),
+                Some(first)
+            );
+        }
+        // 隠すソースを絞り込んだときは対象ソースが空になる。
+        let hidden = EntryQuery {
+            source_ids: Some(Vec::new()),
+            ..one
+        };
+        let (entries, _) = load_entries(&store, hidden, Vec::new(), Some(selected)).unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(selection_after_reload(Some(selected), &entries, &[]), None);
+    }
+
+    #[test]
+    fn search_unread_tracks_reads_and_undo_beyond_the_list_limit() {
+        let mut store = Store::open_in_memory().unwrap();
+        let drafts = news_drafts(LIST_LIMIT + 1);
         let query = EntryQuery {
             search: Some("共通の題名".into()),
             limit: LIST_LIMIT,
@@ -1414,9 +1556,8 @@ mod tests {
         let now = Utc::now();
         store.import_legacy(&drafts[..LIST_LIMIT], now).unwrap();
         let load = |store: &Store, query: &EntryQuery| {
-            let entries = store.query(query).unwrap();
-            let unread = SearchUnread::load(store, query, &entries).unwrap().unwrap();
-            (entries, unread)
+            let (entries, unread) = load_entries(store, query.clone(), Vec::new(), None).unwrap();
+            (entries, unread.unwrap())
         };
         let (entries, unread) = load(&store, &query);
         assert_eq!(entries.len(), LIST_LIMIT);
