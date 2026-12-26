@@ -26,6 +26,21 @@ pub(crate) enum ZoneRef {
 }
 
 impl ZoneRef {
+    fn to_utc(self, local: NaiveDateTime) -> LocalResult<DateTime<Utc>> {
+        match self {
+            ZoneRef::Named(tz) => tz
+                .from_local_datetime(&local)
+                .map(|at| at.with_timezone(&Utc)),
+            ZoneRef::Offset(seconds) => {
+                FixedOffset::east_opt(seconds).map_or(LocalResult::None, |offset| {
+                    offset
+                        .from_local_datetime(&local)
+                        .map(|at| at.with_timezone(&Utc))
+                })
+            }
+        }
+    }
+
     fn zone(self) -> Zone {
         match self {
             ZoneRef::Named(tz) => Zone::Named(tz.name().to_string()),
@@ -45,6 +60,17 @@ pub(crate) struct Local {
 }
 
 impl Local {
+    /// 範囲の両端に時刻があれば UTC で比べる。夏時間の重複や欠落なら順序を決めない。
+    /// 日付だけの値は時刻を補わず、暦日で比べる。
+    fn range_order(&self, start: &Self) -> Option<std::cmp::Ordering> {
+        if self.time.is_none() || start.time.is_none() {
+            return Some(self.date.cmp(&start.date));
+        }
+        let end = self.zone.to_utc(self.naive()).single()?;
+        let start = start.zone.to_utc(start.naive()).single()?;
+        Some(end.cmp(&start))
+    }
+
     /// 比べるための値 (日付だけは 0 時)。
     pub fn naive(&self) -> NaiveDateTime {
         self.date.and_time(self.time.unwrap_or(NaiveTime::MIN))
@@ -305,7 +331,7 @@ impl Resolver {
                                 zone,
                                 certainty: Certainty::Inferred,
                             };
-                            if start.time.is_some() && local.naive() <= start.naive() {
+                            if start.time.is_some() && local.range_order(start).is_some_and(|order| order.is_le()) {
                                 self.note(
                                     "reversed_range",
                                     format!(
@@ -350,7 +376,7 @@ impl Resolver {
                             },
                         };
                         let span = (local.date - start.date).num_days();
-                        if local.naive() < start.naive() {
+                        if local.range_order(start).is_some_and(|order| order.is_lt()) {
                             self.note(
                                 "reversed_range",
                                 format!(
@@ -392,35 +418,30 @@ impl Resolver {
             });
         };
         let naive = local.date.and_time(time);
-        let at: Option<DateTime<Utc>> = match local.zone {
-            ZoneRef::Named(tz) => match tz.from_local_datetime(&naive) {
-                LocalResult::Single(at) => Some(at.with_timezone(&Utc)),
-                LocalResult::Ambiguous(_, _) => {
-                    self.note(
-                        "dst_ambiguous",
-                        format!(
-                            "{}は夏時間の切り替えで 2 度ある時刻のため、日時を決めていません",
-                            quote(evidence)
-                        ),
-                        evidence,
-                    );
-                    None
-                }
-                LocalResult::None => {
-                    self.note(
-                        "dst_gap",
-                        format!(
-                            "{}は夏時間の切り替えで存在しない時刻のため、日時を決めていません",
-                            quote(evidence)
-                        ),
-                        evidence,
-                    );
-                    None
-                }
-            },
-            ZoneRef::Offset(seconds) => FixedOffset::east_opt(seconds)
-                .and_then(|offset| offset.from_local_datetime(&naive).single())
-                .map(|at| at.with_timezone(&Utc)),
+        let at = match local.zone.to_utc(naive) {
+            LocalResult::Single(at) => Some(at),
+            LocalResult::Ambiguous(_, _) => {
+                self.note(
+                    "dst_ambiguous",
+                    format!(
+                        "{}は夏時間の切り替えで 2 度ある時刻のため、日時を決めていません",
+                        quote(evidence)
+                    ),
+                    evidence,
+                );
+                None
+            }
+            LocalResult::None => {
+                self.note(
+                    "dst_gap",
+                    format!(
+                        "{}は夏時間の切り替えで存在しない時刻のため、日時を決めていません",
+                        quote(evidence)
+                    ),
+                    evidence,
+                );
+                None
+            }
         };
         at.map(|at| When::Instant {
             at,
