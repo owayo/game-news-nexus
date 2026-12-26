@@ -1,0 +1,2 @@
+# Windows でも macOS 配布用のシェルスクリプトを同じ改行で検査する。
+*.sh text eol=lf
