@@ -980,7 +980,7 @@ impl Render for SettingsPage {
                                 })),
                         ),
                 )
-                .description("指定すると、取得のたびに game_info.jsonl 形式で記事を書き出します。")
+                .description("取得のたびに記事を書き出します。旧形式から取り込んだ手元の画像も同じフォルダに保存します。")
                 .stacked(true),
             )
             .child(
