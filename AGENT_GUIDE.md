@@ -235,6 +235,8 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   見つからなければ保存済みの値 (`KnownItem`) から詳細を取る (一覧を置き換えるソースを除く。その詳細の失敗はソースの
   失敗にしない)。取り直せなかった記事は `RunOutput::recheck_misses` (`NotFound`・`Gone`・`Failed`) で返す。HTTP の
   状態コードは `gnn_fetch::http::http_status` で誤りから取り出す。
+  詳細のリクエストに `{{item.id}}` を使い、`{{item.url}}` も一覧の JSON も必要なければ、
+  記事の URL が未保存でも外部 ID で詳細を取り直す。
 - 詳細の本文のセレクタ (`detail.fields.body`) を書いたのに合わないときは、空文字で保存済みの本文を
   上書きせず、その記事の誤りにする (題名が見つからないときと同じ)。メンテナンス中の配信元が、状態 200 の
   まま本文のないページを返すことがある。詳細の JSON (HTML 内の JSON を含む) でも、指定した本文が

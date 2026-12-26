@@ -12,8 +12,8 @@ use futures::StreamExt as _;
 use gnn_core::entry::list_signature;
 use gnn_core::source::{
     BindSpec, BodyFormat, BodySpec, DEFAULT_DETAIL_URL, DetailSpec, DocumentKind, FeedContent,
-    HttpMethod, JsonBody, JsonFields, ListSpec, MAX_PAGES, PagesSpec, PrepareStep, RequestSpec,
-    SourceConfig, UrlIdentity,
+    HttpMethod, ItemField, JsonBody, JsonFields, ListSpec, MAX_PAGES, PagesSpec, Placeholder,
+    PrepareStep, RequestSpec, SourceConfig, TemplatePart, UrlIdentity, template_parts,
 };
 use gnn_core::store::KnownItem;
 use gnn_core::text::{decode_entities, escape_html, html_to_text};
@@ -86,7 +86,7 @@ pub struct RunOutput {
 /// 詳細を取り直す記事の詳細を取れなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecheckMiss {
-    /// 一覧になく、保存済みの値に詳細を取る URL もない (一覧を置き換えるソースでは、一覧にない記事は取らない)。
+    /// 一覧になく、保存済みの値からも詳細を取れない (一覧を置き換えるソースでは、一覧にない記事は取らない)。
     NotFound,
     /// 詳細が 404・410 だった (記事が消えた)。
     Gone,
@@ -435,7 +435,7 @@ impl Engine {
             trace.push(
                 Stage::Merge,
                 "一覧にない取り直す記事",
-                format!("{revisits} 件は保存済みの URL から詳細を取る"),
+                format!("{revisits} 件は保存済みの値から詳細を取る"),
                 true,
             );
         }
@@ -477,7 +477,7 @@ impl Engine {
                         ctx,
                         external_id,
                         item,
-                        &base,
+                        base.as_ref(),
                         vars,
                         body,
                         detail_fields,
@@ -812,7 +812,7 @@ impl Engine {
         ctx: DateContext,
         external_id: String,
         item: ListItem,
-        base: &Url,
+        base: Option<&Url>,
         vars: &BTreeMap<String, String>,
         body: &CompiledBody<'_>,
         detail_fields: Option<&CompiledFields>,
@@ -892,7 +892,11 @@ impl Engine {
                 item.url.as_deref().unwrap_or(&external_id)
             );
         };
-        let detail_base = detail.base.as_ref().unwrap_or(base);
+        let detail_base = detail
+            .base
+            .as_ref()
+            .or(base)
+            .context("相対 URL の基準がありません")?;
         let url = detail
             .url
             .as_deref()
@@ -910,7 +914,7 @@ impl Engine {
         // 詳細で題名や画像だけを補ったときは、本文の相対 URL は一覧を基準にする。
         let (raw, body_base) = match detail.body {
             Some(raw) => (Some(raw), detail_base),
-            None => (item.body, base),
+            None => (item.body, base.unwrap_or(detail_base)),
         };
         // 一覧にしか本文がない記事を一覧外から取り直したときなど、詳細の取得に
         // 成功しても本文を確認できたとは限らない。明示された空文字は更新する。
@@ -1005,16 +1009,36 @@ impl Engine {
     }
 }
 
-/// 詳細のリクエストに、一覧の JSON の差し込み (`{{/pointer}}`) があるか。
-fn detail_needs_list_json(detail: &DetailSpec) -> bool {
-    let Some(request) = detail.request() else {
-        return false;
-    };
+fn detail_templates(request: &RequestSpec) -> impl Iterator<Item = &str> {
     std::iter::once(request.url.as_str())
         .chain(request.query.values().map(String::as_str))
         .chain(request.headers.values().map(String::as_str))
         .chain(request.body.as_deref())
-        .any(needs_json)
+}
+
+/// 詳細のリクエストに、一覧の JSON の差し込み (`{{/pointer}}`) があるか。
+fn detail_needs_list_json(detail: &DetailSpec) -> bool {
+    detail
+        .request()
+        .is_some_and(|request| detail_templates(request).any(needs_json))
+}
+
+/// 保存済みの記事 URL がなくても、ID で詳細を指定できるか。一覧の JSON の要否は別に確かめる。
+fn detail_uses_id_without_url(request: &RequestSpec) -> bool {
+    let mut uses_id = false;
+    for template in detail_templates(request) {
+        let Ok(parts) = template_parts(template) else {
+            return false;
+        };
+        for part in parts {
+            match part {
+                TemplatePart::Placeholder(Placeholder::Item(ItemField::Url)) => return false,
+                TemplatePart::Placeholder(Placeholder::Item(ItemField::Id)) => uses_id = true,
+                _ => {}
+            }
+        }
+    }
+    uses_id
 }
 
 /// 一覧の値から署名を作る材料。
@@ -1080,8 +1104,8 @@ fn needs_work(
 struct Candidate {
     external_id: String,
     item: ListItem,
-    /// 記事を読んだページの URL (相対 URL の基準)。
-    base: Url,
+    /// 記事を読んだページの URL (相対 URL の基準)。一覧外で記事 URL もなければ詳細の取得先を使う。
+    base: Option<Url>,
     /// 一覧に見つからず、保存済みの値から補った取り直す記事 ([`ListItem::from_known`])。
     revisit: bool,
 }
@@ -1132,7 +1156,7 @@ fn merge_candidates(
         candidates.push(Candidate {
             external_id,
             item,
-            base,
+            base: Some(base),
             revisit: false,
         });
     }
@@ -1152,7 +1176,10 @@ fn merge_candidates(
         .source
         .detail
         .as_ref()
-        .is_some_and(|detail| !detail_needs_list_json(detail));
+        .filter(|detail| !detail_needs_list_json(detail));
+    let by_id = revisit
+        .and_then(DetailSpec::request)
+        .is_some_and(detail_uses_id_without_url);
     let mut recheck_misses = HashMap::new();
     let mut unseen: Vec<&String> = input
         .recheck_ids
@@ -1164,9 +1191,13 @@ fn merge_candidates(
         let stored = input
             .known
             .get(external_id)
-            .filter(|_| revisit)
+            .filter(|_| revisit.is_some())
             .and_then(|known| {
-                let base = Url::parse(known.url.as_deref()?).ok()?;
+                let base = match known.url.as_deref() {
+                    Some(url) => Some(Url::parse(url).ok()?),
+                    None if by_id => None,
+                    None => return None,
+                };
                 Some((known, base))
             });
         let Some((known, base)) = stored else {
@@ -3253,6 +3284,86 @@ max_items: 1
     }
 
     #[tokio::test]
+    async fn rechecks_by_id_without_an_article_url_inside_and_outside_the_list() {
+        let (base, hits, routes) = serve_changing(vec![
+            (
+                "/list",
+                "application/json",
+                r#"{"items":[{"id":42,"title":"お知らせ"}]}"#.into(),
+            ),
+            ("/detail/42", "text/html", "<p>予告</p>".into()),
+        ])
+        .await;
+        let config = source(
+            r#"
+lists:
+  - kind: json
+    request:
+      url: '{base}/list'
+    items: /items
+    fields: { id: /id, title: /title }
+detail:
+  kind: html
+  request:
+    url: '{base}/detail/{{item.id}}'
+"#,
+            &base,
+        );
+        let first = engine().run(input(&config, &HashMap::new())).await;
+        assert_eq!(hits.lock().as_slice(), ["/list", "/detail/42"]);
+        assert_eq!(first.listed_ids, ["42"]);
+        let known = HashMap::from([("42".to_string(), known_from(&first.drafts[0], now()))]);
+        assert_eq!(known["42"].url, None);
+
+        // 一覧から消えても ID で取り直す。相対リンクは実際に詳細を取得した URL から解決する。
+        hits.lock().clear();
+        routes.lock()[0].2 = r#"{"items":[]}"#.into();
+        routes.lock()[1].2 = "<a href='result'>完了</a>".into();
+        let output = engine()
+            .run(RunInput {
+                recheck_ids: HashSet::from(["42".to_string()]),
+                ..input(&config, &known)
+            })
+            .await;
+        assert_eq!(hits.lock().as_slice(), ["/list", "/detail/42"]);
+        assert!(output.listed_ids.is_empty());
+        assert!(output.recheck_misses.is_empty());
+        assert_eq!(output.drafts.len(), 1);
+        let draft = &output.drafts[0];
+        assert_eq!(draft.url, None);
+        assert_eq!(draft.list_signature, known["42"].list_signature);
+        let body = draft.body_html.as_deref().unwrap();
+        assert!(body.contains(&format!("{base}/detail/result")), "{body}");
+    }
+
+    #[test]
+    fn rechecks_by_id_still_require_an_article_url_when_referenced() {
+        let known = HashMap::from([("42".to_string(), stored_item(None))]);
+        for field in [
+            "query: { link: '{{ item.url }}' }",
+            "headers: { X-Link: '{{item.url}}' }",
+            "method: POST\n    body: '{{item.url}}'",
+        ] {
+            let config = source(
+                &format!(
+                    "{FEED_LIST}detail:\n  kind: html\n  request:\n    url: 'https://example.com/detail/{{{{item.id}}}}'\n    {field}\n"
+                ),
+                "",
+            );
+            let input = RunInput {
+                recheck_ids: HashSet::from(["42".to_string()]),
+                ..input(&config, &known)
+            };
+            for (complete, reason) in [(true, RecheckMiss::NotFound), (false, RecheckMiss::Failed)]
+            {
+                let merged = merge_candidates(Vec::new(), &input, complete).unwrap();
+                assert!(merged.candidates.is_empty(), "{field}");
+                assert_eq!(merged.recheck_misses["42"], reason, "{field}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rechecks_needing_list_json_distinguish_missing_entries_from_list_failures() {
         let list = serde_json::json!({"items": [
             {"id": "1", "slug": "a-1", "title": "新着", "date": "2026-11-05 10:00"}
@@ -3805,7 +3916,10 @@ lists:
             .collect();
         assert_eq!(revisits, [false, true, true]);
         let revisit = &merged.candidates[1];
-        assert_eq!(revisit.base.as_str(), "https://example.com/n/a");
+        assert_eq!(
+            revisit.base.as_ref().unwrap().as_str(),
+            "https://example.com/n/a"
+        );
         assert_eq!(revisit.item.title.as_deref(), Some("保存済みの記事"));
         // 保存済みの値がない・詳細を取る URL を解釈できない記事は、見つからないとして返す。
         let mut misses: Vec<&str> = merged.recheck_misses.keys().map(String::as_str).collect();
@@ -3935,7 +4049,7 @@ lists:
             Candidate {
                 external_id: id.to_string(),
                 item,
-                base,
+                base: Some(base),
                 revisit: false,
             }
         };
