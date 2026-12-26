@@ -287,8 +287,20 @@ fn leading_zone(rest: &str, iso: bool) -> Option<(Zone, usize)> {
             return None;
         }
         let attached = caps["space"].is_empty() && caps.name("open").is_none();
-        if sign.as_str() == "-" && attached && !iso && (colon || minute.is_none()) {
-            return None;
+        if sign.as_str() == "-" {
+            // `-05:30:00` のように秒まで続くときは、開始が秒付きでも時間帯の終わり。
+            // `-05:30` だけを時差として切り出さず、RANGE_END で末尾まで読む。
+            if colon
+                && matches!(
+                    &rest.as_bytes()[end..],
+                    [b':', b'0'..=b'9', b'0'..=b'9', ..]
+                )
+            {
+                return None;
+            }
+            if attached && !iso && (colon || minute.is_none()) {
+                return None;
+            }
         }
         Zone::Fixed(offset(sign.as_str(), &caps["hour"], minute)?)
     } else {
@@ -598,6 +610,11 @@ mod tests {
             ("11/06(金) 12:00 JST", utc(2026, 11, 6, 3, 0)),
             // 時間帯の後ろの時差は、始まりの時刻にも当てはめる。
             ("2026/11/06 03:00〜05:00 UTC", utc(2026, 11, 6, 3, 0)),
+            ("2026/11/06 03:00:00-05:30:00 UTC", utc(2026, 11, 6, 3, 0)),
+            ("2026/11/06 03:00:00〜05:30:00 UTC", utc(2026, 11, 6, 3, 0)),
+            ("2026/11/06 03:00:00-05:30", utc(2026, 11, 6, 8, 30)),
+            ("2026-11-06T03:00:00-05:30", utc(2026, 11, 6, 8, 30)),
+            ("公開 2026/11/06 03:00:00-05:30:15", utc(2026, 11, 5, 18, 0)),
             ("2026年11月6日 3:00 - 5:00 (UTC)", utc(2026, 11, 6, 3, 0)),
             (
                 "公開 2026-11-06T12:00:00+09:00[Asia/Tokyo]",
