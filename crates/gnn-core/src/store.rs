@@ -462,18 +462,23 @@ impl Store {
     ) -> Result<ApplyReport> {
         let tx = begin_write(&mut self.conn)?;
         let mut report = ApplyReport::default();
-        let mut seen = HashSet::new();
+        // URL への ID 移行で、同じ一覧の別記事を引き継がないように全 ID を先に集める。
+        let mut listed = HashSet::new();
+        let unique: Vec<_> = drafts
+            .iter()
+            .filter(|draft| listed.insert(draft.external_id.as_str()))
+            .collect();
+        if let Some(keep) = keep {
+            listed.extend(keep.iter().map(String::as_str));
+        }
 
         report.updated += tx.execute(
             "UPDATE entries SET channel = ?2 WHERE source_id = ?1 AND channel != ?2",
             params![source_id, channel.as_str()],
         )?;
 
-        for draft in drafts {
-            if !seen.insert(draft.external_id.as_str()) {
-                continue;
-            }
-            match upsert(&tx, source_id, channel, images, draft, Origin::Fetch, now)? {
+        for draft in unique {
+            match upsert(&tx, source_id, channel, images, draft, Some(&listed), now)? {
                 Upsert::Added(id) => report.added.push(NewEntry {
                     id,
                     title: draft.title.clone(),
@@ -483,8 +488,7 @@ impl Store {
             }
         }
 
-        if let Some(keep) = keep {
-            seen.extend(keep.iter().map(String::as_str));
+        if keep.is_some() {
             let mut stale = Vec::new();
             {
                 let mut statement =
@@ -492,7 +496,7 @@ impl Store {
                 let mut rows = statement.query([source_id])?;
                 while let Some(row) = rows.next()? {
                     let external_id: String = row.get(1)?;
-                    if !seen.contains(external_id.as_str()) {
+                    if !listed.contains(external_id.as_str()) {
                         stale.push(row.get::<_, i64>(0)?);
                     }
                 }
@@ -519,15 +523,9 @@ impl Store {
         // ように取得 URL を差し替えることもないため。
         let images = ImageIdentity::default();
         for (source_id, draft) in rows {
-            if let Upsert::Added(_) = upsert(
-                &tx,
-                source_id,
-                Channel::News,
-                &images,
-                draft,
-                Origin::Legacy,
-                now,
-            )? {
+            if let Upsert::Added(_) =
+                upsert(&tx, source_id, Channel::News, &images, draft, None, now)?
+            {
                 added += 1;
             }
         }
@@ -1408,7 +1406,7 @@ fn find_existing(
     tx: &Transaction<'_>,
     source_id: &str,
     draft: &EntryDraft,
-    origin: Origin,
+    listed: Option<&HashSet<&str>>,
 ) -> Result<Option<Existing>> {
     const COLUMNS: &str = "id, title, url, image_url, note, published_at, published_precision, first_seen_at, content_hash, list_signature";
     let select = format!("SELECT {COLUMNS} FROM entries");
@@ -1436,7 +1434,7 @@ fn find_existing(
     if found.is_some() {
         return Ok(found);
     }
-    if origin == Origin::Legacy {
+    let Some(listed) = listed else {
         return Ok(tx
             .query_row(
                 &format!("{select} WHERE source_id = ?1 AND legacy_id = ?2"),
@@ -1444,18 +1442,24 @@ fn find_existing(
                 map,
             )
             .optional()?);
-    }
+    };
 
     // 記事を見分ける値の決め方が変わったとき (フィードの `guid` のない記事を、feed-rs の作る ID から URL に
     // 変えたときなど) は、同じ URL の記事を同じものとみなして値を書き換える。新しい値が URL そのもの
-    // (ID がなく URL に落ちた) で、その URL の記事が 1 件だけのときに限る (既読・初めて見た時刻・版を保つ)。
+    // (ID がなく URL に落ちた) で、今回の一覧にない同じ URL の記事が 1 件だけのときに限る。
     if draft.url.as_deref() == Some(draft.external_id.as_str()) {
         let renamed: Vec<Existing> = {
             let mut statement = tx.prepare(&format!(
-                "{select} WHERE source_id = ?1 AND origin = 'fetch' AND url = ?2 AND external_id != ?2"
+                "SELECT {COLUMNS}, external_id FROM entries WHERE source_id = ?1 AND origin = 'fetch' AND url = ?2"
             ))?;
-            let rows = statement.query_map(params![source_id, draft.external_id], map)?;
-            rows.collect::<rusqlite::Result<_>>()?
+            let mut rows = statement.query(params![source_id, draft.external_id])?;
+            let mut candidates = Vec::new();
+            while let Some(row) = rows.next()? {
+                if !listed.contains(row.get::<_, String>(10)?.as_str()) {
+                    candidates.push(map(row)?);
+                }
+            }
+            candidates
         };
         if renamed.len() == 1 {
             let existing = renamed.into_iter().next().expect("1 件");
@@ -1505,9 +1509,14 @@ fn upsert(
     channel: Channel,
     images: &ImageIdentity,
     draft: &EntryDraft,
-    origin: Origin,
+    listed: Option<&HashSet<&str>>,
     now: DateTime<Utc>,
 ) -> Result<Upsert> {
+    let origin = if listed.is_some() {
+        Origin::Fetch
+    } else {
+        Origin::Legacy
+    };
     let published_at = draft.published.map(|published| published.at.timestamp());
     let published_precision = draft
         .published
@@ -1539,7 +1548,7 @@ fn upsert(
         .as_deref()
         .map(|body| referenced_keys(source_id, body, image_url.as_deref()));
 
-    let Some(existing) = find_existing(tx, source_id, draft, origin)? else {
+    let Some(existing) = find_existing(tx, source_id, draft, listed)? else {
         let body_html = body_html.unwrap_or_default();
         let body_text = html_to_text(&body_html);
         let sort_at = sort_time(draft.published, now).timestamp();
@@ -2191,6 +2200,62 @@ mod tests {
                 now() + Duration::days(30),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn shared_url_keeps_guid_and_url_entries_in_either_order() {
+        let url = "https://example.com/feed";
+        let with = |id: &str, title: &str| EntryDraft {
+            url: Some(url.into()),
+            ..draft(id, title, title)
+        };
+        let images = ImageIdentity::default();
+        for reversed in [false, true] {
+            let mut store = Store::open_in_memory().unwrap();
+            let mut drafts = [with("guid", "予告"), with(url, "続報")];
+            if reversed {
+                drafts.reverse();
+            }
+            let first = store
+                .apply_fetch("game", Channel::News, &images, &drafts, None, now())
+                .unwrap();
+            assert_eq!(first.added.len(), 2);
+            for (added, draft) in first.added.iter().zip(&drafts) {
+                let entry = store.entry(added.id).unwrap().unwrap();
+                assert_eq!(entry.summary.title, draft.title);
+                assert_eq!(entry.body_text, draft.title);
+            }
+            drafts.reverse();
+            let again = store
+                .apply_fetch("game", Channel::News, &images, &drafts, None, now())
+                .unwrap();
+            assert_eq!(again, ApplyReport::default());
+        }
+
+        // GUID 側がすでに保存され、今回の一覧では取得対象外でも移行しない。
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &images,
+                &[with("guid", "予告")],
+                None,
+                now(),
+            )
+            .unwrap();
+        let report = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &images,
+                &[with(url, "続報")],
+                Some(&["guid".into()]),
+                now(),
+            )
+            .unwrap();
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(store.known_items("game").unwrap().len(), 2);
     }
 
     #[test]
