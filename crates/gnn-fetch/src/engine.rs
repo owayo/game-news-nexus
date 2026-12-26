@@ -901,7 +901,14 @@ impl Engine {
             .note
             .or(item.note)
             .map(|note| collapse_whitespace(&note));
-        let body_html = body.finish(detail.body.or(item.body), image.as_deref(), body_base);
+        let raw = detail.body.or(item.body);
+        // 一覧にしか本文がない記事を一覧外から取り直したときなど、詳細の取得に
+        // 成功しても本文を確認できたとは限らない。明示された空文字は更新する。
+        let body_html = if raw.is_none() && fetched && known.is_some() {
+            None
+        } else {
+            Some(body.finish(raw, image.as_deref(), body_base))
+        };
 
         Ok((
             Some(EntryDraft {
@@ -909,7 +916,7 @@ impl Engine {
                 title,
                 url: item.url,
                 published,
-                body_html: Some(body_html),
+                body_html,
                 image_url: image,
                 note,
                 list_signature: signature,
@@ -973,13 +980,13 @@ impl Engine {
             }
             DetailSpec::Json(detail) => {
                 let json = parse_json(&text).context("詳細の応答が JSON ではありません")?;
-                detail_from_json(read_json_item(&json, &detail.fields, ctx, vars))
+                detail_from_json(&json, &detail.fields, ctx, vars)?
             }
             DetailSpec::HtmlJson(detail) => {
                 let json = embedded_json(&text, &detail.selector, detail.attr.as_deref())?;
                 let target = pointer(&json, &detail.item)
                     .with_context(|| format!("詳細の JSON に `{}` がありません", detail.item))?;
-                detail_from_json(read_json_item(target, &detail.fields, ctx, vars))
+                detail_from_json(target, &detail.fields, ctx, vars)?
             }
         };
         values.base = Some(fetched.url);
@@ -1215,15 +1222,36 @@ fn select_candidates(
         .collect()
 }
 
-fn detail_from_json(item: ListItem) -> DetailValues {
-    DetailValues {
+fn detail_from_json(
+    json: &Value,
+    fields: &JsonFields,
+    ctx: DateContext,
+    vars: &BTreeMap<String, String>,
+) -> Result<DetailValues> {
+    let mut item = read_json_item(json, fields, ctx, vars);
+    if let Some(body) = &fields.body
+        && item.body.is_none()
+    {
+        // 通常の項目では空文字を欠落とみなすが、本文のポインタが明示的に
+        // 空文字を指すときは、保存済みの本文を空にする更新として扱う。
+        match body {
+            JsonBody::Value(expr)
+                if !gnn_core::source::is_template(expr)
+                    && pointer(json, expr).and_then(Value::as_str) == Some("") =>
+            {
+                item.body = Some(String::new());
+            }
+            _ => bail!("詳細の JSON から指定した本文を読み取れません"),
+        }
+    }
+    Ok(DetailValues {
         title: item.title,
         published: item.published,
         body: item.body,
         image: item.image,
         note: item.note,
         base: None,
-    }
+    })
 }
 
 /// 記事を見分ける値。ID → URL → タイトルの順。
@@ -1981,6 +2009,105 @@ detail:
             "{:?}",
             output.warnings
         );
+    }
+
+    #[tokio::test]
+    async fn json_recheck_preserves_stored_body_and_schedule_until_explicitly_cleared() {
+        use gnn_core::schedule::{Disposition, Maintenance, Schedule};
+        use gnn_core::{AnalysisResult, Channel, Store};
+
+        let list = r#"{"items":[{"id":"1","url":"/1","title":"予告","body":"メンテナンス"}]}"#;
+        let (base, _, routes) = serve_changing(vec![
+            ("/list", "application/json", list.into()),
+            ("/1", "application/json", r#"{"title":"予告"}"#.into()),
+        ])
+        .await;
+        let yaml = r#"
+lists:
+  - kind: json
+    request: { url: '{base}/list' }
+    items: /items
+    fields: { id: /id, url: /url, title: /title, body: /body }
+detail:
+  kind: json
+  fields:
+    title: /title
+"#;
+        let config = source(yaml, &base);
+        let fetcher = engine();
+        let mut store = Store::open_in_memory().unwrap();
+        let save = |store: &mut Store, output: &RunOutput| {
+            store
+                .apply_fetch(
+                    "test",
+                    Channel::News,
+                    &ImageIdentity::default(),
+                    &output.drafts,
+                    None,
+                    now(),
+                )
+                .unwrap()
+        };
+        let first = fetcher.run(input(&config, &HashMap::new())).await;
+        let id = save(&mut store, &first).added[0].id;
+        let analysis = AnalysisResult {
+            entry_id: id,
+            revision: 1,
+            extractor: "test".into(),
+            context: "test".into(),
+            analyzed_at: now(),
+            outcome: Ok(Schedule {
+                maintenance: vec![Maintenance {
+                    scope: Default::default(),
+                    planned: Default::default(),
+                    actual: Default::default(),
+                    disposition: Disposition::Scheduled,
+                    ongoing: None,
+                    changes: vec![],
+                    evidence: vec![],
+                }],
+                ..Schedule::default()
+            }),
+        };
+        store.save_analyses(&[analysis], &mut |_| vec![]).unwrap();
+        let before = store.entry_schedule(id).unwrap().unwrap();
+        assert_eq!(before.items.len(), 1);
+        let known = store.known_items("test").unwrap();
+
+        // 一覧外の再取得では、一覧にしかない本文を取り直せない。
+        routes.lock()[0].2 = r#"{"items":[]}"#.into();
+        let recheck = || RunInput {
+            recheck_ids: HashSet::from(["1".to_string()]),
+            ..input(&config, &known)
+        };
+        let output = fetcher.run(recheck()).await;
+        assert_eq!(output.drafts[0].body_html, None);
+        save(&mut store, &output);
+        assert_eq!(store.entry_schedule(id).unwrap().as_ref(), Some(&before));
+
+        // 指定した本文がなければ、一覧に記事があっても詳細の失敗にする。
+        let with_body = source(&format!("{yaml}    body: /body\n"), &base);
+        let run = || RunInput {
+            source: &with_body,
+            ..recheck()
+        };
+        let missing = fetcher.run(run()).await;
+        assert_eq!(missing.recheck_misses.get("1"), Some(&RecheckMiss::Failed));
+        assert!(missing.drafts.is_empty());
+        routes.lock()[0].2 = list.into();
+        let listed = fetcher.run(run()).await;
+        assert_eq!(listed.status, RunStatus::Partial);
+        assert!(listed.drafts.is_empty());
+        save(&mut store, &listed);
+        assert_eq!(store.entry(id).unwrap().unwrap().body_text, "メンテナンス");
+        assert_eq!(store.entry_schedule(id).unwrap().unwrap(), before);
+
+        routes.lock()[1].2 = r#"{"body":""}"#.into();
+        let cleared = fetcher.run(run()).await;
+        assert_eq!(cleared.drafts[0].body_html.as_deref(), Some(""));
+        save(&mut store, &cleared);
+        assert!(store.entry(id).unwrap().unwrap().body_text.is_empty());
+        assert!(!store.entry_schedule(id).unwrap().unwrap().current);
     }
 
     #[tokio::test]
