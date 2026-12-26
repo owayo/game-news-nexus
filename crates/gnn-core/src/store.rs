@@ -23,11 +23,12 @@ use crate::text::{html_to_text, normalize};
 ///    (`schedule_analysis`)・予定の表 (`schedule_items`) を持つ。本文の日付の列 (`notable_dates`) をなくす。
 /// 4: 取得の定義の `url_identity.images` に合う画像の取得 URL (`entry_images`) を持つ。
 /// 5: 一般向けの版から成人向けの版へ記事を移した組 (`edition_migrations`) を持つ。
-const DATABASE_VERSION: i32 = 5;
+/// 6: 解析中や通知・既読取消で保持している記事の ID を別の記事に使い回さない。
+const DATABASE_VERSION: i32 = 6;
 
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS entries (
-    id INTEGER PRIMARY KEY,
+const CREATE_ENTRIES: &str = r#"
+CREATE TABLE entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id TEXT NOT NULL,
     channel TEXT NOT NULL,
     external_id TEXT NOT NULL,
@@ -51,6 +52,9 @@ CREATE TABLE IF NOT EXISTS entries (
     body_checked_at INTEGER,
     UNIQUE (source_id, external_id)
 );
+"#;
+
+const SCHEMA: &str = r#"
 CREATE INDEX IF NOT EXISTS entries_channel_sort ON entries (channel, sort_at DESC);
 CREATE INDEX IF NOT EXISTS entries_source_sort ON entries (source_id, sort_at DESC);
 CREATE INDEX IF NOT EXISTS entries_legacy ON entries (source_id, legacy_id);
@@ -392,19 +396,24 @@ impl Store {
     /// 版を確かめ、前の版なら今の版の形にする。同じ版なら書かない (読むだけなら、ほかのプロセスが
     /// 書き込みの途中でも待たずに開ける)。そのため表や索引を変えたら、足すだけでも版を上げる。
     fn init(mut conn: Connection) -> Result<Self> {
-        // 予定の表は、記事を消すと一緒に消える (ON DELETE CASCADE)。接続ごとに有効にする。
-        conn.pragma_update(None, "foreign_keys", true)?;
         if database_version(&conn)? < DATABASE_VERSION {
+            // entries の作り直しで予定や画像が連鎖削除されないよう、移行中だけ外部キーを無効にする。
+            // トランザクションの中では切り替えられない。
+            conn.pragma_update(None, "foreign_keys", false)?;
             let tx = begin_write(&mut conn)?;
             // ロックを待つあいだに、ほかのプロセスが移したかもしれない (新しい版のアプリなら、版を戻さない)。
             if database_version(&tx)? < DATABASE_VERSION {
                 migrate(&tx).context("データベースを新しい版に移せません")?;
                 tx.execute_batch(SCHEMA)
                     .context("データベースの初期化に失敗しました")?;
+                if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                    anyhow::bail!("移行後のデータベースに外部キーの不整合があります");
+                }
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
             tx.commit()?;
         }
+        conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { conn })
     }
 
@@ -1251,7 +1260,7 @@ fn database_version(conn: &Connection) -> Result<i32> {
 }
 
 /// 前の版のデータベースを今の版の形にする。表と索引を作る (`SCHEMA`) 前に、同じトランザクションで行う。
-/// 列の有無を見て足し引きするので、途中の版から何度呼んでも同じ形になる。
+/// 版 6 で記事の表を作り直す。旧版にない列は移す前に補う。
 fn migrate(tx: &Transaction<'_>) -> Result<()> {
     let columns: HashSet<String> = {
         let mut statement = tx.prepare("SELECT name FROM pragma_table_info('entries')")?;
@@ -1260,6 +1269,7 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
     };
     if columns.is_empty() {
         // 新しいデータベース。
+        tx.execute_batch(CREATE_ENTRIES)?;
         return Ok(());
     }
     if !columns.contains("legacy_id") {
@@ -1271,9 +1281,18 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
     if !columns.contains("body_checked_at") {
         tx.execute_batch("ALTER TABLE entries ADD COLUMN body_checked_at INTEGER;")?;
     }
-    if columns.contains("notable_dates") {
-        // 予定は新しい読み取りで作り直すので、本文の日付は移さずに消す。
-        tx.execute_batch("ALTER TABLE entries DROP COLUMN notable_dates;")?;
+    if database_version(tx)? < 6 {
+        // AUTOINCREMENT は後付けできない。ID をそのまま移すと、最大 ID が次の採番の基準になり、
+        // 検索索引・予定・画像も引き続き同じ記事を指す。旧版の notable_dates は移さない。
+        tx.execute_batch(&CREATE_ENTRIES.replacen("TABLE entries", "TABLE entries_new", 1))?;
+        let fields = "id, source_id, channel, external_id, origin, title, url, image_url, note,
+            published_at, published_precision, first_seen_at, updated_at, sort_at, body_html,
+            body_text, content_hash, list_signature, read_at, legacy_id, revision, body_checked_at";
+        tx.execute_batch(&format!(
+            "INSERT INTO entries_new ({fields}) SELECT {fields} FROM entries;
+             DROP TABLE entries;
+             ALTER TABLE entries_new RENAME TO entries;"
+        ))?;
     }
     Ok(())
 }
@@ -3190,6 +3209,55 @@ mod tests {
     }
 
     #[test]
+    fn deleted_entry_ids_never_accept_stale_analyses() {
+        for source in ["game", "other"] {
+            let mut store = Store::open_in_memory().unwrap();
+            let images = ImageIdentity::default();
+            let sources = contexts(&["game", "other"]);
+            store
+                .apply_fetch(
+                    "game",
+                    Channel::News,
+                    &images,
+                    &[draft("1", "予告", "メンテナンス")],
+                    None,
+                    now(),
+                )
+                .unwrap();
+            let input = store
+                .pending_analyses("ext/1", &sources, 10)
+                .unwrap()
+                .remove(0);
+            store.delete_source("game").unwrap();
+            let id = store
+                .apply_fetch(
+                    source,
+                    Channel::News,
+                    &images,
+                    &[draft("2", "新着", "キャンペーン")],
+                    None,
+                    now(),
+                )
+                .unwrap()
+                .added[0]
+                .id;
+            let schedule = maintenance_on(12, 14, 17, Disposition::Scheduled);
+            let saved = store
+                .save_analyses(&[result(&input, Ok(schedule))], &mut as_written)
+                .unwrap();
+            assert_eq!((saved.saved, saved.discarded), (0, 1), "{source}");
+            assert_ne!(input.entry_id, id);
+            assert_eq!(store.entry_schedule(id).unwrap(), None);
+            let pending = store.pending_analyses("ext/1", &sources, 10).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                (pending[0].entry_id, pending[0].revision),
+                (id, input.revision)
+            );
+        }
+    }
+
+    #[test]
     fn rebuilds_the_agenda_from_reconciled_sources() {
         let mut store = Store::open_in_memory().unwrap();
         let report = store
@@ -4097,6 +4165,71 @@ CREATE TABLE fetch_log (
     }
 
     #[test]
+    fn migrates_version_5_without_losing_references_or_reusing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnn.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&CREATE_ENTRIES.replace(" AUTOINCREMENT", ""))
+            .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        let mut old = Store { conn };
+        let images = signed_images("game", &[]);
+        let id = old
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &images,
+                &[signed_draft("AAA", 100)],
+                None,
+                now(),
+            )
+            .unwrap()
+            .added[0]
+            .id;
+        old.set_read(id, true, now()).unwrap();
+        let input = old
+            .pending_analyses("ext/1", &contexts(&["game"]), 1)
+            .unwrap()
+            .remove(0);
+        let schedule = maintenance_on(12, 14, 17, Disposition::Scheduled);
+        old.save_analyses(&[result(&input, Ok(schedule))], &mut as_written)
+            .unwrap();
+        let entry = old.entry(id).unwrap().unwrap();
+        let banner = images.reference(&signed("banner", "AAA", 100)).unwrap();
+        old.close().unwrap();
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.entry(id).unwrap().unwrap(), entry);
+        assert_eq!(store.entry_schedule(id).unwrap().unwrap().items.len(), 1);
+        assert_eq!(
+            store.image_fetch_url("game", &image_key(&banner)).unwrap(),
+            Some(signed("banner", "AAA", 100))
+        );
+        store.delete_source("game").unwrap();
+        assert_eq!(store.entry_schedule(id).unwrap(), None);
+        assert_eq!(
+            store.image_fetch_url("game", &image_key(&banner)).unwrap(),
+            None
+        );
+        store.close().unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let next = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &images,
+                &[signed_draft("BBB", 200)],
+                None,
+                now(),
+            )
+            .unwrap()
+            .added[0]
+            .id;
+        assert!(next > id);
+    }
+
+    #[test]
     fn migrates_version_3_databases_with_signed_images() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gnn.db");
@@ -4112,6 +4245,8 @@ CREATE TABLE fetch_log (
                 .next()
                 .unwrap();
             assert!(!v3.contains("entry_images"));
+            conn.execute_batch(&CREATE_ENTRIES.replace(" AUTOINCREMENT", ""))
+                .unwrap();
             conn.execute_batch(v3).unwrap();
             conn.execute(
                 "INSERT INTO entries (id, source_id, channel, external_id, title, url, image_url, published_at,
@@ -4210,6 +4345,8 @@ CREATE TABLE fetch_log (
             .next()
             .unwrap();
         assert!(!v4.contains("edition_migrations"));
+        conn.execute_batch(&CREATE_ENTRIES.replace(" AUTOINCREMENT", ""))
+            .unwrap();
         conn.execute_batch(v4).unwrap();
         conn.execute(
             "INSERT INTO entries (id, source_id, channel, external_id, title, first_seen_at, updated_at, sort_at,
