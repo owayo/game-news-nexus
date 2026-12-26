@@ -192,7 +192,15 @@ function Uninstall-App([string] $Name) {
         Stop-Test "アンインストール ($Name) が終了コード $code で終わりました"
     }
     # 実際に消すのは一時フォルダに写したアンインストーラー。最後にアンインストーラー自身を消して終わる
-    Wait-Until { -not (Test-Path -LiteralPath $uninstaller) -and -not (Test-Path -LiteralPath $uninstallKey) } 60 'アンインストールが終わりません'
+    Wait-Until {
+        try {
+            $exists = Test-Path -LiteralPath $uninstaller
+        } catch [System.UnauthorizedAccessException] {
+            # 削除中の実行ファイルは一時的に確認できない。消えたと確かめられるまで待つ。
+            return $false
+        }
+        -not $exists -and -not (Test-Path -LiteralPath $uninstallKey)
+    } 60 'アンインストールが終わりません'
     # 入れたフォルダは、アンインストーラーを消した後に消える
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while ((Test-Path -LiteralPath $installDir) -and [DateTime]::UtcNow -lt $deadline) {
