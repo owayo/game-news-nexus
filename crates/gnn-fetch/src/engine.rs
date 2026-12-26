@@ -1674,31 +1674,14 @@ fn feed_bytes(text: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// UTC の時刻を、feed-rs の日時の型 (jiff の UTC の日時) にする。
-fn feed_time(at: DateTime<Utc>) -> Option<jiff::ZonedDateTime> {
-    let nanosecond = i32::try_from(at.timestamp_subsec_nanos()).ok()?;
-    jiff::Timestamp::new(at.timestamp(), nanosecond)
-        .ok()
-        .map(|timestamp| timestamp.to_zoned_datetime(jiff::tz::TimeZone::UTC))
-}
-
-/// feed-rs の日時を UTC の時刻にする。
-fn from_feed_time(at: &jiff::ZonedDateTime) -> Option<DateTime<Utc>> {
-    let timestamp = at.timestamp();
-    let nanosecond = u32::try_from(timestamp.subsec_nanosecond()).ok()?;
-    DateTime::from_timestamp(timestamp.as_second(), nanosecond)
-}
-
 /// フィードの記事を読む。
 ///
 /// 日時は feed-rs の解釈ではなく [`dates::parse`] で読む (タイムゾーンのない日時をソースの `timezone` で
-/// 読み、日付だけの値を日付だけの投稿 (`TimePrecision::Date`) にするため)。feed-rs の日時の読み手には
-/// 時刻しか返せないので、読んだ元の文字列と精度を時刻から引けるように覚えておく。
+/// 読み、日付だけの値を日付だけの投稿 (`TimePrecision::Date`) にするため)。
+/// feed-rs は日時の読み手が返した値を各項目にそのまま格納する。同じ瞬間でも原文や精度が違うので、
+/// 日時を読むたびに原文と解析結果を記録し、配列の添字を秒数として渡す。
 fn parse_feed(bytes: &[u8], content: FeedContent, ctx: DateContext) -> Result<Vec<ListItem>> {
-    let times = std::sync::Arc::new(parking_lot::Mutex::new(HashMap::<
-        DateTime<Utc>,
-        (String, Published),
-    >::new()));
+    let times = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let seen = std::sync::Arc::clone(&times);
     let feed = feed_rs::parser::Builder::new()
         // feed-rs は `guid` のない記事に「リンク + 題名」のハッシュ (リンクもなければ毎回変わる UUID) を
@@ -1707,10 +1690,10 @@ fn parse_feed(bytes: &[u8], content: FeedContent, ctx: DateContext) -> Result<Ve
         .id_generator(|_, _, _| String::new())
         .timestamp_parser(move |text| {
             let published = dates::parse(text, ctx)?;
-            let at = feed_time(published.at)?;
-            seen.lock()
-                .insert(published.at, (text.to_string(), published));
-            Some(at)
+            let mut times = seen.lock();
+            let index = jiff::Timestamp::from_second(i64::try_from(times.len()).ok()?).ok()?;
+            times.push((text.to_string(), published));
+            Some(index.to_zoned_datetime(jiff::tz::TimeZone::UTC))
         })
         .build()
         .parse(bytes)
@@ -1743,24 +1726,19 @@ fn parse_feed(bytes: &[u8], content: FeedContent, ctx: DateContext) -> Result<Ve
                         .map(|thumbnail| thumbnail.image.uri.clone())
                 })
                 .next();
-            let published = entry
+            let (published_raw, published) = entry
                 .published
                 .or(entry.updated)
-                .as_ref()
-                .and_then(from_feed_time);
-            let read = published.and_then(|at| times.get(&at));
+                .and_then(|index| usize::try_from(index.timestamp().as_second()).ok())
+                .and_then(|index| times.get(index))
+                .cloned()
+                .unzip();
             ListItem {
                 id: (!entry.id.trim().is_empty()).then(|| entry.id.clone()),
                 title: entry.title.map(|title| title.content),
                 url,
-                published_raw: match read {
-                    Some((raw, _)) => Some(raw.clone()),
-                    None => published.map(|at| at.to_rfc3339()),
-                },
-                published: match read {
-                    Some((_, published)) => Some(*published),
-                    None => published.map(Published::datetime),
-                },
+                published_raw,
+                published,
                 body,
                 image,
                 note: None,
@@ -2351,6 +2329,45 @@ lists:
         );
         // 一覧の署名に使う元の値も、書かれたまま残す。
         assert_eq!(items[0].published_raw.as_deref(), Some("2026-11-06"));
+    }
+
+    #[test]
+    fn feed_dates_keep_raw_values_and_precision_per_entry() {
+        let date = "2026-11-06";
+        for time in ["2026-11-05T15:00:00Z", "2026-11-05T15:00:01Z"] {
+            for (first, second) in [(date, time), (time, date)] {
+                let feed = format!(
+                    r#"<rss version="2.0"><channel><title>t</title>
+<item><title>A</title><pubDate>{first}</pubDate></item>
+<item><title>B</title><pubDate>{second}</pubDate></item>
+</channel></rss>"#
+                );
+                let items = parse_feed(feed.as_bytes(), FeedContent::Auto, test_ctx()).unwrap();
+                assert_eq!(items.len(), 2);
+                for (item, raw) in items.iter().zip([first, second]) {
+                    assert_eq!(item.published_raw.as_deref(), Some(raw));
+                    assert_eq!(item.published, dates::parse(raw, test_ctx()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn atom_feed_dates_prefer_published_even_when_updated_is_the_same_instant() {
+        let feed = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+<title>t</title><updated>2026-11-06T00:00:00+09:00</updated>
+<entry><title>A</title><published>2026-11-06</published><updated>2026-11-05T15:00:00Z</updated></entry>
+<entry><title>B</title><updated>2026-11-05T15:00:00+00:00</updated></entry>
+</feed>"#;
+        let items = parse_feed(feed.as_bytes(), FeedContent::Auto, test_ctx()).unwrap();
+        assert_eq!(items.len(), 2);
+        for (item, raw) in items
+            .iter()
+            .zip(["2026-11-06", "2026-11-05T15:00:00+00:00"])
+        {
+            assert_eq!(item.published_raw.as_deref(), Some(raw));
+            assert_eq!(item.published, dates::parse(raw, test_ctx()));
+        }
     }
 
     #[test]
