@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use chrono::{Duration, Local, Utc};
+use chrono::{Local, Utc};
 use gnn_core::RunStatus;
 use gnn_core::catalog::{
     CATALOG_REPOSITORY, CatalogEntry, ResolvedSource, SourceOrigin, UnavailableEntry,
@@ -32,6 +32,7 @@ use gpui_kit::{
 };
 
 use crate::format;
+use crate::services::next_fetch;
 use crate::state::AppState;
 use crate::ui::Layout;
 use crate::ui::components::icon_buttons;
@@ -843,10 +844,9 @@ impl SourcesPage {
         } else if app.is_running(id) {
             StatItem::new("次回取得", "取得中")
         } else {
-            let interval = Duration::minutes(app.settings().interval_for(&source.config).into());
-            match state.and_then(|state| state.last_attempt_at) {
-                Some(last) => StatItem::new("次回取得", format::until(last + interval, now))
-                    .note(format::interval(interval.num_minutes())),
+            match next_fetch(app.settings().interval_for(&source.config), state) {
+                Some(next) => StatItem::new("次回取得", format::until(next.at, now))
+                    .note(format::interval(next.interval.num_minutes())),
                 None => StatItem::new("次回取得", "まもなく"),
             }
         };

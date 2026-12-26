@@ -13,7 +13,7 @@ use gnn_core::source::Channel;
 use gnn_core::{AppSettings, FetchRun, RunStatus, SourceConfig, SourceState, Subscriptions};
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 
-use crate::services::{AddedEntry, CatalogStatus, ServiceEvent, Services};
+use crate::services::{AddedEntry, CatalogStatus, ServiceEvent, Services, next_fetch};
 
 /// 画面。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -328,15 +328,11 @@ impl AppState {
     pub fn next_due(&self) -> Option<DateTime<Utc>> {
         self.enabled_sources()
             .map(|source| {
-                let interval = Duration::minutes(self.settings.interval_for(source).into());
-                match self
-                    .states
-                    .get(&source.id)
-                    .and_then(|state| state.last_attempt_at)
-                {
-                    Some(last) => last + interval,
-                    None => Utc::now(),
-                }
+                next_fetch(
+                    self.settings.interval_for(source),
+                    self.state_of(&source.id),
+                )
+                .map_or_else(Utc::now, |next| next.at)
             })
             .min()
     }

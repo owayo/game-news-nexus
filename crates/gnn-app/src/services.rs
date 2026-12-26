@@ -34,7 +34,7 @@ use gnn_core::source::Channel;
 use gnn_core::store::NewEntry;
 use gnn_core::{
     AnalysisInput, AnalysisResult, AppPaths, AppSettings, ConfigStore, EntryDraft, FetchRun,
-    ImageHolder, ImageIdentity, RunStatus, SourceConfig, Store, Subscriptions,
+    ImageHolder, ImageIdentity, RunStatus, SourceConfig, SourceState, Store, Subscriptions,
 };
 use gnn_fetch::image_cache::{ImageFetchError, Refreshed};
 use gnn_fetch::{
@@ -1249,16 +1249,11 @@ impl Services {
                             if startup && settings.fetch_on_startup {
                                 return true;
                             }
-                            let interval =
-                                Duration::minutes(settings.interval_for(&source.config).into());
-                            let state = states.get(source.id());
-                            // 失敗が続くソースは間隔を延ばす (最大 8 倍)。
-                            let backoff =
-                                state.map_or(1, |state| 1i32 << state.consecutive_failures.min(3));
-                            match state.and_then(|state| state.last_attempt_at) {
-                                None => true,
-                                Some(last) => now - last >= interval * backoff,
-                            }
+                            next_fetch(
+                                settings.interval_for(&source.config),
+                                states.get(source.id()),
+                            )
+                            .is_none_or(|next| now >= next.at)
                         })
                         .collect();
                     startup = false;
@@ -2156,10 +2151,8 @@ impl Services {
         if state.consecutive_failures == 0 {
             return None;
         }
-        let interval = Duration::minutes(self.settings().interval_for(&source.config).into());
-        let backoff = interval * (1i32 << state.consecutive_failures.min(3));
-        let next = state.last_attempt_at? + backoff;
-        (next - Utc::now()).to_std().ok()
+        let next = next_fetch(self.settings().interval_for(&source.config), Some(&state))?;
+        (next.at - Utc::now()).to_std().ok()
     }
 
     /// 画像の参照を持つ記事 (鍵ごと)。
@@ -2803,6 +2796,26 @@ pub async fn download_image(
     gnn_fetch::image_cache::fetch_image(client, images, url, key, MAX_IMAGE_BYTES).await
 }
 
+pub struct NextFetch {
+    pub at: DateTime<Utc>,
+    pub interval: Duration,
+}
+
+/// 次の定期取得の時刻と間隔。失敗のたびに間隔を倍にし、最大 8 倍まで延ばす。
+/// まだ取得していないときは待たずに取得する (`None`)。
+pub fn next_fetch(interval_minutes: u32, state: Option<&SourceState>) -> Option<NextFetch> {
+    let state = state?;
+    let last = state.last_attempt_at?;
+    let interval =
+        Duration::minutes(interval_minutes.into()) * (1i32 << state.consecutive_failures.min(3));
+    Some(NextFetch {
+        at: last
+            .checked_add_signed(interval)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC),
+        interval,
+    })
+}
+
 /// 状態ごとの最終取得日時などを表示用にまとめる。
 pub fn describe_last_attempt(at: Option<DateTime<Utc>>) -> String {
     match at {
@@ -2814,6 +2827,45 @@ pub fn describe_last_attempt(at: Option<DateTime<Utc>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_fetch_backs_off_until_success() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(next_fetch(60, None).is_none());
+
+        let mut at = DateTime::UNIX_EPOCH + Duration::hours(9);
+        for (status, hours) in [
+            (RunStatus::Ok, 1),
+            (RunStatus::Failed, 2),
+            (RunStatus::Failed, 4),
+            (RunStatus::Failed, 8),
+            (RunStatus::Failed, 8),
+            (RunStatus::Ok, 1),
+        ] {
+            store
+                .record_run(&FetchRun {
+                    source_id: "game".into(),
+                    started_at: at,
+                    finished_at: at,
+                    status,
+                    listed: 0,
+                    added: 0,
+                    updated: 0,
+                    message: None,
+                })
+                .unwrap();
+            let states = store.source_states().unwrap();
+            let next = next_fetch(60, states.get("game")).unwrap();
+            assert_eq!(next.interval, Duration::hours(hours));
+            assert_eq!(next.at, at + Duration::hours(hours));
+            // 10 時に初めて失敗した場合、11 時 15 分に「まもなく」とは表示しない。
+            if hours == 2 {
+                let now = at + Duration::minutes(75);
+                assert_eq!(crate::format::until(next.at, now), "45 分後");
+            }
+            at = next.at;
+        }
+    }
 
     #[test]
     fn localizes_legacy_images_into_the_cache() {
