@@ -891,17 +891,21 @@ impl Engine {
                 item.url.as_deref().unwrap_or(&external_id)
             );
         };
-        let body_base = detail.base.as_ref().unwrap_or(base);
+        let detail_base = detail.base.as_ref().unwrap_or(base);
         let image = detail
             .image
             .as_deref()
-            .and_then(|image| resolve(&decode_entities(image), body_base))
+            .and_then(|image| resolve(&decode_entities(image), detail_base))
             .or(item.image);
         let note = detail
             .note
             .or(item.note)
             .map(|note| collapse_whitespace(&note));
-        let raw = detail.body.or(item.body);
+        // 詳細で題名や画像だけを補ったときは、本文の相対 URL は一覧を基準にする。
+        let (raw, body_base) = match detail.body {
+            Some(raw) => (Some(raw), detail_base),
+            None => (item.body, base),
+        };
         // 一覧にしか本文がない記事を一覧外から取り直したときなど、詳細の取得に
         // 成功しても本文を確認できたとは限らない。明示された空文字は更新する。
         let body_html = if raw.is_none() && fetched && known.is_some() {
@@ -1987,6 +1991,62 @@ detail:
             "{:?}",
             output.warnings
         );
+    }
+
+    #[tokio::test]
+    async fn relative_links_use_the_response_that_provided_the_body() {
+        let list = r#"{"items":[{"id":"1","url":"/api/article","title":"一覧","body":"<a href='read'>一覧</a><img src='a.png'>"}]}"#;
+        let detail = r#"{"title":"詳細","image":"cover.png","body":"<a href='read'>詳細</a><img src='a.png'>"}"#;
+        let (base, _) = serve(vec![
+            ("/list/news", "application/json", list.into()),
+            ("/api/article", "application/json", detail.into()),
+        ])
+        .await;
+        let yaml = r#"
+lists:
+  - kind: json
+    request: { url: '{base}/list/news' }
+    items: /items
+    fields: { id: /id, url: /url, title: /title, body: /body }
+detail:
+  kind: json
+  fields:
+    title: /title
+"#;
+        let fetcher = engine();
+        for (fields, body, expected, image) in [
+            ("", "一覧", "list", None),
+            ("    image: /image\n", "一覧", "list", Some("api/cover.png")),
+            ("    body: /body\n", "詳細", "api", None),
+            (
+                "body: { base_url: '{base}/static/' }\n",
+                "一覧",
+                "static",
+                None,
+            ),
+            (
+                "    body: /body\nbody: { base_url: '{base}/static/' }\n",
+                "詳細",
+                "static",
+                None,
+            ),
+        ] {
+            let config = source(&format!("{yaml}{fields}"), &base);
+            let output = fetcher.run(input(&config, &HashMap::new())).await;
+            let draft = &output.drafts[0];
+            assert_eq!(draft.title, "詳細");
+            assert_eq!(draft.image_url, image.map(|path| format!("{base}/{path}")));
+            let html = draft.body_html.as_deref().unwrap();
+            assert!(html.contains(body), "{html}");
+            assert!(
+                html.contains(&format!(r#"href="{base}/{expected}/read""#)),
+                "{html}"
+            );
+            assert!(
+                html.contains(&format!(r#"src="{base}/{expected}/a.png""#)),
+                "{html}"
+            );
+        }
     }
 
     #[tokio::test]
