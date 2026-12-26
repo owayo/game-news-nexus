@@ -265,6 +265,150 @@ fn ambiguous_reports_are_not_linked() {
     assert_eq!(resolved[1].resolved_by, None);
 }
 
+fn notice_and_change() -> (Schedule, Schedule) {
+    let notice = read(
+        "メンテナンスのお知らせ",
+        "■メンテナンス日時\n11月10日(火) 14:00～17:00",
+    );
+    let change = read(
+        "メンテナンス日程変更のお知らせ",
+        "【変更前】11月10日(火) 14:00～17:00\n【変更後】11月12日(木) 14:00～17:00",
+    );
+    (notice, change)
+}
+
+fn completion_on(day: u32) -> Schedule {
+    read_with(
+        &format!("11/{day} メンテナンス完了のお知らせ"),
+        "メンテナンスが完了いたしました。",
+        context(&format!("2026-11-{day} 17:00")),
+    )
+}
+
+#[test]
+fn completion_after_rescheduling_reaches_the_original_notice_and_agenda() {
+    let (notice, change) = notice_and_change();
+    let completed = read_with(
+        "メンテナンス完了のお知らせ",
+        "11月12日(木)14:00より行っておりましたメンテナンスが16:30に完了いたしました。",
+        context("2026-11-12 16:30"),
+    );
+    let a = article(1, "2026-11-05 17:00", &notice);
+    let b = article(2, "2026-11-06 17:00", &change);
+    let c = article(3, "2026-11-12 16:30", &completed);
+    for (articles, primary) in [(vec![a, b, c], 1), (vec![c, b, a], 1), (vec![b, c], 2)] {
+        let resolved = reconcile(&articles);
+        let plan = resolved
+            .iter()
+            .find(|item| item.entry_id == primary)
+            .unwrap();
+        assert_eq!(plan.disposition, Disposition::Completed);
+        assert_eq!(plan.resolved_by, Some(3));
+        assert_eq!(instant(&plan.planned.start), Some(jst("2026-11-12 14:00")));
+        assert_eq!(instant(&plan.actual.end), Some(jst("2026-11-12 16:30")));
+        let agenda = agenda_for(&articles, resolved);
+        let now = jst("2026-11-12 16:45");
+        let days = Days::at(now, &TOKYO);
+        let entries = agenda.day_entries(Day::Today, now, &days, &TOKYO);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].entry_id, entries[0].group),
+            (primary, DayGroup::Finished)
+        );
+        assert!(
+            agenda
+                .marks(now, &days, &TOKYO)
+                .values()
+                .all(|mark| mark.level != MarkLevel::Now)
+        );
+    }
+}
+
+#[test]
+fn successive_reschedules_move_the_notice_without_matching_the_old_date() {
+    let (notice, change) = notice_and_change();
+    let again = read(
+        "メンテナンス日程変更のお知らせ",
+        "【変更前】11月12日(木) 14:00～17:00\n【変更後】11月13日(金) 14:00～17:00",
+    );
+    let old = completion_on(10);
+    let completed = completion_on(13);
+    let resolved = reconcile(&[
+        article(1, "2026-11-05 17:00", &notice),
+        article(5, "2026-11-13 17:00", &completed),
+        article(4, "2026-11-10 17:00", &old),
+        article(3, "2026-11-07 17:00", &again),
+        article(2, "2026-11-06 17:00", &change),
+    ]);
+    assert_eq!(resolved[0].disposition, Disposition::Completed);
+    assert_eq!(
+        instant(&resolved[0].planned.start),
+        Some(jst("2026-11-13 14:00"))
+    );
+    assert_eq!(
+        resolved[0]
+            .reports
+            .iter()
+            .map(|report| report.entry_id)
+            .collect::<Vec<_>>(),
+        [2, 3, 5]
+    );
+}
+
+#[test]
+fn a_date_only_completion_stays_ambiguous_after_rescheduling() {
+    let (notice, change) = notice_and_change();
+    let other = read(
+        "メンテナンスのお知らせ",
+        "■メンテナンス日時\n11月12日(木) 10:00～12:00",
+    );
+    let completed = completion_on(12);
+    let resolved = reconcile(&[
+        article(1, "2026-11-05 17:00", &notice),
+        article(2, "2026-11-06 17:00", &change),
+        article(3, "2026-11-07 17:00", &other),
+        article(4, "2026-11-12 17:00", &completed),
+    ]);
+    assert_eq!(resolved[0].resolved_by, Some(2));
+    assert_eq!(resolved[1].resolved_by, None);
+    assert_eq!(resolved[2].resolved_by, None);
+}
+
+#[test]
+fn completion_matches_the_new_start_after_two_reschedules() {
+    let (notice, change) = notice_and_change();
+    let again = read(
+        "メンテナンス日程変更のお知らせ",
+        "【変更前】11月12日(木) 14:00～17:00\n【変更後】11月13日(金) 01:00～04:00",
+    );
+    let completed = read_with(
+        "メンテナンス完了のお知らせ",
+        "11月13日(金)01:00より行っておりましたメンテナンスが03:30に完了いたしました。",
+        context("2026-11-13 03:30"),
+    );
+    let articles = [
+        article(1, "2026-11-05 17:00", &notice),
+        article(2, "2026-11-06 17:00", &change),
+        article(3, "2026-11-07 17:00", &again),
+        article(4, "2026-11-13 03:30", &completed),
+    ];
+    let resolved = reconcile(&articles);
+    for plan in &resolved[..3] {
+        assert_eq!(instant(&plan.planned.start), Some(jst("2026-11-13 01:00")));
+        assert_eq!(plan.disposition, Disposition::Completed);
+        assert_eq!(plan.resolved_by, Some(4));
+    }
+    let agenda = agenda_for(&articles, resolved);
+    let now = jst("2026-11-13 03:45");
+    let days = Days::at(now, &TOKYO);
+    let entries = agenda.day_entries(Day::Today, now, &days, &TOKYO);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].entry_id, entries[0].group),
+        (1, DayGroup::Finished)
+    );
+}
+
 #[test]
 fn report_article_with_the_next_maintenance_keeps_it_in_the_agenda() {
     // 完了の報告の記事に次回のメンテナンスの予定も書かれている。予告 (11/12) は完了の報告を取り込むが、

@@ -29,16 +29,19 @@ use gnn_core::schedule::{
 
 use crate::{Resolved, SourceArticle};
 
+#[derive(Clone, Copy)]
 struct Item<'a> {
     entry_id: i64,
     index: usize,
     maintenance: &'a Maintenance,
+    /// 後の報告と照合する予定。元の記述と対象は `maintenance` に残す。
+    planned: &'a Window,
     order: (DateTime<Utc>, DateTime<Utc>, i64),
 }
 
 /// 同じソースの記事の読み取り結果を突き合わせる。返す件数は入力のメンテナンスの件数と同じ。
 pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
-    let items: Vec<Item<'_>> = articles
+    let mut items: Vec<Item<'_>> = articles
         .iter()
         .flat_map(|article| {
             let order = (
@@ -57,39 +60,29 @@ pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
                     entry_id: article.entry_id,
                     index,
                     maintenance,
+                    planned: &maintenance.planned,
                     order,
                 })
         })
         .collect();
 
-    // 時差で日付がずれても同じ開始を引けるようにする。日付だけの報告には現地の日付も使う。
-    let mut by_instant: HashMap<DateTime<Utc>, Vec<usize>> = HashMap::new();
-    let mut by_start: HashMap<NaiveDate, Vec<usize>> = HashMap::new();
-    let mut by_end: HashMap<NaiveDate, Vec<usize>> = HashMap::new();
-    for (index, item) in items.iter().enumerate() {
-        if let Some(start) = plan_start(item.maintenance) {
-            if let When::Instant { at, .. } = start.when {
-                by_instant.entry(at).or_default().push(index);
-            }
-            by_start.entry(local_date(start)).or_default().push(index);
-        }
-        if let Some(end) = plan_end(item.maintenance) {
-            by_end.entry(local_date(end)).or_default().push(index);
-        }
-    }
-
-    // 報告ごとに、当てる予告を探す。
+    // 後の報告を変更後の予定に当てるため、古い記事から順に索引に入れる。返す順は入力のまま。
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&index| items[index].order);
+    let mut lookup: HashMap<Key, BTreeSet<usize>> = HashMap::new();
     let mut applied: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
-    for (report_index, report) in items.iter().enumerate() {
+    for report_index in order {
+        let report = items[report_index];
+        for key in report.keys() {
+            lookup.entry(key).or_default().insert(report_index);
+        }
         if !is_report(report.maintenance) {
             continue;
         }
-        let mut candidates: Vec<usize> = Vec::new();
-        let push = |indices: Option<&Vec<usize>>, candidates: &mut Vec<usize>| {
-            for &index in indices.into_iter().flatten() {
-                if !candidates.contains(&index) {
-                    candidates.push(index);
-                }
+        let mut candidates = BTreeSet::<usize>::new();
+        let mut add = |key| {
+            if let Some(indices) = lookup.get(&key) {
+                candidates.extend(indices);
             }
         };
         let starts = report_starts(report.maintenance);
@@ -98,22 +91,19 @@ pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
                 value(&report.maintenance.actual.end).or(value(&report.maintenance.planned.end))
             {
                 let date = local_date(end);
-                push(by_start.get(&date), &mut candidates);
-                push(by_end.get(&date), &mut candidates);
+                add(Key::StartDate(date));
+                add(Key::EndDate(date));
             }
         } else {
-            for start in starts {
-                if let When::Instant { at, .. } = start.when {
-                    push(by_instant.get(&at), &mut candidates);
-                }
-                push(by_start.get(&local_date(start)), &mut candidates);
+            for key in starts.into_iter().flat_map(start_keys) {
+                add(key);
             }
         }
         candidates.retain(|&index| {
             let plan = &items[index];
             plan.entry_id != report.entry_id
                 && plan.order < report.order
-                && matches(plan.maintenance, report.maintenance).is_some()
+                && matches(plan, report.maintenance).is_some()
         });
         // 名前のない報告は、どの対象の件にも当てる (開始が同じなら、同じメンテナンスを対象ごとに
         // 分けた件なので、まとめて結果を写す)。候補の開始がばらけて同じメンテナンスと決められない
@@ -132,8 +122,27 @@ pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
         if candidates.is_empty() || !unique_identity(&candidates, &items) {
             continue;
         }
+        let other = report.maintenance;
+        let rescheduled = !other.planned.is_unspecified()
+            && other
+                .changes
+                .iter()
+                .any(|change| matches!(change, Change::Rescheduled { .. }));
         for index in candidates {
             applied[index].push(report_index);
+            if rescheduled {
+                // 変更前の日付や瞬間の候補から外し、次の報告は新しい予定で探す。
+                let plan = &mut items[index];
+                for key in plan.keys() {
+                    if let Some(indices) = lookup.get_mut(&key) {
+                        indices.remove(&index);
+                    }
+                }
+                plan.planned = &other.planned;
+                for key in plan.keys() {
+                    lookup.entry(key).or_default().insert(index);
+                }
+            }
         }
     }
 
@@ -141,11 +150,10 @@ pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let mut reports: Vec<&Item<'_>> = applied[index]
+            let reports: Vec<&Item<'_>> = applied[index]
                 .iter()
                 .map(|&report| &items[report])
                 .collect();
-            reports.sort_by_key(|report| report.order);
             fold(item, &reports)
         })
         .collect()
@@ -167,13 +175,38 @@ enum Match {
     Date,
 }
 
-/// 予告の開始 (予定、なければ実際)。
-fn plan_start(maintenance: &Maintenance) -> Option<&TimeValue> {
-    value(&maintenance.planned.start).or(value(&maintenance.actual.start))
+/// 時差で日付がずれても同じ開始を引けるようにする。日付だけの報告には現地の日付も使う。
+#[derive(PartialEq, Eq, Hash)]
+enum Key {
+    Instant(DateTime<Utc>),
+    StartDate(NaiveDate),
+    EndDate(NaiveDate),
 }
 
-fn plan_end(maintenance: &Maintenance) -> Option<&TimeValue> {
-    value(&maintenance.planned.end).or(value(&maintenance.actual.end))
+fn start_keys(start: &TimeValue) -> impl Iterator<Item = Key> {
+    let instant = match start.when {
+        When::Instant { at, .. } => Some(Key::Instant(at)),
+        When::Date { .. } => None,
+    };
+    std::iter::once(Key::StartDate(local_date(start))).chain(instant)
+}
+
+impl Item<'_> {
+    /// 予告の開始 (変更後の予定、なければ実際)。
+    fn plan_start(&self) -> Option<&TimeValue> {
+        value(&self.planned.start).or(value(&self.maintenance.actual.start))
+    }
+
+    fn plan_end(&self) -> Option<&TimeValue> {
+        value(&self.planned.end).or(value(&self.maintenance.actual.end))
+    }
+
+    fn keys(&self) -> impl Iterator<Item = Key> {
+        self.plan_start()
+            .into_iter()
+            .flat_map(start_keys)
+            .chain(self.plan_end().map(|end| Key::EndDate(local_date(end))))
+    }
 }
 
 /// 報告の開始 (実際・予定・日程変更の前)。
@@ -193,11 +226,11 @@ fn report_starts(report: &Maintenance) -> Vec<&TimeValue> {
 }
 
 /// 予告 `plan` に報告 `report` が当たるか。
-fn matches(plan: &Maintenance, report: &Maintenance) -> Option<Match> {
-    if !covers(&report.scope, &plan.scope) {
+fn matches(plan: &Item<'_>, report: &Maintenance) -> Option<Match> {
+    if !covers(&report.scope, &plan.maintenance.scope) {
         return None;
     }
-    let plan_start = plan_start(plan)?;
+    let plan_start = plan.plan_start()?;
     let starts = report_starts(report);
     if !starts.is_empty() {
         let mut best = None;
@@ -214,7 +247,9 @@ fn matches(plan: &Maintenance, report: &Maintenance) -> Option<Match> {
     let report_end = value(&report.actual.end).or(value(&report.planned.end))?;
     let end_date = local_date(report_end);
     let same_day = local_date(plan_start) == end_date
-        || plan_end(plan).is_some_and(|end| local_date(end) == end_date);
+        || plan
+            .plan_end()
+            .is_some_and(|end| local_date(end) == end_date);
     same_day.then_some(Match::Date)
 }
 
@@ -260,12 +295,12 @@ fn same_time(a: &TimeValue, b: &TimeValue) -> Option<Match> {
 /// 同じメンテナンスを日付だけで書いた記事と時刻まで書いた記事なので、時刻のある開始が 1 つまでなら
 /// 1 つと数える。対象は比べない (候補は報告の対象に合うものだけで、対象ごとに分けた件は同じ
 /// メンテナンスの別の対象)。
-fn unique_identity(candidates: &[usize], items: &[Item<'_>]) -> bool {
+fn unique_identity(candidates: &BTreeSet<usize>, items: &[Item<'_>]) -> bool {
     let mut has_date_only = false;
     let mut dates: BTreeSet<NaiveDate> = BTreeSet::new();
     let mut instants: BTreeSet<DateTime<Utc>> = BTreeSet::new();
     for &index in candidates {
-        let Some(start) = plan_start(items[index].maintenance) else {
+        let Some(start) = items[index].plan_start() else {
             continue;
         };
         dates.insert(local_date(start));
