@@ -895,6 +895,32 @@ fn case33_reversed_times_are_not_rolled_over() {
 }
 
 #[test]
+fn range_compares_instants_across_zones() {
+    for end in ["16:00 (JST)", "07:00 (UTC)", "2026/11/06 07:00 (UTC)"] {
+        let schedule = read(
+            "メンテナンスのお知らせ",
+            &format!("■メンテナンス日時\n2026/11/06 14:00 (JST)～{end}"),
+        );
+        let window = &only(&schedule).planned;
+        assert_eq!(
+            instant(&window.start),
+            Some(jst("2026-11-06 14:00")),
+            "{end}"
+        );
+        assert_eq!(instant(&window.end), Some(jst("2026-11-06 16:00")), "{end}");
+        assert!(!has_note(&schedule, "reversed_range"), "{end}");
+    }
+    for end in ["16:00 (JST)", "2026/11/06 16:00 (JST)"] {
+        let schedule = read(
+            "メンテナンスのお知らせ",
+            &format!("■メンテナンス日時\n2026/11/06 14:00 (UTC)～{end}"),
+        );
+        assert_eq!(only(&schedule).planned.end, Slot::Unspecified, "{end}");
+        assert!(has_note(&schedule, "reversed_range"), "{end}");
+    }
+}
+
+#[test]
 fn case34_midnight_is_a_time() {
     let schedule = read(
         "メンテナンスのお知らせ",
