@@ -512,9 +512,20 @@ impl ConfigStore {
         update: impl FnOnce(&mut Subscriptions),
     ) -> Result<Subscriptions> {
         let _lock = self.lock_subscriptions()?;
-        let mut subscriptions: Subscriptions =
-            load_toml(&self.paths.subscriptions_file())?.context("購読が初期化されていません")?;
-        let before = subscriptions.clone();
+        let before = self.subscriptions_locked()?;
+        self.update_subscriptions_locked(before, update)
+    }
+
+    fn subscriptions_locked(&self) -> Result<Subscriptions> {
+        load_toml(&self.paths.subscriptions_file())?.context("購読が初期化されていません")
+    }
+
+    fn update_subscriptions_locked(
+        &self,
+        before: Subscriptions,
+        update: impl FnOnce(&mut Subscriptions),
+    ) -> Result<Subscriptions> {
+        let mut subscriptions = before.clone();
         update(&mut subscriptions);
         if subscriptions != before {
             self.write_subscriptions(&subscriptions)?;
@@ -692,6 +703,11 @@ impl ConfigStore {
 
     /// 手元の取得定義を書く。`text` は YAML の全文 (コメントを含めて利用者が書いたもの)。
     pub fn save_local_source(&self, id: &str, text: &str) -> Result<PathBuf> {
+        let _lock = self.lock_subscriptions()?;
+        self.save_local_source_locked(id, text)
+    }
+
+    fn save_local_source_locked(&self, id: &str, text: &str) -> Result<PathBuf> {
         let source = SourceConfig::from_yaml(text).map_err(|err| anyhow::anyhow!("{err}"))?;
         if source.id != id {
             bail!("ID を `{id}` から変えることはできません");
@@ -703,12 +719,62 @@ impl ConfigStore {
 
     /// 手元の取得定義を消す。なければ何もしない。
     pub fn delete_local_source(&self, id: &str) -> Result<()> {
+        let _lock = self.lock_subscriptions()?;
+        self.delete_local_source_locked(id)
+    }
+
+    fn delete_local_source_locked(&self, id: &str) -> Result<()> {
         match fs::remove_file(self.paths.local_source_file(id)) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                 Err(err).context("手元の定義を消せません")
             }
             _ => Ok(()),
         }
+    }
+
+    /// 手元の定義の保存 (`Some`)・削除 (`None`) と購読の変更を同じロックで行う。
+    /// 定義の読み直しや購読の保存に失敗したら、ロックを外す前に元のファイルに戻す。
+    pub fn update_local_source(
+        &self,
+        id: &str,
+        text: Option<&str>,
+        update: impl FnOnce(&mut Subscriptions),
+    ) -> Result<(Vec<LocalSourceFile>, Subscriptions)> {
+        let _lock = self.lock_subscriptions()?;
+        let subscriptions = self.subscriptions_locked()?;
+        let path = self.paths.local_source_file(id);
+        let original = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(err).with_context(|| format!("{} を読めません", path.display()));
+            }
+        };
+        match text {
+            Some(text) => {
+                self.save_local_source_locked(id, text)?;
+            }
+            None => self.delete_local_source_locked(id)?,
+        }
+        let commit = || {
+            let files = self.load_local_sources()?;
+            let saved = files.iter().find(|file| file.id == id);
+            if saved.map(|file| file.text.as_str()) != text {
+                bail!("手元の定義の変更を確認できません");
+            }
+            let subscriptions = self.update_subscriptions_locked(subscriptions, update)?;
+            Ok((files, subscriptions))
+        };
+        commit().map_err(|error| {
+            let restored = match original {
+                Some(bytes) => write_atomic(&path, &bytes),
+                None => self.delete_local_source_locked(id),
+            };
+            match restored {
+                Ok(()) => error,
+                Err(err) => error.context(format!("{} を元に戻せません: {err:#}", path.display())),
+            }
+        })
     }
 
     pub fn load_catalog_cache(&self) -> Result<Option<CatalogCache>> {
@@ -1754,6 +1820,50 @@ mod tests {
         let (_dir, store) = store();
         fs::write(store.paths().settings_file(), "unknown_option = true\n").unwrap();
         assert!(store.load_settings().is_err());
+    }
+
+    #[test]
+    fn local_yaml_is_restored_if_saving_subscriptions_fails() {
+        let (_dir, store) = store();
+        let path = store.paths().subscriptions_file();
+        let yaml = store.paths().local_source_file("mine");
+        let text = source_file_text(&crate::templates::blank(
+            crate::ListKind::Json,
+            "mine".into(),
+        ))
+        .unwrap();
+        for (existing, deleting) in [(false, false), (true, false), (true, true)] {
+            let mut before = Subscriptions::default();
+            before.set_enabled("mine", deleting);
+            store.save_subscriptions(&before).unwrap();
+            if existing {
+                fs::write(&yaml, b"# original\r\n").unwrap();
+            }
+            // 購読の一時ファイルを作った直後に保存先をディレクトリにして置き換えを失敗させる。
+            let target = path.clone();
+            let block = move || {
+                fs::rename(&target, target.with_extension("backup")).unwrap();
+                fs::create_dir(&target).unwrap();
+            };
+            if deleting {
+                on_temp_created(block);
+            } else {
+                // 保存では先に YAML の一時ファイルを作る。
+                on_temp_created(move || on_temp_created(block));
+            }
+            let change =
+                store.update_local_source("mine", (!deleting).then_some(text.as_str()), |s| {
+                    s.set_enabled("mine", !deleting);
+                });
+            assert!(change.is_err());
+            fs::remove_dir(&path).unwrap();
+            fs::rename(path.with_extension("backup"), &path).unwrap();
+            assert_eq!(store.load_subscriptions().unwrap(), Some(before));
+            assert_eq!(yaml.exists(), existing);
+            if existing {
+                assert_eq!(fs::read(&yaml).unwrap(), b"# original\r\n");
+            }
+        }
     }
 
     #[test]
