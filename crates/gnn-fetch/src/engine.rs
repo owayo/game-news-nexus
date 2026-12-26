@@ -216,6 +216,7 @@ struct Page {
 #[derive(Debug, Default)]
 struct DetailValues {
     title: Option<String>,
+    url: Option<String>,
     published: Option<Published>,
     body: Option<String>,
     image: Option<String>,
@@ -892,6 +893,11 @@ impl Engine {
             );
         };
         let detail_base = detail.base.as_ref().unwrap_or(base);
+        let url = detail
+            .url
+            .as_deref()
+            .and_then(|url| resolve(url, detail_base))
+            .or(item.url);
         let image = detail
             .image
             .as_deref()
@@ -918,7 +924,7 @@ impl Engine {
             Some(EntryDraft {
                 external_id,
                 title,
-                url: item.url,
+                url,
                 published,
                 body_html,
                 image_url: image,
@@ -968,6 +974,7 @@ impl Engine {
                 };
                 DetailValues {
                     title: pick(&fields.title),
+                    url: pick(&fields.url),
                     published: pick(&fields.published).and_then(|raw| dates::parse(&raw, ctx)),
                     body: Some(match &fields.body {
                         // 本文のセレクタを書いたのに合わないときは、この記事の誤りにする。空文字にすると
@@ -1250,6 +1257,7 @@ fn detail_from_json(
     }
     Ok(DetailValues {
         title: item.title,
+        url: item.url,
         published: item.published,
         body: item.body,
         image: item.image,
@@ -1994,6 +2002,75 @@ detail:
     }
 
     #[tokio::test]
+    async fn article_url_prefers_valid_detail_fields_and_keeps_the_list_fallback() {
+        let list = r#"{"items":[{"id":"1","title":"記事","url":"/listed"}]}"#;
+        let (base, _) = serve(vec![
+            ("/list", "application/json", list.into()),
+            ("/json/1", "application/json", r#"{"url":"https://example.com/view/1","relative":"view/1","invalid":"file:///test","title":"詳細"}"#.into()),
+            ("/html/1", "text/html", r#"<a href="view/1">記事</a>"#.into()),
+        ]).await;
+        let fetcher = engine();
+        for (list_url, kind, fields, expected) in [
+            (
+                "",
+                "json",
+                "url: /url",
+                "https://example.com/view/1".to_string(),
+            ),
+            (
+                ", url: /url",
+                "json",
+                "url: /relative",
+                format!("{base}/json/view/1"),
+            ),
+            (
+                ", url: /url",
+                "json",
+                "title: /title",
+                format!("{base}/listed"),
+            ),
+            (
+                ", url: /url",
+                "json",
+                "url: /invalid",
+                format!("{base}/listed"),
+            ),
+            (
+                ", url: /url",
+                "json",
+                "url: /missing",
+                format!("{base}/listed"),
+            ),
+            (
+                ", url: /url",
+                "html",
+                "url: a",
+                format!("{base}/html/view/1"),
+            ),
+        ] {
+            let yaml = format!(
+                r#"
+lists:
+  - kind: json
+    request: {{ url: '{base}/list' }}
+    items: /items
+    fields: {{ id: /id, title: /title{list_url} }}
+detail:
+  kind: {kind}
+  request: {{ url: '{base}/{kind}/1' }}
+  fields: {{ {fields} }}
+"#
+            );
+            let config = source(&yaml, &base);
+            let output = fetcher.run(input(&config, &HashMap::new())).await;
+            assert_eq!(output.status, RunStatus::Ok, "{:?}", output.message);
+            let draft = &output.drafts[0];
+            assert_eq!(draft.external_id, "1");
+            assert_eq!(draft.url.as_deref(), Some(expected.as_str()), "{fields}");
+        }
+    }
+
+    #[tokio::test]
     async fn relative_links_use_the_response_that_provided_the_body() {
         let list = r#"{"items":[{"id":"1","url":"/api/article","title":"一覧","body":"<a href='read'>一覧</a><img src='a.png'>"}]}"#;
         let detail = r#"{"title":"詳細","image":"cover.png","body":"<a href='read'>詳細</a><img src='a.png'>"}"#;
@@ -2702,7 +2779,7 @@ lists:
     #[tokio::test]
     async fn reads_embedded_json_details() {
         let list = serde_json::json!({"items": [{"id": "7", "title": "告知"}]}).to_string();
-        let detail = r#"<html><script id="data" type="application/json">{"article":{"body":"<p>本文</p>","date":"2026-11-05 12:00"}}</script></html>"#;
+        let detail = r#"<html><script id="data" type="application/json">{"article":{"body":"<p>本文</p>","url":"view/7","date":"2026-11-05 12:00"}}</script></html>"#;
         let (base, _) = serve(vec![
             ("/list", "application/json", list),
             ("/news/7", "text/html", detail.into()),
@@ -2723,6 +2800,7 @@ detail:
   selector: '#data'
   item: /article
   fields:
+    url: /url
     body: /body
     published: /date
 "#,
@@ -2731,6 +2809,7 @@ detail:
         let output = engine().run(input(&config, &HashMap::new())).await;
         assert_eq!(output.status, RunStatus::Ok, "{:?}", output.message);
         assert_eq!(output.drafts[0].body_html.as_deref(), Some("<p>本文</p>"));
+        assert_eq!(output.drafts[0].url, Some(format!("{base}/news/view/7")));
         assert!(output.drafts[0].published.is_some());
     }
 
