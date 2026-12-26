@@ -101,6 +101,33 @@ enum TestState {
     Done(Box<RunOutput>),
 }
 
+enum UnsavedAction {
+    Save,
+    Discard,
+}
+
+impl UnsavedAction {
+    /// 保存できたか、変更を破棄したら次の操作に進む。
+    fn apply<E, S>(
+        self,
+        selected: &mut Option<Selection>,
+        editor: &mut Option<E>,
+        subscription: &mut Option<S>,
+        save: impl FnOnce(&mut E) -> bool,
+    ) -> bool {
+        match self {
+            Self::Save => editor.as_mut().is_none_or(save),
+            Self::Discard => {
+                // 一覧へ戻るだけのときも、幅を広げると詳細が再び表示される。
+                *subscription = None;
+                *editor = None;
+                *selected = None;
+                true
+            }
+        }
+    }
+}
+
 /// 移る前に確かめる操作 (保存していない変更があるとき)。
 type Next = Box<dyn FnOnce(&mut SourcesPage, &mut Window, &mut Context<SourcesPage>)>;
 
@@ -179,20 +206,20 @@ impl SourcesPage {
             let run = {
                 let page = page.clone();
                 let next = next.clone();
-                move |save: bool, window: &mut Window, cx: &mut App| {
+                move |action: UnsavedAction, window: &mut Window, cx: &mut App| {
                     window.close_dialog(cx);
                     let Some(next) = next.borrow_mut().take() else {
                         return;
                     };
                     let _ = page.update(cx, |page, cx| {
-                        if save
-                            && let Some(editor) = page.editor.clone()
-                            && !editor.update(cx, |editor, cx| editor.save(window, cx))
-                        {
-                            // 保存できなければ移らない (誤りは編集画面に出る)。
-                            return;
+                        if action.apply(
+                            &mut page.selected,
+                            &mut page.editor,
+                            &mut page.editor_subscription,
+                            |editor| editor.update(cx, |editor, cx| editor.save(window, cx)),
+                        ) {
+                            next(page, window, cx);
                         }
-                        next(page, window, cx);
                     });
                 }
             };
@@ -225,14 +252,18 @@ impl SourcesPage {
                                 .small()
                                 .outline()
                                 .label("破棄して移る")
-                                .on_click(move |_, window, cx| discard(false, window, cx)),
+                                .on_click(move |_, window, cx| {
+                                    discard(UnsavedAction::Discard, window, cx)
+                                }),
                         )
                         .child(
                             Button::new("unsaved-save")
                                 .small()
                                 .primary()
                                 .label("保存して移る")
-                                .on_click(move |_, window, cx| run(true, window, cx)),
+                                .on_click(move |_, window, cx| {
+                                    run(UnsavedAction::Save, window, cx)
+                                }),
                         ),
                 )
         });
@@ -1441,6 +1472,49 @@ impl Render for SourcesPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_the_list_drops_discarded_edits_but_keeps_saved_ones() {
+        assert!(!Layout::for_width(px(959.)).side_by_side());
+        let source = Selection::Source("a".into());
+        let mut selected = Some(source.clone());
+        let mut editor = Some("変更あり");
+        let mut subscription = Some(());
+
+        // 保存失敗なら詳細に留まり、再度保存できる。
+        assert!(
+            !UnsavedAction::Save.apply(&mut selected, &mut editor, &mut subscription, |_| false)
+        );
+        assert_eq!(selected, Some(source.clone()));
+        assert_eq!(editor, Some("変更あり"));
+        assert!(subscription.is_some());
+
+        assert!(UnsavedAction::Save.apply(
+            &mut selected,
+            &mut editor,
+            &mut subscription,
+            |draft| {
+                *draft = "保存済み";
+                true
+            }
+        ));
+        assert_eq!(selected, Some(source));
+        assert_eq!(editor, Some("保存済み"));
+        assert!(subscription.is_some());
+
+        editor = Some("再編集");
+        assert!(UnsavedAction::Discard.apply(
+            &mut selected,
+            &mut editor,
+            &mut subscription,
+            |_| { panic!("破棄するときは保存しない") }
+        ));
+        // 次の選択で確認する編集も、幅を広げたときに表示する詳細も残らない。
+        assert!(Layout::for_width(px(960.)).side_by_side());
+        assert!(editor.is_none());
+        assert!(subscription.is_none());
+        assert!(selected.is_none());
+    }
 
     #[test]
     fn list_filters_round_trip_through_the_tabs() {
