@@ -452,6 +452,28 @@ fn case20_crossing_midnight() {
 }
 
 #[test]
+fn case20_hours_past_midnight_roll_over_once() {
+    for (range, start) in [
+        ("24:00～26:00", "2026-11-07 00:00"),
+        ("24:00～02:00", "2026-11-07 00:00"),
+        ("23:00～26:00", "2026-11-06 23:00"),
+        ("24:30～2026/11/07 02:00", "2026-11-07 00:30"),
+    ] {
+        let schedule = read(
+            "メンテナンスのお知らせ",
+            &format!("■メンテナンス日時\n2026/11/06 {range}"),
+        );
+        let planned = &only(&schedule).planned;
+        assert_eq!(instant(&planned.start), Some(jst(start)), "{range}");
+        assert_eq!(
+            instant(&planned.end),
+            Some(jst("2026-11-07 02:00")),
+            "{range}"
+        );
+    }
+}
+
+#[test]
 fn case21_today_and_end_in_the_next_sentence() {
     let schedule = read_with(
         "お知らせ",

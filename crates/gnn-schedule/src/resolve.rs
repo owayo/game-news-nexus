@@ -313,6 +313,9 @@ impl Resolver {
         let Some(end_point) = end_point else {
             return (start_local, None);
         };
+        let start_rolled_over = start
+            .and_then(|point| point.time)
+            .is_some_and(|time| time.hour >= 24);
         let end_local = match (&start_local, &end_point.date) {
             (Some(start), None) => {
                 // 時刻だけの終わりは、始まりの日の時刻 (`翌` は次の日)。
@@ -321,6 +324,9 @@ impl Resolver {
                     (Some(zone), Some(time)) => {
                         let base = if time.next_day {
                             start.date.succ_opt()
+                        } else if start_rolled_over && time.hour >= 24 {
+                            // 24:00～26:00 の両端は同じ日が基準。clock が終わりも翌日に繰り上げる。
+                            start.date.pred_opt()
                         } else {
                             Some(start.date)
                         };
