@@ -138,6 +138,8 @@ cargo install --locked --git https://github.com/owayo/game-news-nexus gnn-cli
 | `gnn schema [--out <ファイル>]` | 取得の定義の JSON Schema を書き出す |
 | `gnn convert <sources.toml> <出力先>` | 書式 1 (TOML) の定義を YAML に変換する |
 
+`gnn try` のプレビューでは、投稿日が日付だけならソースの地域の日付を表示します。時刻があるときは日本時間に直し、末尾に `JST` を付けます。
+
 `gnn-cli` は辞書 (gnn-schedule) にも形態素解析器の hasami にも依存しないので、`mise run dict` をしなくてもビルドできます。
 
 ### 配布物を作る

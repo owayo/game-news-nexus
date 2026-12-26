@@ -19,7 +19,10 @@ use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 use gnn_core::catalog::{Catalog, GROUPS_FILE, ProblemKind};
 use gnn_core::source::{APP_VERSION, SourceConfig};
-use gnn_core::{EntryDraft, ImageIdentity, ImageObservation, RunStatus, Secrets, source_v1};
+use gnn_core::{
+    EntryDraft, ImageIdentity, ImageObservation, Published, RunStatus, Secrets, TimePrecision,
+    source_v1,
+};
 use gnn_fetch::{Engine, HttpFetcher, HttpOptions, NetworkPolicy, RunInput};
 
 /// カタログの中の JSON Schema の置き場所。
@@ -348,6 +351,7 @@ async fn try_sources(
         } else {
             2
         };
+        let post_tz = source.post_timezone();
         for draft in output.drafts.iter().take(previews) {
             let body = draft.body_html.as_deref().unwrap_or("");
             let preview: String = gnn_core::text::html_to_text(body)
@@ -357,14 +361,7 @@ async fn try_sources(
             println!(
                 "   - {} | {} | 画像 {} | 本文 {} バイト: {}",
                 draft.title,
-                draft
-                    .published
-                    .map(|published| published
-                        .at
-                        .with_timezone(&chrono_tz::Asia::Tokyo)
-                        .format("%Y-%m-%d %H:%M")
-                        .to_string())
-                    .unwrap_or_else(|| "日時なし".into()),
+                preview_time(draft.published, post_tz),
                 if draft.image_url.is_some() {
                     "あり"
                 } else {
@@ -398,6 +395,24 @@ async fn try_sources(
         );
     }
     Ok(ok)
+}
+
+fn preview_time(published: Option<Published>, post_tz: chrono_tz::Tz) -> String {
+    let Some(published) = published else {
+        return "日時なし".into();
+    };
+    match published.precision {
+        TimePrecision::Date => published
+            .at
+            .with_timezone(&post_tz)
+            .format("%Y-%m-%d")
+            .to_string(),
+        TimePrecision::DateTime => published
+            .at
+            .with_timezone(&chrono_tz::Asia::Tokyo)
+            .format("%Y-%m-%d %H:%M JST")
+            .to_string(),
+    }
 }
 
 /// 画像の同一性 (`url_identity.images`) を書いたソースで、読んだ記事の画像のうち宣言に合ったものの数。
@@ -528,6 +543,22 @@ lists:
             ],
             None,
         )
+    }
+
+    #[test]
+    fn preview_time_keeps_the_source_date_and_labels_timed_posts() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        for zone in [chrono_tz::Pacific::Auckland, chrono_tz::Asia::Tokyo] {
+            let day = Published::date(date, zone);
+            assert_eq!(preview_time(Some(day), zone), "2026-01-10", "{zone}");
+            let timed = Published::datetime("2026-01-09T15:30:00Z".parse().unwrap());
+            assert_eq!(
+                preview_time(Some(timed), zone),
+                "2026-01-10 00:30 JST",
+                "{zone}"
+            );
+        }
+        assert_eq!(preview_time(None, chrono_tz::Asia::Tokyo), "日時なし");
     }
 
     #[test]
