@@ -394,6 +394,9 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - 記事の ID は解析中の結果・通知・既読取消が保持するため、削除後も別の記事に割り当てない。
   DB の版 6 から `entries.id` に `AUTOINCREMENT` を使う。旧版から移すときは記事の ID を保ち、
   予定・画像・検索索引が同じ記事を指すようにする。
+- DB の版 7 への移行時に、保存済みの `body_html` から `body_text` と検索索引 `entries_fts` を作り直す。
+  本文と索引の更新、DB の版の変更は同じトランザクションで行う。合成した記事 1 万件の移行は
+  `mise exec -- cargo test -p gnn-core measure_search_migration -- --ignored --nocapture` で測れる。
 - データベースの形を変えたら `store.rs` の `DATABASE_VERSION` (SQLite の `user_version`) を上げ、`migrate`
   (列の有無で足し引きする) と、前の版のデータ入りの移行テストを足す。取得の定義の書式の版 (`source::SCHEMA_VERSION`)
   とは別物。

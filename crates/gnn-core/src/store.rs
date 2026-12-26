@@ -24,7 +24,8 @@ use crate::text::{html_to_text, normalize};
 /// 4: 取得の定義の `url_identity.images` に合う画像の取得 URL (`entry_images`) を持つ。
 /// 5: 一般向けの版から成人向けの版へ記事を移した組 (`edition_migrations`) を持つ。
 /// 6: 解析中や通知・既読取消で保持している記事の ID を別の記事に使い回さない。
-const DATABASE_VERSION: i32 = 6;
+/// 7: HTML 属性の中の語が検索に残らないよう、本文と検索索引を作り直す。
+const DATABASE_VERSION: i32 = 7;
 
 const CREATE_ENTRIES: &str = r#"
 CREATE TABLE entries (
@@ -402,10 +403,18 @@ impl Store {
             conn.pragma_update(None, "foreign_keys", false)?;
             let tx = begin_write(&mut conn)?;
             // ロックを待つあいだに、ほかのプロセスが移したかもしれない (新しい版のアプリなら、版を戻さない)。
-            if database_version(&tx)? < DATABASE_VERSION {
-                migrate(&tx).context("データベースを新しい版に移せません")?;
+            let version = database_version(&tx)?;
+            if version < DATABASE_VERSION {
+                migrate(&tx, version).context("データベースを新しい版に移せません")?;
+                if version < 7 {
+                    // 古い索引を行ごとに削除せず、SCHEMA で空の索引を作る。
+                    tx.execute_batch("DROP TABLE IF EXISTS entries_fts")?;
+                }
                 tx.execute_batch(SCHEMA)
                     .context("データベースの初期化に失敗しました")?;
+                if version < 7 {
+                    rebuild_search(&tx).context("本文と検索索引を作り直せません")?;
+                }
                 if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                     anyhow::bail!("移行後のデータベースに外部キーの不整合があります");
                 }
@@ -1273,7 +1282,7 @@ fn database_version(conn: &Connection) -> Result<i32> {
 
 /// 前の版のデータベースを今の版の形にする。表と索引を作る (`SCHEMA`) 前に、同じトランザクションで行う。
 /// 版 6 で記事の表を作り直す。旧版にない列は移す前に補う。
-fn migrate(tx: &Transaction<'_>) -> Result<()> {
+fn migrate(tx: &Transaction<'_>, version: i32) -> Result<()> {
     let columns: HashSet<String> = {
         let mut statement = tx.prepare("SELECT name FROM pragma_table_info('entries')")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -1293,7 +1302,7 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
     if !columns.contains("body_checked_at") {
         tx.execute_batch("ALTER TABLE entries ADD COLUMN body_checked_at INTEGER;")?;
     }
-    if database_version(tx)? < 6 {
+    if version < 6 {
         // AUTOINCREMENT は後付けできない。ID をそのまま移すと、最大 ID が次の採番の基準になり、
         // 検索索引・予定・画像も引き続き同じ記事を指す。旧版の notable_dates は移さない。
         tx.execute_batch(&CREATE_ENTRIES.replacen("TABLE entries", "TABLE entries_new", 1))?;
@@ -1305,6 +1314,38 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
              DROP TABLE entries;
              ALTER TABLE entries_new RENAME TO entries;"
         ))?;
+    }
+    Ok(())
+}
+
+/// 版 7 で保存済み HTML から本文と検索索引を作り直す。記事の版や既読状態は変えない。
+fn rebuild_search(tx: &Transaction<'_>) -> Result<()> {
+    // 全記事をメモリに載せず、同じ表を走査中に更新しないよう ID 順に 1 件ずつ読み切る。
+    let mut read = tx.prepare(
+        "SELECT id, title, note, body_html FROM entries WHERE id >= ?1 ORDER BY id LIMIT 1",
+    )?;
+    let mut update =
+        tx.prepare("UPDATE entries SET body_text = ?2 WHERE id = ?1 AND body_text <> ?2")?;
+    let mut insert = tx.prepare("INSERT INTO entries_fts (rowid, search) VALUES (?1, ?2)")?;
+    let mut next = Some(i64::MIN);
+    while let Some(first) = next {
+        let Some((id, body_text, search)) = read
+            .query_row([first], |row| {
+                let id: i64 = row.get(0)?;
+                let title: String = row.get(1)?;
+                let note: Option<String> = row.get(2)?;
+                let html: String = row.get(3)?;
+                let body_text = html_to_text(&html);
+                let search = search_text(&title, &body_text, note.as_deref());
+                Ok((id, body_text, search))
+            })
+            .optional()?
+        else {
+            break;
+        };
+        update.execute(params![id, body_text])?;
+        insert.execute(params![id, search])?;
+        next = id.checked_add(1);
     }
     Ok(())
 }
@@ -4240,6 +4281,148 @@ CREATE TABLE fetch_log (
             assert_eq!(column_names(&store), columns);
             assert_eq!(wide(&store, None).len(), 1);
         }
+    }
+
+    fn add_search_entries(store: &mut Store) {
+        let mut article = draft("1", "ＳＳＲのお知らせ", "<p title='1 > phantom'>本文</p>");
+        article.note = Some("補足情報".into());
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[article, draft("2", "イベント", "<p>開催期間</p>")],
+                None,
+                now(),
+            )
+            .unwrap();
+        store.set_read(1, true, now()).unwrap();
+    }
+
+    fn version_6_database(path: &Path) -> Store {
+        let mut store = Store::open(path).unwrap();
+        add_search_entries(&mut store);
+        // 旧版がタグの終わりと誤認した > より後の属性値を本文に含め、別の記事は索引から落とす。
+        store.conn.execute_batch(
+            "UPDATE entries SET body_text = 'phantom''>本文' WHERE id = 1;
+             UPDATE entries_fts SET search = 'ssrのお知らせ 補足情報 phantom''>本文' WHERE rowid = 1;
+             DELETE FROM entries_fts WHERE rowid = 2;
+             PRAGMA user_version = 6;",
+        ).unwrap();
+        store
+    }
+
+    #[test]
+    fn migrates_version_6_search_to_match_new_entries_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnn.db");
+        let old = version_6_database(&path);
+        let mut query = EntryQuery::channel(Channel::News);
+        query.search = Some("phantom".into());
+        assert_eq!(old.query(&query).unwrap().len(), 1);
+        assert_eq!(old.entry(1).unwrap().unwrap().body_text, "phantom'>本文");
+        old.close().unwrap();
+
+        let mut fresh = Store::open_in_memory().unwrap();
+        add_search_entries(&mut fresh);
+        assert!(fresh.query(&query).unwrap().is_empty());
+        assert_eq!(fresh.entry(1).unwrap().unwrap().body_text, "本文");
+        // 移行直後と、さらに 2 回開き直したあとで、本文・既読・検索結果が新規取得と同じ。
+        for _ in 0..3 {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(database_version(&store.conn).unwrap(), DATABASE_VERSION);
+            for id in [1, 2] {
+                assert_eq!(store.entry(id).unwrap(), fresh.entry(id).unwrap());
+            }
+            for term in ["phantom", "本文", "ssr", "補足情報", "開催期間"] {
+                query.search = Some(term.into());
+                assert_eq!(
+                    store.query(&query).unwrap(),
+                    fresh.query(&query).unwrap(),
+                    "{term}"
+                );
+            }
+            store.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn rolls_back_body_and_search_index_if_migration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnn.db");
+        let old = version_6_database(&path);
+        old.conn
+            .execute_batch(
+                "UPDATE entries SET body_text = '旧本文' WHERE id = 2;
+                 CREATE TRIGGER fail_second BEFORE UPDATE OF body_text ON entries WHEN OLD.id = 2
+                 BEGIN SELECT RAISE(ABORT, 'second entry'); END;",
+            )
+            .unwrap();
+        old.close().unwrap();
+
+        assert!(Store::open(&path).is_err());
+        let rolled_back = Store {
+            conn: Connection::open(&path).unwrap(),
+        };
+        assert_eq!(database_version(&rolled_back.conn).unwrap(), 6);
+        assert_eq!(
+            rolled_back.entry(1).unwrap().unwrap().body_text,
+            "phantom'>本文"
+        );
+        let mut query = EntryQuery::channel(Channel::News);
+        query.search = Some("phantom".into());
+        assert_eq!(rolled_back.query(&query).unwrap().len(), 1);
+        rolled_back
+            .conn
+            .execute_batch("DROP TRIGGER fail_second")
+            .unwrap();
+        rolled_back.close().unwrap();
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.query(&query).unwrap().is_empty());
+        assert_eq!(store.entry(2).unwrap().unwrap().body_text, "開催期間");
+    }
+
+    /// 合成した版 6 の記事 1 万件を開き、移行にかかる時間を測る。
+    /// `mise exec -- cargo test -p gnn-core measure_search_migration -- --ignored --nocapture`
+    #[test]
+    #[ignore = "手動の性能計測。通常のテストでは時間を評価しない"]
+    fn measure_search_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnn.db");
+        let mut old = Store::open(&path).unwrap();
+        let body = "メンテナンスの終了後に報酬を受け取れます。".repeat(16);
+        let tx = begin_write(&mut old.conn).unwrap();
+        tx.execute(
+            "WITH RECURSIVE ids(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM ids WHERE id < 10000)
+             INSERT INTO entries (id, source_id, channel, external_id, title, first_seen_at, updated_at,
+                                  sort_at, body_html, body_text)
+             SELECT id, 'game', 'news', id, 'お知らせ', 0, 0, 0, ?1, ?2 FROM ids",
+            params![format!("<p title='1 > phantom'>{body}</p>"), format!("phantom'>{body}")],
+        ).unwrap();
+        tx.execute_batch(
+            "INSERT INTO entries_fts (rowid, search) SELECT id, title || ' ' || body_text FROM entries;
+             PRAGMA user_version = 6;",
+        ).unwrap();
+        tx.commit().unwrap();
+        old.close().unwrap();
+
+        let start = std::time::Instant::now();
+        let store = Store::open(&path).unwrap();
+        eprintln!(
+            "版 6 の記事 1 万件の移行にかかった時間 {:?}",
+            start.elapsed()
+        );
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries_fts JOIN entries ON entries.id = entries_fts.rowid
+             WHERE body_text = ?1 AND search = ?2",
+                params![body, search_text("お知らせ", &body, None)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 10_000);
     }
 
     #[test]
