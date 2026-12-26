@@ -838,37 +838,31 @@ impl Services {
 
     /// 手元の定義を保存する (新規・上書き・カタログの写し)。`text` は YAML の全文。
     pub fn save_local_source(&self, id: &str, text: &str, enable: bool) -> Result<()> {
-        self.0.config.save_local_source(id, text)?;
-        let local = self.0.config.load_local_sources()?;
-        {
-            let mut shared = self.0.shared.write();
-            shared.local = local;
-            if enable {
-                shared.subscriptions = self
-                    .0
-                    .config
-                    .update_subscriptions(|subscriptions| subscriptions.set_enabled(id, true))?;
-            }
-            shared.resolve();
-        }
-        self.sources_changed();
-        Ok(())
+        self.change_local_source(id, Some(text), enable)
     }
 
     /// 手元の定義を消す。カタログを上書きしていたなら、カタログの定義に戻る。
     /// 手元だけのソースなら購読も消す。記事を消すかは呼び出し側が決める。
     pub fn delete_local_source(&self, id: &str) -> Result<()> {
-        self.0.config.delete_local_source(id)?;
-        let local = self.0.config.load_local_sources()?;
+        self.change_local_source(id, None, false)
+    }
+
+    fn change_local_source(&self, id: &str, text: Option<&str>, enable: bool) -> Result<()> {
         {
             let mut shared = self.0.shared.write();
-            shared.local = local;
-            if shared.catalog.get(id).is_none() {
-                shared.subscriptions = self
-                    .0
+            let remove = text.is_none() && shared.catalog.get(id).is_none();
+            let (local, subscriptions) =
+                self.0
                     .config
-                    .update_subscriptions(|subscriptions| subscriptions.remove(id))?;
-            }
+                    .update_local_source(id, text, |subscriptions| {
+                        if enable {
+                            subscriptions.set_enabled(id, true);
+                        } else if remove {
+                            subscriptions.remove(id);
+                        }
+                    })?;
+            shared.local = local;
+            shared.subscriptions = subscriptions;
             shared.resolve();
         }
         self.sources_changed();
@@ -3293,6 +3287,71 @@ mod tests {
             .apply_catalog(sample_download(), &Catalog::default(), Utc::now())
             .unwrap();
         (dir, services, receiver)
+    }
+
+    #[test]
+    fn local_source_changes_are_atomic_when_subscriptions_are_locked() {
+        let (_dir, services, events) = offline_services();
+        let paths = services.paths().clone();
+        let text = gnn_core::templates::blank(gnn_core::ListKind::Feed, "mine".into())
+            .to_yaml()
+            .unwrap();
+        let yaml = paths.local_source_file("mine");
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(paths.config_dir().join("subscriptions.lock"))
+            .unwrap();
+        for adding in [true, false] {
+            let change = || {
+                if adding {
+                    services.save_local_source("mine", &text, true)
+                } else {
+                    services.delete_local_source("mine")
+                }
+            };
+            let local = services.local_files();
+            let subscriptions = services.subscriptions();
+            let saved = std::fs::read(paths.subscriptions_file()).unwrap();
+            let _ = events.try_iter().count();
+            lock.try_lock().unwrap();
+            assert!(change().is_err());
+            lock.unlock().unwrap();
+            assert_eq!(yaml.exists(), !adding);
+            assert_eq!(std::fs::read(paths.subscriptions_file()).unwrap(), saved);
+            assert_eq!(services.local_files(), local);
+            assert_eq!(services.subscriptions(), subscriptions);
+            assert_eq!(services.sources().len(), usize::from(!adding));
+            assert!(
+                !events
+                    .try_iter()
+                    .any(|e| matches!(e, ServiceEvent::SourcesChanged))
+            );
+
+            let restart = || {
+                let (sender, _events) = flume::unbounded();
+                let (other, _) = Services::start(paths.clone(), sender).unwrap();
+                assert_eq!(other.local_files(), services.local_files());
+                assert_eq!(other.subscriptions(), services.subscriptions());
+                assert_eq!(other.sources().len(), services.sources().len());
+                other.shutdown(SHUTDOWN_TIMEOUT);
+            };
+            restart();
+            change().unwrap();
+            assert_eq!(yaml.exists(), adding);
+            assert_eq!(services.sources().len(), usize::from(adding));
+            assert_eq!(
+                services.subscriptions().get("mine").map(|s| s.enabled),
+                adding.then_some(true)
+            );
+            assert!(
+                events
+                    .try_iter()
+                    .any(|e| matches!(e, ServiceEvent::SourcesChanged))
+            );
+            restart();
+        }
+        services.shutdown(SHUTDOWN_TIMEOUT);
     }
 
     #[test]
