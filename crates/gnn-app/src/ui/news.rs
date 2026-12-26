@@ -18,7 +18,7 @@ use chrono::{Local, Utc};
 use gnn_core::agenda::{Day, Priority, ScheduleFilter};
 use gnn_core::source::Channel;
 use gnn_core::text::find_matches;
-use gnn_core::{EntryQuery, EntrySummary};
+use gnn_core::{EntryQuery, EntrySummary, Store};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -116,6 +116,48 @@ enum Anchor {
     Entry(i64),
 }
 
+/// 一覧にすべての検索結果が出ないときの、一括既読の対象。画面外の記事も既読の変更と取り消しに追従する。
+struct SearchUnread {
+    read_by_id: HashMap<i64, bool>,
+    count: usize,
+}
+
+impl SearchUnread {
+    fn load(
+        store: &Store,
+        query: &EntryQuery,
+        entries: &[EntrySummary],
+    ) -> anyhow::Result<Option<Self>> {
+        // 予定で絞った一覧は対象の ID の数まで読む。上限に達していなければ一覧の行から数えられる。
+        if query.search.is_none()
+            || (!query.unread_only && (query.ids.is_some() || entries.len() < query.limit))
+        {
+            return Ok(None);
+        }
+        // 「未読」でも、一括既読を取り消すと表示外の記事が未読に戻るので、既読の ID も覚える。
+        let mut all = query.clone();
+        all.unread_only = false;
+        let read_by_id = store.matching_read_states(&all)?;
+        let count = read_by_id.values().filter(|&&read| !read).count();
+        Ok(Some(Self { read_by_id, count }))
+    }
+
+    fn set_read(&mut self, ids: &[i64], read: bool) {
+        for id in ids {
+            if let Some(previous) = self.read_by_id.get_mut(id)
+                && *previous != read
+            {
+                *previous = read;
+                if read {
+                    self.count -= 1;
+                } else {
+                    self.count += 1;
+                }
+            }
+        }
+    }
+}
+
 pub struct NewsPage {
     app: Entity<AppState>,
     article: Entity<ArticleView>,
@@ -127,6 +169,7 @@ pub struct NewsPage {
     /// 予定で絞る条件 (「今日始まる」など)。`None` は絞らない。
     schedule_filter: Option<ScheduleFilter>,
     entries: Vec<EntrySummary>,
+    search_unread: Option<SearchUnread>,
     rows: Vec<Row>,
     /// まとまりごとの記事の数 (見出しに出す)。
     group_counts: HashMap<Priority, usize>,
@@ -174,6 +217,9 @@ impl NewsPage {
                 AppEvent::AgendaChanged => this.reload(cx),
                 AppEvent::ReadChanged { ids, read } => {
                     // 未読だけの一覧でも、読んだ記事は次に読み直すまで残す (見ている行を消さない)。
+                    if let Some(unread) = &mut this.search_unread {
+                        unread.set_read(ids, *read);
+                    }
                     let ids: HashSet<_> = ids.iter().copied().collect();
                     for entry in &mut this.entries {
                         if ids.contains(&entry.id) {
@@ -212,6 +258,7 @@ impl NewsPage {
             unread_only: false,
             schedule_filter: None,
             entries: Vec::new(),
+            search_unread: None,
             rows: Vec::new(),
             group_counts: HashMap::new(),
             selected: None,
@@ -404,8 +451,9 @@ impl NewsPage {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    services.with_store(|store| -> anyhow::Result<Vec<EntrySummary>> {
+                    services.with_store(|store| -> anyhow::Result<_> {
                         let mut entries = store.query(&query)?;
+                        let unread = SearchUnread::load(store, &query, &entries)?;
                         let listed: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
                         let missing: Vec<i64> = prioritized
                             .into_iter()
@@ -420,13 +468,16 @@ impl NewsPage {
                             };
                             entries.extend(store.query(&extra)?);
                         }
-                        Ok(entries)
+                        Ok((entries, unread))
                     })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(entries) => this.apply_entries(entries, cx),
+                    Ok((entries, unread)) => {
+                        this.search_unread = unread;
+                        this.apply_entries(entries, cx);
+                    }
                     Err(err) => tracing::error!("記事を読めません: {err:#}"),
                 }
                 this.loaded = true;
@@ -810,6 +861,8 @@ impl NewsPage {
                 Some(id) => app.unread(Channel::News, id),
                 None => app.unread_total(Channel::News),
             }
+        } else if let Some(unread) = &self.search_unread {
+            unread.count
         } else {
             self.entries.iter().filter(|entry| !entry.read).count()
         }
@@ -1325,5 +1378,93 @@ impl Render for NewsPage {
             ),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gnn_core::EntryDraft;
+
+    #[test]
+    fn search_unread_tracks_reads_and_undo_beyond_the_list_limit() {
+        let mut store = Store::open_in_memory().unwrap();
+        let drafts: Vec<_> = (0..=LIST_LIMIT)
+            .map(|i| {
+                (
+                    "game".into(),
+                    EntryDraft {
+                        external_id: i.to_string(),
+                        title: "共通の題名".into(),
+                        url: None,
+                        published: None,
+                        body_html: None,
+                        image_url: None,
+                        note: None,
+                        list_signature: String::new(),
+                    },
+                )
+            })
+            .collect();
+        let query = EntryQuery {
+            search: Some("共通の題名".into()),
+            limit: LIST_LIMIT,
+            ..EntryQuery::channel(Channel::News)
+        };
+        let now = Utc::now();
+        store.import_legacy(&drafts[..LIST_LIMIT], now).unwrap();
+        let load = |store: &Store, query: &EntryQuery| {
+            let entries = store.query(query).unwrap();
+            let unread = SearchUnread::load(store, query, &entries).unwrap().unwrap();
+            (entries, unread)
+        };
+        let (entries, unread) = load(&store, &query);
+        assert_eq!(entries.len(), LIST_LIMIT);
+        assert_eq!(unread.count, LIST_LIMIT);
+        let oldest = entries.last().unwrap().id;
+        assert_eq!(
+            store.mark_read_matching(&query, now).unwrap().len(),
+            unread.count
+        );
+        store.mark_unread_ids(&[oldest]).unwrap();
+
+        store.import_legacy(&drafts[LIST_LIMIT..], now).unwrap();
+        let (entries, mut unread) = load(&store, &query);
+        assert_eq!(entries.len(), LIST_LIMIT);
+        assert!(!entries.iter().any(|entry| entry.id == oldest));
+        assert_eq!(unread.count, 2);
+        let newest = entries[0].id;
+        unread.set_read(&[newest], true);
+        store.set_read(newest, true, now).unwrap();
+        assert_eq!(unread.count, 1);
+        let marked = store.mark_read_matching(&query, now).unwrap();
+        assert_eq!(marked.len(), unread.count);
+        assert_eq!(marked, [oldest]);
+        unread.set_read(&[oldest, newest, -1], true);
+        assert_eq!(unread.count, 0);
+
+        // 「未読」の一覧を読み直すと表示は 0 件になる。このあと取り消しても、対象件数は 1 件に戻る。
+        let query = EntryQuery {
+            unread_only: true,
+            ..query
+        };
+        let (entries, mut unread) = load(&store, &query);
+        assert!(entries.is_empty());
+        assert_eq!(unread.count, 0);
+        let scheduled = EntryQuery {
+            ids: Some(vec![oldest]),
+            limit: 1,
+            ..query.clone()
+        };
+        let (_, mut scheduled_unread) = load(&store, &scheduled);
+        store.mark_unread_ids(&marked).unwrap();
+        unread.set_read(&marked, false);
+        scheduled_unread.set_read(&marked, false);
+        assert_eq!(unread.count, 1);
+        assert_eq!(scheduled_unread.count, 1);
+        assert_eq!(
+            store.mark_read_matching(&query, now).unwrap().len(),
+            unread.count
+        );
     }
 }

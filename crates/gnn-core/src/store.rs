@@ -636,6 +636,20 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// 一覧の件数の上限を適用せず、条件に合う記事の ID と既読状態だけを返す。
+    pub fn matching_read_states(&self, query: &EntryQuery) -> Result<HashMap<i64, bool>> {
+        let Some((filter, values)) = entry_filter(query) else {
+            return Ok(HashMap::new());
+        };
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT id, read_at IS NOT NULL FROM entries WHERE {filter}"
+        ))?;
+        let rows = statement.query_map(params_from_iter(values), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// 条件に合う未読の記事を、件数の上限 (`limit`) によらずすべて既読にし、既読にした記事の ID を返す
     /// (取り消すときは [`Store::mark_unread_ids`] に渡す)。
     pub fn mark_read_matching(
@@ -1302,8 +1316,7 @@ const SUMMARY_COLUMNS: &str = "id, source_id, channel, title, url, image_url, no
 const SUMMARY_COLUMN_COUNT: usize = 13;
 
 /// 一覧の絞り込み条件 (`limit` を除く) を、`entries` の SQL の条件と値にする。一致する記事がないと
-/// 決まれば (ソースや ID の指定が空) `None`。[`Store::query`] と [`Store::mark_read_matching`] で
-/// 同じ条件を使う。
+/// 決まれば (ソースや ID の指定が空) `None`。一覧と未読数の集計、一括既読で同じ条件を使う。
 fn entry_filter(query: &EntryQuery) -> Option<(String, Vec<rusqlite::types::Value>)> {
     let mut sql = "channel = ?".to_string();
     let mut values: Vec<rusqlite::types::Value> = vec![query.channel.as_str().to_string().into()];
@@ -4451,6 +4464,47 @@ CREATE TABLE fetch_log (
         }
         let err = Store::open(&path).err().unwrap();
         assert!(err.to_string().contains("新しい"), "{err:#}");
+    }
+
+    #[test]
+    fn matching_read_states_include_the_oldest_search_hit_beyond_the_limit() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 5001)
+                 INSERT INTO entries (id, source_id, channel, external_id, title, first_seen_at,
+                                      updated_at, sort_at, read_at)
+                 SELECT n, 'game', 'news', n, 'お知らせ', n, n, n,
+                        CASE WHEN n BETWEEN 2 AND 5000 THEN n END FROM seq;
+                 INSERT INTO entries_fts(rowid, search) SELECT id, title FROM entries;",
+            )
+            .unwrap();
+        let query = EntryQuery {
+            search: Some("お知らせ".into()),
+            limit: 5000,
+            ..EntryQuery::channel(Channel::News)
+        };
+        let visible = store.query(&query).unwrap();
+        assert_eq!(visible.len(), 5000);
+        assert_eq!(visible.iter().filter(|entry| !entry.read).count(), 1);
+        let states = store.matching_read_states(&query).unwrap();
+        assert_eq!(states.len(), 5001);
+        assert!(!states[&1]);
+        assert!(!states[&5001]);
+        assert!(states[&2]);
+
+        store.set_read(5001, true, now()).unwrap();
+        let unread = EntryQuery {
+            unread_only: true,
+            ..query
+        };
+        assert_eq!(
+            store.matching_read_states(&unread).unwrap(),
+            HashMap::from([(1, false)])
+        );
+        assert_eq!(store.mark_read_matching(&unread, now()).unwrap(), vec![1]);
+        assert!(store.matching_read_states(&unread).unwrap().is_empty());
     }
 
     #[test]
