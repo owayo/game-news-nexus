@@ -2,6 +2,8 @@
 
 構成、UI・取得・保存の制約、配布手順は [開発ガイド](AGENT_GUIDE.md) を参照する。
 
+- 日本向けのアプリなので、日時の仕様や不具合は日本時間 (JST) での利用を基準に判断する。
+  海外との時差や夏時間だけに関わる対応は、明示的な依頼がない限り追加しない。既存の日時の読み取り規則は維持する。
 - ツールと辞書は `make setup` で用意する。Windows では `mise install` と `mise run dict` も使える。
 - Rust の版は `mise.toml` で固定し、`Cargo.toml` の `workspace.package.rust-version` はそのメジャー・マイナーに合わせる。
   [依存とツールの更新](docs/development.md#依存とツールの更新)では、ライブラリの更新が 0 件でも
