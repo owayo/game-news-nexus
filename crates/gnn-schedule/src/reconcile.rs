@@ -17,7 +17,7 @@
 //! 書かれた次回のメンテナンス) と、結び付けても何も変えなかった報告 (同じ開始の別のメンテナンスを結び付けた
 //! ことがある) はまとめない。
 //!
-//! 記事の数が数百でも 2 乗で遅くならないよう、開始・終わりの日付で引く索引から候補を探す。
+//! 記事の数が数百でも 2 乗で遅くならないよう、開始の瞬間と開始・終わりの日付で引く索引から候補を探す。
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -62,11 +62,15 @@ pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
         })
         .collect();
 
-    // 開始の日付・終わりの日付で引く索引。
+    // 時差で日付がずれても同じ開始を引けるようにする。日付だけの報告には現地の日付も使う。
+    let mut by_instant: HashMap<DateTime<Utc>, Vec<usize>> = HashMap::new();
     let mut by_start: HashMap<NaiveDate, Vec<usize>> = HashMap::new();
     let mut by_end: HashMap<NaiveDate, Vec<usize>> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         if let Some(start) = plan_start(item.maintenance) {
+            if let When::Instant { at, .. } = start.when {
+                by_instant.entry(at).or_default().push(index);
+            }
             by_start.entry(local_date(start)).or_default().push(index);
         }
         if let Some(end) = plan_end(item.maintenance) {
@@ -99,6 +103,9 @@ pub(crate) fn reconcile(articles: &[SourceArticle<'_>]) -> Vec<Resolved> {
             }
         } else {
             for start in starts {
+                if let When::Instant { at, .. } = start.when {
+                    push(by_instant.get(&at), &mut candidates);
+                }
                 push(by_start.get(&local_date(start)), &mut candidates);
             }
         }
@@ -254,6 +261,7 @@ fn same_time(a: &TimeValue, b: &TimeValue) -> Option<Match> {
 /// 1 つと数える。対象は比べない (候補は報告の対象に合うものだけで、対象ごとに分けた件は同じ
 /// メンテナンスの別の対象)。
 fn unique_identity(candidates: &[usize], items: &[Item<'_>]) -> bool {
+    let mut has_date_only = false;
     let mut dates: BTreeSet<NaiveDate> = BTreeSet::new();
     let mut instants: BTreeSet<DateTime<Utc>> = BTreeSet::new();
     for &index in candidates {
@@ -263,9 +271,11 @@ fn unique_identity(candidates: &[usize], items: &[Item<'_>]) -> bool {
         dates.insert(local_date(start));
         if let When::Instant { at, .. } = start.when {
             instants.insert(at);
+        } else {
+            has_date_only = true;
         }
     }
-    dates.len() <= 1 && instants.len() <= 1
+    instants.len() <= 1 && (!has_date_only || dates.len() <= 1)
 }
 
 /// 実施中の時点の新しさ (日付、同じ日なら時刻のあるものを新しいとする)。
