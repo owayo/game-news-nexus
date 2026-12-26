@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use common::*;
 use gnn_core::Published;
 use gnn_core::agenda::{
-    Agenda, Day, DayGroup, Days, ReportRef, Resolution, SourceSchedule, build_items,
+    Agenda, Day, DayGroup, Days, MarkLevel, ReportRef, Resolution, SourceSchedule, build_items,
 };
 use gnn_core::schedule::{Change, Disposition, Schedule};
 use gnn_schedule::{SourceArticle, reconcile};
@@ -19,6 +19,33 @@ fn article<'a>(id: i64, published: &str, schedule: &'a Schedule) -> SourceArticl
         first_seen_at: at,
         schedule,
     }
+}
+
+fn agenda_for(articles: &[SourceArticle<'_>], resolved: Vec<gnn_schedule::Resolved>) -> Agenda {
+    let sources: Vec<_> = articles
+        .iter()
+        .map(|article| SourceSchedule {
+            entry_id: article.entry_id,
+            published: article.published,
+            first_seen_at: article.first_seen_at,
+            schedule: article.schedule.clone(),
+        })
+        .collect();
+    let resolutions: Vec<Resolution> = resolved
+        .into_iter()
+        .map(|resolved| Resolution {
+            entry_id: resolved.entry_id,
+            index: resolved.index,
+            disposition: resolved.disposition,
+            planned: resolved.planned,
+            actual: resolved.actual,
+            changes: resolved.changes,
+            ongoing: resolved.ongoing,
+            resolved_by: resolved.resolved_by,
+            reports: resolved.reports,
+        })
+        .collect();
+    Agenda::new(build_items("game", &sources, &resolutions))
 }
 
 #[test]
@@ -51,6 +78,68 @@ fn completion_in_another_article_resolves_the_notice() {
         assert_eq!(instant(&item.planned.end), Some(jst("2026-11-12 17:00")));
     }
     assert_eq!(resolved[2].resolved_by, None);
+}
+
+#[test]
+fn completion_across_local_dates_matches_the_same_instant() {
+    let notice = read_with(
+        "メンテナンスのお知らせ",
+        "■メンテナンス日時\n11月12日(木) 01:00 (JST)～04:00 (JST)",
+        context("2026-11-10 15:00"),
+    );
+    let reminder = read_with(
+        "メンテナンスのお知らせ",
+        "■メンテナンス日時\n11月11日(水) 16:00 (UTC)～19:00 (UTC)",
+        context("2026-11-11 12:00"),
+    );
+    for (start, same_instant) in [
+        ("11月11日(水)16:00 (UTC)", true),
+        ("11月12日(木)01:00 (JST)", true),
+        ("11月11日(水)16:01 (UTC)", false),
+    ] {
+        let report = read_with(
+            "メンテナンス完了のお知らせ",
+            &format!(
+                "{start}より行っておりましたメンテナンスが11月12日(木)03:30 (JST)に完了いたしました。"
+            ),
+            context("2026-11-12 03:30"),
+        );
+        let articles = [
+            article(1, "2026-11-10 15:00", &notice),
+            article(2, "2026-11-11 12:00", &reminder),
+            article(3, "2026-11-12 03:30", &report),
+        ];
+        let resolved = reconcile(&articles);
+        assert_eq!(resolved.len(), 3, "{start}");
+        if !same_instant {
+            assert!(
+                resolved[..2]
+                    .iter()
+                    .all(|item| item.disposition == Disposition::Scheduled)
+            );
+            continue;
+        }
+        for item in &resolved[..2] {
+            assert_eq!(item.resolved_by, Some(3), "{start}");
+            assert_eq!(item.disposition, Disposition::Completed, "{start}");
+        }
+        let pair = [articles[0], articles[2]];
+        let agenda = agenda_for(&pair, reconcile(&pair));
+        let now = jst("2026-11-12 03:45");
+        let days = Days::at(now, &TOKYO);
+        let entries = agenda.day_entries(Day::Today, now, &days, &TOKYO);
+        assert_eq!(entries.len(), 1, "{start}");
+        assert_eq!(
+            (entries[0].entry_id, entries[0].group),
+            (1, DayGroup::Finished)
+        );
+        assert!(
+            agenda
+                .marks(now, &days, &TOKYO)
+                .values()
+                .all(|mark| mark.level != MarkLevel::Now)
+        );
+    }
 }
 
 #[test]
@@ -191,24 +280,11 @@ fn report_article_with_the_next_maintenance_keeps_it_in_the_agenda() {
         context("2026-11-12 17:10"),
     );
     assert_eq!(report.maintenance.len(), 2, "{}", describe(&report));
-    let sources = [
-        SourceSchedule {
-            entry_id: 1,
-            published: Some(Published::datetime(jst("2026-11-10 15:00"))),
-            first_seen_at: jst("2026-11-10 15:00"),
-            schedule: notice.clone(),
-        },
-        SourceSchedule {
-            entry_id: 2,
-            published: Some(Published::datetime(jst("2026-11-12 17:10"))),
-            first_seen_at: jst("2026-11-12 17:10"),
-            schedule: report.clone(),
-        },
-    ];
-    let resolved = reconcile(&[
+    let articles = [
         article(1, "2026-11-10 15:00", &notice),
         article(2, "2026-11-12 17:10", &report),
-    ]);
+    ];
+    let resolved = reconcile(&articles);
     assert_eq!(resolved[0].disposition, Disposition::Completed);
     assert_eq!(resolved[0].resolved_by, Some(2));
     // 取り込んだのは完了の報告の件だけ (次回のメンテナンスの件は結び付けない)。
@@ -224,21 +300,7 @@ fn report_article_with_the_next_maintenance_keeps_it_in_the_agenda() {
             index: completion
         }]
     );
-    let resolutions: Vec<Resolution> = resolved
-        .into_iter()
-        .map(|resolved| Resolution {
-            entry_id: resolved.entry_id,
-            index: resolved.index,
-            disposition: resolved.disposition,
-            planned: resolved.planned,
-            actual: resolved.actual,
-            changes: resolved.changes,
-            ongoing: resolved.ongoing,
-            resolved_by: resolved.resolved_by,
-            reports: resolved.reports,
-        })
-        .collect();
-    let agenda = Agenda::new(build_items("game", &sources, &resolutions));
+    let agenda = agenda_for(&articles, resolved);
     let entries_on = |now| {
         let days = Days::at(now, &TOKYO);
         agenda
