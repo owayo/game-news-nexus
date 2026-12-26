@@ -828,7 +828,7 @@ fn parse_zone(cursor: &mut Cursor<'_>) -> Option<ZoneSpec> {
     Some(zone)
 }
 
-/// 概算の所要時間 (`約5時間` `およそ5時間` `30分程度`)。
+/// 概算の所要時間 (`約5時間` `およそ1時間30分` `30分程度`)。
 fn parse_duration(text: &str, at: usize) -> Option<Temporal> {
     let mut cursor = Cursor::new(text, at);
     let prefixed = ["約", "およそ", "概ね", "おおよそ", "大体", "最大"]
@@ -846,8 +846,19 @@ fn parse_duration(text: &str, at: usize) -> Option<Temporal> {
         }
     }
     let minutes = if cursor.eat("時間") {
-        amount * 60 + if half { 30 } else { 0 }
-    } else if cursor.eat("分間") || cursor.eat("分") {
+        let mut minutes = amount * 60 + if half { 30 } else { 0 };
+        // 「1時間30分程度」の「程度」は全体にかかる。「分」まで読めたときだけ進める。
+        let mut probe = cursor.clone();
+        probe.skip_spaces();
+        if !half
+            && let Some(extra) = probe.digits(1, 3)
+            && probe.eat_any(&["分間", "分"])
+        {
+            minutes += extra;
+            cursor = probe;
+        }
+        minutes
+    } else if cursor.eat_any(&["分間", "分"]) {
         if half {
             return None;
         }
@@ -1000,6 +1011,21 @@ mod tests {
         assert!(end.date.is_none());
         assert_eq!(end.time.unwrap().hour, 17);
         assert_eq!(&text[found[0].span.clone()], "2026/11/12(木) 14:00~17:00");
+    }
+
+    #[test]
+    fn scans_compound_durations_as_one_span() {
+        let text = "およそ2時間 5分間";
+        assert_eq!(
+            scan(text),
+            [Temporal::new(
+                0..text.len(),
+                TemporalKind::Duration { minutes: 125 }
+            )]
+        );
+        assert!(parse_duration("1時間30分", 0).is_none());
+        let duration = parse_duration("約1時間 15:30", 0).unwrap();
+        assert_eq!(duration.span, 0.."約1時間".len());
     }
 
     #[test]
