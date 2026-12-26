@@ -73,9 +73,20 @@ fn loosely_equal(actual: &Value, expected: &Value) -> bool {
             .eq_ignore_ascii_case(if *flag { "true" } else { "false" }),
         (Value::String(text), Value::Number(number))
         | (Value::Number(number), Value::String(text)) => {
-            text.trim().parse::<f64>().ok() == number.as_f64()
+            let text = text.trim();
+            // JSON の符号付き・符号なし整数をどちらも収められる型で比べる。
+            if let Some(integer) = number.as_i128()
+                && let Ok(parsed) = text.parse::<i128>()
+            {
+                integer == parsed
+            } else {
+                text.parse::<f64>().ok() == number.as_f64()
+            }
         }
-        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        // 整数同士は冒頭で比較済み。f64 に直すと 2^53 と 2^53 + 1 が同じ値になる。
+        (Value::Number(a), Value::Number(b)) => {
+            (a.is_f64() || b.is_f64()) && a.as_f64() == b.as_f64()
+        }
         _ => false,
     }
 }
@@ -98,6 +109,36 @@ mod tests {
             Some("https://x/a/b.html?id=42")
         );
         assert_eq!(eval(&item, "https://x/{{/missing}}", &vars), None);
+    }
+
+    #[test]
+    fn compares_integer_conditions_without_rounding() {
+        let n = 1_i64 << 53;
+        for (actual, expected, equal) in [
+            (json!(n - 1), json!(n), false),
+            (json!(n + 1), json!(n), false),
+            (json!(-n - 1), json!(-n), false),
+            (json!("9007199254740993"), json!(n), false),
+            (json!(-n), json!("-9007199254740993"), false),
+            (json!(" +09007199254740993 "), json!(n + 1), true),
+            (json!(u64::MAX), json!(u64::MAX.to_string()), true),
+            (json!(u64::MAX), json!("18446744073709551616"), false),
+            (json!(6), json!(6.0), true),
+            (json!("6.0"), json!(6), true),
+            (json!(1.5), json!("1.5"), true),
+            (json!(1.5), json!(1), false),
+        ] {
+            let eq = Condition {
+                eq: Some(expected.clone()),
+                ..Condition::default()
+            };
+            let ne = Condition {
+                ne: Some(expected.clone()),
+                ..Condition::default()
+            };
+            assert_eq!(matches(&actual, &eq), equal, "{actual} eq {expected}");
+            assert_eq!(matches(&actual, &ne), !equal, "{actual} ne {expected}");
+        }
     }
 
     #[test]
