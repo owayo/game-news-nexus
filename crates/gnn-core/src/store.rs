@@ -285,6 +285,13 @@ impl EntryQuery {
     }
 }
 
+/// 検索で表示する要約と、表示上限や未読絞り込みで隠れた記事を含む既読状態。
+#[derive(Default)]
+pub struct SearchResults {
+    pub entries: Vec<EntrySummary>,
+    pub read_by_id: HashMap<i64, bool>,
+}
+
 /// 予定を読み取る記事 1 件 (保存済みの値)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisInput {
@@ -645,6 +652,55 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// 全文検索は一度だけ行う。新しい順に表示する記事と、上限の外でも表示する記事を選び、
+    /// その ID だけで要約を引く。未読の絞り込みは表示にだけ効かせ、既読取消に備え既読も記録する。
+    pub fn search_entries(
+        &self,
+        mut query: EntryQuery,
+        extra_ids: impl IntoIterator<Item = i64>,
+    ) -> Result<SearchResults> {
+        let unread_only = std::mem::take(&mut query.unread_only);
+        let Some((filter, values)) = entry_filter(&query) else {
+            return Ok(SearchResults::default());
+        };
+        // 別プロセスの取得と重なっても、既読状態と要約を同じ時点のデータから読む。
+        let tx = self.conn.unchecked_transaction()?;
+        let mut read_by_id = HashMap::new();
+        let mut ids = Vec::new();
+        {
+            let mut statement = tx.prepare(&format!(
+                "SELECT id, read_at IS NOT NULL FROM entries WHERE {filter} ORDER BY sort_at DESC, id DESC"
+            ))?;
+            let mut rows = statement.query(params_from_iter(values))?;
+            let extra = std::cell::LazyCell::new(|| extra_ids.into_iter().collect::<HashSet<_>>());
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let read: bool = row.get(1)?;
+                read_by_id.insert(id, read);
+                if (!unread_only || !read) && (ids.len() < query.limit || extra.contains(&id)) {
+                    ids.push(id);
+                }
+            }
+        }
+        let entries = if ids.is_empty() {
+            Vec::new()
+        } else {
+            // ID の配列を外側にして主キーで引く。日時の索引から全記事を探し直さない。
+            let mut summaries = tx.prepare_cached(&format!(
+                "SELECT {SUMMARY_COLUMNS}
+                 FROM (SELECT key AS position, value AS wanted_id FROM json_each(?))
+                 CROSS JOIN entries ON entries.id = wanted_id ORDER BY position"
+            ))?;
+            let rows = summaries.query_map([serde_json::to_string(&ids)?], summary_from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        tx.commit()?;
+        Ok(SearchResults {
+            entries,
+            read_by_id,
+        })
+    }
+
     /// 一覧の件数の上限を適用せず、条件に合う記事の ID と既読状態だけを返す。
     pub fn matching_read_states(&self, query: &EntryQuery) -> Result<HashMap<i64, bool>> {
         let Some((filter, values)) = entry_filter(query) else {
@@ -701,6 +757,20 @@ impl Store {
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// 指定した記事の本文 HTML だけをまとめて読む。ID が多くても SQL の変数は 1 個に収める。
+    pub fn body_htmls(&self, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT id, body_html FROM entries WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = statement.query_map([serde_json::to_string(ids)?], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
@@ -1365,6 +1435,12 @@ const SUMMARY_COLUMNS: &str = "id, source_id, channel, title, url, image_url, no
      WHERE i.entry_id = entries.id AND i.period_kind IS NOT NULL)";
 const SUMMARY_COLUMN_COUNT: usize = 13;
 
+#[cfg(test)]
+thread_local! {
+    // 一覧の読み込みで entries_fts を使う SQL を何回組み立てたか。
+    static SEARCH_FILTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 一覧の絞り込み条件 (`limit` を除く) を、`entries` の SQL の条件と値にする。一致する記事がないと
 /// 決まれば (ソースや ID の指定が空) `None`。一覧と未読数の集計、一括既読で同じ条件を使う。
 fn entry_filter(query: &EntryQuery) -> Option<(String, Vec<rusqlite::types::Value>)> {
@@ -1385,8 +1461,14 @@ fn entry_filter(query: &EntryQuery) -> Option<(String, Vec<rusqlite::types::Valu
         if ids.is_empty() {
             return None;
         }
-        sql.push_str(&format!(" AND id IN ({})", vec!["?"; ids.len()].join(",")));
-        values.extend(ids.iter().map(|id| (*id).into()));
+        // 少数なら主キーで直接引ける。多数の予定で SQLite の引数上限を超えないようにする。
+        if ids.len() <= 512 {
+            sql.push_str(&format!(" AND id IN ({})", vec!["?"; ids.len()].join(",")));
+            values.extend(ids.iter().map(|id| (*id).into()));
+        } else {
+            sql.push_str(" AND id IN (SELECT value FROM json_each(?))");
+            values.push(serde_json::to_string(ids).expect("記事 ID は整数").into());
+        }
     }
     if query.unread_only {
         sql.push_str(" AND read_at IS NULL");
@@ -1397,6 +1479,8 @@ fn entry_filter(query: &EntryQuery) -> Option<(String, Vec<rusqlite::types::Valu
         .map(normalize)
         .filter(|search| !search.trim().is_empty())
     {
+        #[cfg(test)]
+        SEARCH_FILTERS.set(SEARCH_FILTERS.get() + 1);
         let search = search.trim().to_string();
         if search.chars().count() >= 3 {
             sql.push_str(" AND id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?)");
@@ -2838,6 +2922,40 @@ mod tests {
         assert_eq!(
             store.image_fetch_url("game", &detail).unwrap(),
             Some(signed("detail", "A2", 1))
+        );
+    }
+
+    #[test]
+    fn body_htmls_reads_only_requested_html_even_for_many_ids() {
+        let mut store = Store::open_in_memory().unwrap();
+        let added = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[
+                    draft("1", "記事", "<p>本文</p>"),
+                    draft("2", "別記事", "別の本文"),
+                ],
+                None,
+                now(),
+            )
+            .unwrap()
+            .added;
+        // 全文を読み直すと失敗する。HTML 以外の列は使わない。
+        let id = added[0].id;
+        store
+            .conn
+            .execute("UPDATE entries SET body_text = x'FF' WHERE id = ?1", [id])
+            .unwrap();
+        assert!(store.entry(id).is_err());
+        assert!(store.body_htmls(&[]).unwrap().is_empty());
+        // 同じ ID や削除済みの ID が含まれ、SQLite の変数の上限を超える件数でも読める。
+        let mut ids = vec![id; 33_000];
+        ids.push(i64::MAX);
+        assert_eq!(
+            store.body_htmls(&ids).unwrap(),
+            HashMap::from([(id, "<p>本文</p>".to_string())])
         );
     }
 
@@ -4656,6 +4774,123 @@ CREATE TABLE fetch_log (
         }
         let err = Store::open(&path).err().unwrap();
         assert!(err.to_string().contains("新しい"), "{err:#}");
+    }
+
+    #[test]
+    fn search_reads_the_full_text_once_even_with_more_ids_than_sqlite_parameters() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO entries (id, source_id, channel, external_id, title, first_seen_at,
+                                  updated_at, sort_at, read_at)
+             VALUES (1, 'game', 'news', 'a', 'お知らせ', 1, 1, 1, NULL),
+                    (2, 'game', 'news', 'b', 'お知らせ', 2, 2, 2, 2),
+                    (3, 'game', 'news', 'c', 'お知らせ', 3, 3, 3, NULL);
+             INSERT INTO entries_fts(rowid, search) SELECT id, title FROM entries;",
+            )
+            .unwrap();
+        for term in ["お", "知ら", "お知らせ", "該当なし"] {
+            let query = EntryQuery {
+                ids: Some((1..=40_000).collect()),
+                search: Some(term.into()),
+                unread_only: true,
+                limit: 40_000,
+                ..EntryQuery::channel(Channel::News)
+            };
+            SEARCH_FILTERS.set(0);
+            let result = store.search_entries(query, []).unwrap();
+            assert_eq!(SEARCH_FILTERS.get(), 1);
+            if term == "該当なし" {
+                assert!(result.entries.is_empty());
+                assert!(result.read_by_id.is_empty());
+            } else {
+                assert_eq!(
+                    result.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+                    [3, 1]
+                );
+                assert_eq!(
+                    result.read_by_id,
+                    HashMap::from([(1, false), (2, true), (3, false)])
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "手動の性能計測。通常のテストでは時間を評価しない"]
+    fn measure_search_entries() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 12000)
+             INSERT INTO entries (id, source_id, channel, external_id, title, first_seen_at,
+                                  updated_at, sort_at, body_text)
+             SELECT n, n % 24, 'news', n,
+                    CASE WHEN n <= 1 THEN '限定品' ELSE '' END ||
+                    CASE WHEN n <= 4999 THEN '抽選券' ELSE '' END ||
+                    CASE WHEN n <= 5000 THEN '交換券' ELSE '' END ||
+                    CASE WHEN n <= 5001 THEN '参加券' ELSE '' END,
+                    n, n, n, ? FROM seq",
+                ["ゲームのお知らせです。".repeat(32)],
+            )
+            .unwrap();
+        store.conn.execute_batch(
+            "INSERT INTO entries_fts(rowid, search) SELECT id, title || ' ' || body_text FROM entries;",
+        ).unwrap();
+
+        for term in [
+            "告知",
+            "限定品",
+            "抽選券",
+            "交換券",
+            "参加券",
+            "ゲ",
+            "ゲー",
+            "ゲーム",
+        ] {
+            for unread_only in [false, true] {
+                let query = EntryQuery {
+                    source_ids: Some((0..24).map(|i| i.to_string()).collect()),
+                    search: Some(term.into()),
+                    unread_only,
+                    ..EntryQuery::channel(Channel::News)
+                };
+                let mut timings = [Vec::new(), Vec::new()];
+                let mut searches = [0; 2];
+                for i in 0..9 {
+                    for index in [i % 2, 1 - i % 2] {
+                        SEARCH_FILTERS.set(0);
+                        let start = std::time::Instant::now();
+                        let entries = if index == 0 {
+                            let entries = store.query(&query).unwrap();
+                            if unread_only || entries.len() == query.limit {
+                                let mut all = query.clone();
+                                all.unread_only = false;
+                                std::hint::black_box(store.matching_read_states(&all).unwrap());
+                            }
+                            entries
+                        } else {
+                            store.search_entries(query.clone(), []).unwrap().entries
+                        };
+                        let elapsed = start.elapsed();
+                        searches[index] = SEARCH_FILTERS.get();
+                        if i >= 2 {
+                            timings[index].push(elapsed);
+                        }
+                        std::hint::black_box(entries);
+                    }
+                }
+                let [old, new] = timings.map(|mut runs| {
+                    runs.sort_unstable();
+                    runs[3]
+                });
+                eprintln!(
+                    "{term} 未読のみ {unread_only} 検索回数 {searches:?} 旧 {old:?} 新 {new:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -2766,12 +2766,16 @@ fn legacy_local_path(src: &str) -> Option<std::path::PathBuf> {
 
 /// 本文 HTML の `<img src>` を集める。
 pub fn image_sources(html: &str) -> Vec<String> {
+    image_sources_iter(html).collect()
+}
+
+/// 本文に現れる順に画像の URL を返す。先頭の画像だけが必要なら残りは走査しない。
+pub(crate) fn image_sources_iter(html: &str) -> impl Iterator<Item = String> + '_ {
     static SRC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"<img\b[^>]*?\bsrc="([^"]+)""#).expect("regex")
     });
     SRC.captures_iter(html)
         .map(|caps| gnn_core::text::decode_entities(&caps[1]))
-        .collect()
 }
 
 /// 下書きの画像のうち先読みするもの (キャッシュの鍵, 取りに行く URL)。鍵は、宣言
