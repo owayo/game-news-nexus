@@ -47,6 +47,52 @@ use crate::ui::theme::Palette;
 const SIDEBAR_WIDTH: f32 = 248.;
 const RAIL_WIDTH: f32 = 64.;
 
+/// お知らせと予定で共有する読み込みの状態。画面を開くまで最初の読み込みも待つ。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PageLoad {
+    #[default]
+    Deferred,
+    Hidden,
+    /// 非表示中に変わった行を出さず、読み直しを待つ。
+    Resuming,
+    /// 表示中の通常の更新では現在の行を出し続ける。
+    Loading,
+    Ready,
+}
+
+impl PageLoad {
+    /// 表示に戻り、保留していた読み込みがあれば true。
+    pub(super) fn set_visible(&mut self, visible: bool) -> bool {
+        use PageLoad::*;
+        let resume = visible && *self == Deferred;
+        *self = match (*self, visible) {
+            (Deferred, true) => Resuming,
+            (Hidden, true) => Ready,
+            (Ready, false) => Hidden,
+            (Loading | Resuming, false) => Deferred,
+            (state, _) => state,
+        };
+        resume
+    }
+
+    /// 非表示なら、何回呼ばれても次に表示したときの 1 回にまとめる。
+    pub(super) fn request(&mut self) -> bool {
+        use PageLoad::*;
+        *self = match *self {
+            Hidden | Deferred => Deferred,
+            Resuming => Resuming,
+            Ready | Loading => Loading,
+        };
+        *self != Deferred
+    }
+
+    pub(super) fn finish(&mut self) {
+        if matches!(self, Self::Loading | Self::Resuming) {
+            *self = Self::Ready;
+        }
+    }
+}
+
 pub struct Workspace {
     app: Entity<AppState>,
     page: Page,
@@ -106,7 +152,7 @@ impl Workspace {
             )
         });
 
-        Self {
+        let workspace = Self {
             app,
             page: view.page,
             news,
@@ -118,7 +164,9 @@ impl Workspace {
             games_scroll: UniformListScrollHandle::new(),
             _ticker: ticker,
             _subscriptions: subscriptions,
-        }
+        };
+        workspace.sync_visibility(cx);
+        workspace
     }
 
     /// ソース画面を出し、`id` のソースを選ぶ。開発用の `GNN_DEV_SOURCE` だけが使う
@@ -130,11 +178,19 @@ impl Workspace {
             .update(cx, |sources, cx| sources.select(id, window, cx));
     }
 
+    fn sync_visibility(&self, cx: &mut Context<Self>) {
+        self.news
+            .update(cx, |news, cx| news.set_visible(self.page == Page::News, cx));
+        self.agenda.update(cx, |agenda, cx| {
+            agenda.set_visible(self.page == Page::Agenda, cx)
+        });
+    }
+
     pub fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        if self.page == Page::News && page != Page::News {
-            self.news.update(cx, |news, cx| news.suspend_pickup(cx));
+        if self.page != page {
+            self.page = page;
+            self.sync_visibility(cx);
         }
-        self.page = page;
         self.app
             .update(cx, |app, _| app.remember_view(|view| view.page = page));
         cx.notify();

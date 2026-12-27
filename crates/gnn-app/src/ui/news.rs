@@ -49,6 +49,7 @@ use crate::ui::article::{ArticleEvent, ArticleView};
 use crate::ui::components::{EmptyState, MoreChip, ScheduleChip, SourceAvatar, segmented};
 use crate::ui::news_hero::{NewsHero, OpenPickup};
 use crate::ui::theme::Palette;
+use crate::ui::workspace::PageLoad;
 
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
 /// 一覧に読み込む記事の上限 (新しい順)。予定優先の記事と選択中の記事は、この外にあっても足す。
@@ -197,8 +198,31 @@ fn selection_after_reload(
         })
 }
 
+/// 再読込に失敗しても、購読をやめた・隠したソースの行は戻さない。
+/// 以前の一覧をそのまま使えるときは、スクロール位置も触らない。
+fn available_after_error(
+    entries: &[EntrySummary],
+    sources: &[String],
+) -> Option<Vec<EntrySummary>> {
+    let sources: HashSet<_> = sources.iter().collect();
+    if entries
+        .iter()
+        .all(|entry| sources.contains(&entry.source_id))
+    {
+        return None;
+    }
+    Some(
+        entries
+            .iter()
+            .filter(|entry| sources.contains(&entry.source_id))
+            .cloned()
+            .collect(),
+    )
+}
+
 pub struct NewsPage {
     app: Entity<AppState>,
+    load: PageLoad,
     article: Entity<ArticleView>,
     hero: Entity<NewsHero>,
     filter: Option<String>,
@@ -219,8 +243,8 @@ pub struct NewsPage {
     showing_article: bool,
     /// 見ている位置より上に入った新しい記事の数。
     new_above: usize,
-    /// 次の読み込みのあとで、選んだ記事が見えるところまでスクロールする (通知から開いたとき・開き直したとき)。
-    reveal_after_load: bool,
+    /// 次の読み込みのあとで見えるところまでスクロールする記事。復元時は本文もそのとき初めて開く。
+    reveal_after_load: Option<i64>,
     loaded: bool,
     list_focus: FocusHandle,
     list_state: ListState,
@@ -285,8 +309,9 @@ impl NewsPage {
                 }
             }),
         ];
-        let mut page = Self {
+        Self {
             app,
+            load: PageLoad::default(),
             article,
             hero,
             filter: None,
@@ -302,16 +327,14 @@ impl NewsPage {
             read_on_open: None,
             showing_article: false,
             new_above: 0,
-            reveal_after_load: false,
+            reveal_after_load: None,
             loaded: false,
             list_focus: cx.focus_handle(),
             list_state: ListState::new(0, ListAlignment::Top, px(600.)),
             load_task: Task::ready(()),
             search_task: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        page.reload(cx);
-        page
+        }
     }
 
     pub fn filter(&self) -> Option<&str> {
@@ -325,8 +348,15 @@ impl NewsPage {
             && self.query.trim().is_empty()
     }
 
-    pub(super) fn suspend_pickup(&self, cx: &mut Context<Self>) {
-        self.hero.update(cx, |hero, cx| hero.set_visible(false, cx));
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.load.set_visible(visible) {
+            self.reload(cx);
+        } else if !visible {
+            self.load_task = Task::ready(());
+            // 移動後に本文の読み込みが終わっても、表示していない記事を既読にしない。
+            self.read_on_open = None;
+            self.hero.update(cx, |hero, cx| hero.set_visible(false, cx));
+        }
     }
 
     /// 表示するソースを絞る。`None` はすべて。
@@ -385,12 +415,7 @@ impl NewsPage {
         self.set_filter(filter, window, cx);
         self.drop_unavailable_filter(window, cx);
         self.set_schedule_filter(schedule, cx);
-        if let Some(id) = selected {
-            self.selected = Some(id);
-            self.article.update(cx, |article, cx| article.show(id, cx));
-            self.reveal_after_load = true;
-            self.reload(cx);
-        }
+        self.reveal_after_load = selected;
     }
 
     /// 記事を開く。通知から呼ばれるので、絞り込みと検索を外してから選ぶ。
@@ -404,10 +429,9 @@ impl NewsPage {
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.article
             .update(cx, |article, cx| article.set_query("", cx));
-        self.selected = Some(entry_id);
-        self.reveal_after_load = true;
-        self.reload(cx);
+        self.reveal_after_load = Some(entry_id);
         self.select(entry_id, true, cx);
+        self.reload(cx);
         self.showing_article = true;
     }
 
@@ -417,11 +441,11 @@ impl NewsPage {
             let _ = this.update(cx, |this, cx| {
                 if this.query != query {
                     this.query = query;
-                    this.article
-                        .update(cx, |article, cx| article.set_query(&this.query, cx));
                     this.new_above = 0;
                     this.list_state.scroll_to(ListOffset::default());
                     this.reload(cx);
+                    this.article
+                        .update(cx, |article, cx| article.set_query(&this.query, cx));
                 }
             });
         });
@@ -466,6 +490,9 @@ impl NewsPage {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if !self.load.request() {
+            return;
+        }
         let app = self.app.read(cx);
         let services = app.services().clone();
         // 今日・明日の予定がある記事は、新しい順の上限の外にあっても一覧に足す
@@ -476,7 +503,7 @@ impl NewsPage {
         } else {
             Vec::new()
         };
-        let selected = self.selected;
+        let selected = self.selected.or(self.reveal_after_load);
         let query = self.entry_query(cx);
         self.load_task = cx.spawn(async move |this, cx| {
             let result = cx
@@ -486,6 +513,7 @@ impl NewsPage {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.load.finish();
                 match result {
                     Ok((entries, unread)) => {
                         this.search_unread = unread;
@@ -494,13 +522,22 @@ impl NewsPage {
                     Err(err) => {
                         // 読み込みの失敗を、選んだ記事が消えたとみなさない。
                         tracing::error!("記事を読めません: {err:#}");
+                        if let Some(sources) = this.entry_query(cx).source_ids
+                            && let Some(entries) = available_after_error(&this.entries, &sources)
+                        {
+                            this.search_unread = None;
+                            this.apply_entries(entries, cx);
+                        }
                         this.loaded = true;
                         cx.notify();
                         return;
                     }
                 }
                 this.loaded = true;
-                match selection_after_reload(this.selected, &this.entries, &this.rows) {
+                let reveal = this.reveal_after_load.take();
+                match selection_after_reload(this.selected.or(reveal), &this.entries, &this.rows) {
+                    // 通知・ピックアップから開いた直後の本文は、すでに show で読み込んでいる。
+                    Some(id) if this.selected == Some(id) && reveal == Some(id) => {}
                     Some(id) if this.selected == Some(id) => {
                         // 開いている記事に追記が入ったかもしれないので、本文も読み直す。
                         this.article.update(cx, |article, cx| article.refresh(cx));
@@ -512,7 +549,7 @@ impl NewsPage {
                         this.article.update(cx, |article, cx| article.clear(cx));
                     }
                 }
-                if std::mem::take(&mut this.reveal_after_load)
+                if reveal.is_some()
                     && let Some(position) = this.selected.and_then(|id| this.row_of(id))
                 {
                     this.list_state.scroll_to_reveal_item(position);
@@ -633,7 +670,7 @@ impl NewsPage {
         self.select(id, true, cx);
         self.showing_article = true;
         if outside_list {
-            self.reveal_after_load = true;
+            self.reveal_after_load = Some(id);
             self.reload(cx);
         }
     }
@@ -1329,6 +1366,14 @@ impl Focusable for NewsPage {
 
 impl Render for NewsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.load == PageLoad::Resuming {
+            // 復帰前の一覧は、購読や成人向け表示の設定がすでに変わっていることがある。
+            return div()
+                .size_full()
+                .track_focus(&self.list_focus)
+                .on_action(cx.listener(Self::on_focus_search))
+                .into_any_element();
+        }
         let layout = Layout::of(window);
         let narrow = !layout.side_by_side();
         let article_only = narrow && self.showing_article && self.selected.is_some();
@@ -1407,6 +1452,78 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn hidden_pages_wait_for_their_turn_and_read_the_latest_articles_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        let drafts = news_drafts(3);
+        let now = Utc::now();
+        let query = EntryQuery::channel(Channel::News);
+        store.import_legacy(&drafts[..1], now).unwrap();
+        let selected = store.query(&query).unwrap()[0].id;
+        let mut news = PageLoad::default();
+        let mut agenda = PageLoad::default();
+        // 設定画面で起動し、新着と予定の更新が交互に届く。
+        for draft in &drafts[1..] {
+            store
+                .import_legacy(std::slice::from_ref(draft), now)
+                .unwrap();
+            for _ in 0..2 {
+                assert!(!news.request());
+                assert!(!agenda.request());
+            }
+        }
+        assert!(news.set_visible(true));
+        assert!(news.request());
+        let (entries, _) = load_entries(&store, query, Vec::new(), Some(selected)).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            selection_after_reload(Some(selected), &entries, &[]),
+            Some(selected)
+        );
+        assert!(!store.entry(selected).unwrap().unwrap().summary.read);
+        news.finish();
+        assert!(!news.set_visible(true));
+        assert!(!news.set_visible(false));
+        assert!(agenda.set_visible(true));
+        assert!(agenda.request());
+        agenda.finish();
+        // 更新がなければ、戻っただけでは読み直さない。
+        assert!(!news.set_visible(true));
+        assert_eq!(news, PageLoad::Ready);
+    }
+
+    #[test]
+    fn leaving_a_loading_page_defers_the_next_read_until_it_is_visible() {
+        let mut page = PageLoad::default();
+        assert!(page.set_visible(true));
+        assert!(page.request());
+        page.finish();
+        assert!(page.request());
+        assert_eq!(page, PageLoad::Loading);
+        assert!(!page.set_visible(false));
+        page.finish();
+        assert!(page.set_visible(true));
+        assert!(page.request());
+        assert_eq!(page, PageLoad::Resuming);
+        assert!(!page.set_visible(true));
+        page.finish();
+        assert_eq!(page, PageLoad::Ready);
+    }
+
+    #[test]
+    fn failed_resume_does_not_restore_disabled_sources() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut drafts = news_drafts(2);
+        drafts[0].0 = "hidden".into();
+        store.import_legacy(&drafts, Utc::now()).unwrap();
+        let entries = store.query(&EntryQuery::channel(Channel::News)).unwrap();
+        let remaining = available_after_error(&entries, &["game".into()]).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].source_id, "game");
+        assert!(available_after_error(&remaining, &["game".into()]).is_none());
+        assert!(available_after_error(&remaining, &[]).unwrap().is_empty());
     }
 
     #[test]
