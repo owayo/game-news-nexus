@@ -178,9 +178,18 @@ impl CachingHttpClient {
         };
         let images = self.images.clone();
         let events = self.events.clone();
-        // 画像キャッシュの掃除なので、終わるときに待たない (切れても、壊れた画像がもう 1 回残るだけ)。
-        self.runtime.spawn_blocking(move || {
-            match images.discard_unverified(&repair.key, repair.generation, &repair.sha256) {
+        let stop = self.stop.clone();
+        self.runtime.spawn(async move {
+            let runtime = tokio::runtime::Handle::current();
+            let Some(discard) = stop
+                .run_until_cancelled(images.blocking(&runtime, &repair.key, move |images, key| {
+                    images.discard_unverified(key, repair.generation, &repair.sha256)
+                }))
+                .await
+            else {
+                return;
+            };
+            match discard {
                 // 先読みが同じバイト列を配信元と同じと確かめていた。取り直しても同じなので読み直さない。
                 Ok(Discard::Verified) => {}
                 Ok(discard) => {
@@ -469,13 +478,19 @@ enum Lookup {
     Miss,
 }
 
-fn lookup(images: &ImageCache, uri: &str) -> Lookup {
-    let CacheRead { generation, state } = images.read_checked(uri);
+async fn lookup(
+    images: &ImageCache,
+    runtime: &tokio::runtime::Handle,
+    uri: &str,
+) -> Result<Lookup> {
+    let CacheRead { generation, state } = images
+        .blocking(runtime, uri, |images, uri| Ok(images.read_checked(uri)))
+        .await?;
     let (bytes, sha256, verified) = match state {
         CacheState::Intact { bytes, sha256, .. } => (bytes, sha256, true),
         CacheState::Unverified { bytes, sha256 } => (bytes, sha256, false),
-        CacheState::Corrupted => return Lookup::Corrupted,
-        CacheState::Missing => return Lookup::Miss,
+        CacheState::Corrupted => return Ok(Lookup::Corrupted),
+        CacheState::Missing => return Ok(Lookup::Miss),
     };
     let served = Served {
         key: ImageCache::normalize(uri),
@@ -484,7 +499,7 @@ fn lookup(images: &ImageCache, uri: &str) -> Lookup {
         verified,
         reported: false,
     };
-    Lookup::Hit(bytes, served)
+    Ok(Lookup::Hit(bytes, served))
 }
 
 fn ok(bytes: Vec<u8>) -> Result<Response<AsyncBody>> {
@@ -525,7 +540,7 @@ impl HttpClient for CachingHttpClient {
                 bail!("画像の取得 (GET) だけを受け付けます: {method} {uri}");
             }
             let mut fetch_url = None;
-            let result = match lookup(&images, &uri) {
+            let result = match lookup(&images, &runtime, &uri).await? {
                 Lookup::Hit(bytes, served) => Ok((bytes, served)),
                 // 旧形式の画像は取り直せないので、捨てずに残す (照らして合わないバイト列は gpui に渡さない)。
                 Lookup::Corrupted if is_legacy(&uri) => {
@@ -541,7 +556,10 @@ impl HttpClient for CachingHttpClient {
                 found => {
                     // 書いたあとで壊れた画像は捨てて、キャッシュにないときと同じ道で取り直す。
                     if matches!(found, Lookup::Corrupted) {
-                        match images.discard_corrupted(&uri) {
+                        match images
+                            .blocking(&runtime, &uri, ImageCache::discard_corrupted)
+                            .await
+                        {
                             Ok(true) => tracing::info!(
                                 "壊れていたキャッシュの画像を捨てて取り直します: {uri}"
                             ),
@@ -569,7 +587,7 @@ impl HttpClient for CachingHttpClient {
                     fetch_url = url;
                     // 取れた画像か、取っているあいだに先読みが入れた画像を、キャッシュから照らして返す (取れた
                     // 画像がほかの書き込みに負けて入らなかったときは、今入っているものを返す)。
-                    match (lookup(&images, &uri), fetched) {
+                    match (lookup(&images, &runtime, &uri).await?, fetched) {
                         (Lookup::Hit(bytes, served), _) => Ok((bytes, served)),
                         (_, Ok(())) => {
                             Err(ImageFetchError::Cache(anyhow!("入れた画像を読めません")))
@@ -681,15 +699,25 @@ async fn fetch(
         let fetch_url = fetch_url.clone();
         let stop = stop.clone();
         runtime.spawn(async move {
-            // 取り消すのは runtime の上で行う (待つ側を落としても、通信は止まらないため)。取り消したら
-            // キャッシュにも書かない (書くのは取れたあとなので)。
-            stop.run_until_cancelled(gnn_fetch::image_cache::fetch_image(
-                &client,
-                &images,
-                &fetch_url,
-                &key,
-                crate::services::MAX_IMAGE_BYTES,
-            ))
+            // 待つ側を落としても通信は止まらないため、runtime 上で取り消す。
+            // 通信中に取り消したらキャッシュには書かない。開始済みの書き込みは shutdown_io が待つ。
+            stop.run_until_cancelled(async {
+                let Some(_missing) = images
+                    .reserve_missing(&key)
+                    .await
+                    .map_err(ImageFetchError::Cache)?
+                else {
+                    return Ok(gnn_fetch::image_cache::Refreshed::Unchanged);
+                };
+                gnn_fetch::image_cache::fetch_image(
+                    &client,
+                    &images,
+                    &fetch_url,
+                    &key,
+                    crate::services::MAX_IMAGE_BYTES,
+                )
+                .await
+            })
             .await
         })
     };
@@ -836,6 +864,18 @@ mod tests {
 
     fn failure(setup: &Setup, uri: &str) -> Option<Failure> {
         setup.client.loads.lock().failures.get(uri).copied()
+    }
+
+    #[test]
+    fn cache_hits_work_outside_the_tokio_runtime() {
+        let setup = Setup::new(true);
+        let uri = "https://cdn.example.com/image.png";
+        setup.images.write(uri, PNG).unwrap();
+        let request = http::Request::get(uri).body(AsyncBody::empty()).unwrap();
+        // gpui が send の future を進めるスレッドには Tokio のランタイムがない。
+        let response = futures::executor::block_on(setup.client.send(request)).unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(served(&setup, uri).unwrap().verified);
     }
 
     #[test]

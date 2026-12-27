@@ -86,6 +86,8 @@ const IMAGE_RETRY_BASE: StdDuration = StdDuration::from_secs(30 * 60);
 const IMAGE_RETRY_MAX: StdDuration = StdDuration::from_secs(24 * 3600);
 /// 先読みで同時に取る画像の数。
 const IMAGE_PREFETCH_CONCURRENCY: usize = 4;
+/// 定期・手動の取得を合わせて先読みを引き受ける枚数 (通信中も含む)。
+const IMAGE_PREFETCH_LIMIT: usize = 1024;
 /// 取得 URL で取れなかった本文の画像を取り直すときに、詳細を取り直す記事の数 (画像ごと)。
 const RECOVERY_HOLDERS_PER_IMAGE: usize = 3;
 /// 取り直し 1 回で、詳細を取り直す記事の数の上限。
@@ -248,6 +250,9 @@ enum Pause {
 #[cfg(test)]
 type PauseHook = Arc<dyn Fn(Pause) + Send + Sync>;
 
+#[cfg(test)]
+type PrefetchProbe = (flume::Sender<String>, flume::Receiver<()>);
+
 /// 取得中の印 (`Inner::running`)。落とすと外す (取り消したとき・始めなかったときも残らない)。
 struct Running {
     services: Services,
@@ -274,6 +279,13 @@ struct Inner {
     running: Mutex<HashSet<String>>,
     /// 同時に取得するソースの数を、手動の取得と定期の取得をまとめて抑える。
     permits: Mutex<(usize, Arc<Semaphore>)>,
+    /// 取り直しを含め、どのソースからの画像も同じ通信枠を使う。
+    image_permits: Semaphore,
+    /// 先読みを引き受けた画像。別の巡回やソースが同じ鍵を重ねて並べないようにする。
+    prefetch_keys: Mutex<HashSet<String>>,
+    prefetch_released: Notify,
+    #[cfg(test)]
+    prefetch_probe: RwLock<Option<PrefetchProbe>>,
     wake: Notify,
     /// 使うソースを決め直すたびに進める。取得中のソースが外れたら取り消すために見る
     /// ([`Services::source_removed`])。
@@ -354,9 +366,18 @@ impl ImageFailure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefetchMode {
+    /// 通常の巡回。画像が揃う前に記事を通知する。
+    Background,
+    /// 画像の復旧判定と --fetch-once は、画像が揃うまで待つ。
+    Wait,
+}
+
 /// 1 つのソースの取得の頼み。
 struct FetchJob {
     source: ResolvedSource,
+    prefetch: PrefetchMode,
     /// 予定の近いメンテナンスの記事のほかに、詳細を取り直す記事の外部 ID
     /// (取得 URL で取れなかった本文の画像を持つ記事)。
     recheck: HashSet<String>,
@@ -366,6 +387,7 @@ impl From<ResolvedSource> for FetchJob {
     fn from(source: ResolvedSource) -> Self {
         Self {
             source,
+            prefetch: PrefetchMode::Background,
             recheck: HashSet::new(),
         }
     }
@@ -593,6 +615,11 @@ impl Services {
                 shared: RwLock::new(shared),
                 running: Mutex::new(HashSet::new()),
                 permits: Mutex::new((0, Arc::new(Semaphore::new(1)))),
+                image_permits: Semaphore::new(IMAGE_PREFETCH_CONCURRENCY),
+                prefetch_keys: Mutex::default(),
+                prefetch_released: Notify::new(),
+                #[cfg(test)]
+                prefetch_probe: RwLock::default(),
                 wake: Notify::new(),
                 sources_version: tokio::sync::watch::channel(0).0,
                 analysis_wake: Notify::new(),
@@ -1126,7 +1153,15 @@ impl Services {
                 .filter(|source| source.enabled)
                 .collect();
             let (outcomes, _) = services
-                .run_cycle_inner(sources.into_iter().map(FetchJob::from).collect())
+                .run_cycle_inner(
+                    sources
+                        .into_iter()
+                        .map(|source| FetchJob {
+                            prefetch: PrefetchMode::Wait,
+                            ..FetchJob::from(source)
+                        })
+                        .collect(),
+                )
                 .await;
             // 画面なしでも、取得した記事の予定を読んでおく (次に画面を開いたときにすぐ出せるように)。
             services.drain_analysis().await;
@@ -1163,15 +1198,18 @@ impl Services {
         // 動いている処理が抜けるのを待つ。待つ係は runtime の上で動かし、待つ処理には数えない。
         let (done, finished) = flume::bounded(1);
         let tasks = self.0.tasks.clone();
+        let images = self.0.images.clone();
         self.0.runtime.spawn(async move {
             tasks.wait().await;
+            // 取得を取り消しても、既に始まった画像の置き換えは同じ期限内で待つ。
+            images.shutdown_io().await;
             let _ = done.send(());
         });
         let tasks_finished = finished.recv_deadline(deadline).is_ok();
         let seconds = timeout.as_secs_f32();
         if !tasks_finished {
             tracing::warn!(
-                "{seconds} 秒たっても取得か予定の読み取りが終わらないため、待たずに終わります"
+                "{seconds} 秒たっても取得・予定の読み取り・画像の処理が終わらないため、待たずに終わります"
             );
         }
 
@@ -1352,9 +1390,13 @@ impl Services {
     /// 取得する。取得したソースの結果と、保存期間を過ぎて消した記事の数を返す。
     async fn run_cycle_inner(&self, jobs: Vec<FetchJob>) -> (Vec<FetchOutcome>, usize) {
         let settings = self.settings();
-        let semaphore = self.permits(settings.concurrency);
         let mut handles = Vec::new();
-        for FetchJob { source, recheck } in jobs {
+        for FetchJob {
+            source,
+            recheck,
+            prefetch,
+        } in jobs
+        {
             if !self.0.running.lock().insert(source.id().to_string()) {
                 continue;
             }
@@ -1363,14 +1405,12 @@ impl Services {
                 id: source.id().to_string(),
             };
             let services = self.clone();
-            let semaphore = semaphore.clone();
             let settings = settings.clone();
             let handle = self.spawn(async move {
                 let _running = running;
-                // 終わる途中なら、順番を待っている取得は始めない。
-                let permit = services.unless_stopped(semaphore.acquire_owned()).await?;
-                let _permit = permit.ok();
-                services.fetch_source(&source, &settings, recheck).await
+                services
+                    .fetch_source(&source, &settings, recheck, prefetch)
+                    .await
             });
             handles.extend(handle);
         }
@@ -1403,7 +1443,10 @@ impl Services {
         resolved: &ResolvedSource,
         settings: &AppSettings,
         extra_recheck: HashSet<String>,
+        prefetch: PrefetchMode,
     ) -> Option<FetchOutcome> {
+        let semaphore = self.permits(settings.concurrency);
+        let permit = self.unless_stopped(semaphore.acquire()).await?.ok()?;
         // 順番待ちを抜けたところで合図が来ていたら、始めない。
         if self.stopping() {
             return None;
@@ -1568,20 +1611,6 @@ impl Services {
             self.wake_analysis();
         }
 
-        // 終わる途中なら、画像の先読みはしない (取得中のものも取り消す)。保存は済んでいるので、
-        // 取得そのものは取り消さない。
-        if known.is_ok()
-            && let Some(prefetched) = self
-                .unless_stopped(self.prefetch_images(source, &images, &output.drafts))
-                .await
-            && (!prefetched.available.is_empty() || !prefetched.changed.is_empty())
-        {
-            let _ = self.0.events.send(ServiceEvent::ImagesCached {
-                available: prefetched.available,
-                changed: prefetched.changed,
-            });
-        }
-
         let summary = FetchSummary {
             source_id: source.id.clone(),
             status,
@@ -1595,6 +1624,12 @@ impl Services {
             .0
             .events
             .send(ServiceEvent::FetchFinished(summary.clone()));
+        // 保存した記事を表示し、次のソースも取得できるようにしてから画像を調べる。
+        drop(permit);
+        if known.is_ok() && !self.stopping() {
+            let targets = prefetch_targets(&images, &output.drafts);
+            self.schedule_prefetch(source, targets, prefetch).await;
+        }
         // 新着の通知に使う。初めて取得したソース (保存済みの記事がない) の記事は知らせない
         // (on にしたばかりのゲームや、成人向けの版に切り替えたばかりの版の記事を、まとめて知らせない)。
         let first_fetch = !known.as_ref().is_ok_and(|known| !known.is_empty());
@@ -1628,16 +1663,17 @@ impl Services {
     /// 配信元で差し替わっていれば入れ直す (参照は鍵が変わらず、URL が同じまま中身を差し替える配信元もある)。
     /// キャッシュにない画像を先に取り、確かめ直しはそのあとで、上限は [`select_prefetch`] が決める。
     /// 取れなかった画像は [`ImageFailure`] に残し、確かめ直しを待たせる。
-    async fn prefetch_images(
+    async fn schedule_prefetch(
         &self,
         source: &SourceConfig,
-        identity: &ImageIdentity,
-        drafts: &[EntryDraft],
-    ) -> PrefetchReport {
-        let source_id = source.id.as_str();
+        targets: Vec<(String, String)>,
+        mode: PrefetchMode,
+    ) {
+        if targets.is_empty() && source.icon.is_none() {
+            return;
+        }
         let services = self.clone();
         let icon = source.icon.clone();
-        let targets = prefetch_targets(identity, drafts);
         let failures: HashMap<String, ImageFailure> = {
             let failures = self.0.image_failures.lock();
             targets
@@ -1646,7 +1682,7 @@ impl Services {
                 .collect()
         };
         // キャッシュのファイルの時刻と大きさを読むだけだが、ほかの処理と同じく終わるときに待つ処理に数える。
-        let plan = self
+        let Ok((plan, reservation)) = self
             .0
             .tasks
             .spawn_blocking_on(
@@ -1654,27 +1690,79 @@ impl Services {
                     let now = SystemTime::now();
                     let mut plan =
                         select_prefetch(services.images(), targets, now, &failures, Instant::now());
-                    if let Some(icon) = icon {
+                    let mut reservation = PrefetchReservation::new(&services);
+                    let background = mode == PrefetchMode::Background;
+                    // アイコンの分を先に確保する。満杯なら今日の確認に数えない。
+                    let icon_key = icon.as_deref().map(|url| ImageCache::normalize(url.trim()));
+                    let admitted_icon = icon_key
+                        .as_ref()
+                        .filter(|key| !background || reservation.reserve(key));
+                    if let Some(key) = admitted_icon {
                         services.plan_icon(
                             &mut plan,
-                            &icon,
+                            key,
                             DateTime::<Local>::from(now).date_naive(),
                         );
                     }
-                    plan
+                    if background {
+                        // 未取得を優先し、入り切らない分は次の巡回で調べ直す。
+                        let mut admit = |(key, _): &(String, String)| {
+                            admitted_icon == Some(key) || reservation.reserve(key)
+                        };
+                        plan.missing.retain(&mut admit);
+                        plan.stale.retain(admit);
+                    }
+                    (plan, reservation)
                 },
                 self.0.runtime.handle(),
             )
             .await
-            .unwrap_or_default();
+        else {
+            return;
+        };
+        if plan.missing.is_empty() && plan.stale.is_empty() {
+            return;
+        }
+        // 待ち行列に残すのは鍵と取得 URL だけ。終了とソースの削除は、通信枠の待機中にも受け付ける。
+        let services = self.clone();
+        let source_id = source.id.clone();
+        let work = async move {
+            let _reservation = reservation;
+            let prefetched = tokio::select! {
+                biased;
+                () = services.0.stop.cancelled() => return,
+                () = services.source_removed(&source_id) => return,
+                report = services.prefetch_images(&source_id, plan, mode) => report,
+            };
+            if !prefetched.available.is_empty() || !prefetched.changed.is_empty() {
+                let _ = services.0.events.send(ServiceEvent::ImagesCached {
+                    available: prefetched.available,
+                    changed: prefetched.changed,
+                });
+            }
+        };
+        match mode {
+            PrefetchMode::Background => {
+                self.spawn(work);
+            }
+            PrefetchMode::Wait => work.await,
+        }
+    }
+
+    async fn prefetch_images(
+        &self,
+        source_id: &str,
+        plan: PrefetchPlan,
+        mode: PrefetchMode,
+    ) -> PrefetchReport {
         let mut report = PrefetchReport::default();
         let (missing, stale) = (plan.missing.len(), plan.stale.len());
         let mut failed = 0;
-        for batch in [plan.missing, plan.stale] {
+        for (batch, only_missing) in [(plan.missing, true), (plan.stale, false)] {
             if batch.is_empty() {
                 continue;
             }
-            let results = self.download_images(batch).await;
+            let results = self.download_images(batch, only_missing, mode).await;
             let now = Instant::now();
             let mut failures = self.0.image_failures.lock();
             for (key, url, result) in results {
@@ -1744,6 +1832,8 @@ impl Services {
     async fn download_images(
         &self,
         targets: Vec<(String, String)>,
+        only_missing: bool,
+        mode: PrefetchMode,
     ) -> Vec<(String, String, Result<Refreshed, ImageFetchError>)> {
         let client = self.http_client();
         let images = self.0.images.clone();
@@ -1752,6 +1842,37 @@ impl Services {
                 let client = client.clone();
                 let images = images.clone();
                 async move {
+                    // 復旧と --fetch-once は、先読みと重なっても飛ばさずに完了を確かめる。
+                    // 通信枠を取ってから待つと、先読みのほうがその枠を取れなくなる。
+                    let _reservation = if mode == PrefetchMode::Wait {
+                        Some(PrefetchReservation::wait(self, &key).await)
+                    } else {
+                        None
+                    };
+                    let _permit = self
+                        .0
+                        .image_permits
+                        .acquire()
+                        .await
+                        .expect("画像の通信枠は閉じない");
+                    // 待っている間に画面から取得済みなら、同じ画像をもう一度取りに行かない。
+                    let _missing = if only_missing {
+                        match images.reserve_missing(&key).await {
+                            Ok(Some(guard)) => Some(guard),
+                            Ok(None) => return (key, url, Ok(Refreshed::Unchanged)),
+                            Err(err) => return (key, url, Err(ImageFetchError::Cache(err))),
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(test)]
+                    {
+                        let probe = self.0.prefetch_probe.read().clone();
+                        if let Some((started, release)) = probe {
+                            let _ = started.send(key.clone());
+                            let _ = release.recv_async().await;
+                        }
+                    }
                     let result = download_image(&client, &images, &url, &key).await;
                     (key, url, result)
                 }
@@ -1979,6 +2100,7 @@ impl Services {
         let outcomes = self
             .run_cycle(vec![FetchJob {
                 source: source.clone(),
+                prefetch: PrefetchMode::Wait,
                 recheck: plan.recheck.clone(),
             }])
             .await;
@@ -2120,7 +2242,11 @@ impl Services {
         if attempts.is_empty() {
             return items;
         }
-        let results = self.download_images(attempts).await;
+        let results = tokio::select! {
+            biased;
+            () = self.source_removed(source_id) => return Vec::new(),
+            results = self.download_images(attempts, true, PrefetchMode::Wait) => results,
+        };
         let mut available = Vec::new();
         {
             let now = Instant::now();
@@ -2818,14 +2944,16 @@ pub(crate) fn image_sources_iter(html: &str) -> impl Iterator<Item = String> + '
 /// 下書きの画像のうち先読みするもの (キャッシュの鍵, 取りに行く URL)。鍵は、宣言
 /// (`url_identity.images`) に合う画像なら保存する本文と同じ参照、ほかは URL そのもの。同じ鍵は 1 つにする。
 pub fn prefetch_targets(identity: &ImageIdentity, drafts: &[EntryDraft]) -> Vec<(String, String)> {
-    let mut targets: Vec<(String, String)> = Vec::new();
+    // 最初に現れた位置を鍵ごとに記録する。長い鍵を複製せず、最後に表から出力へ移す。
+    let mut positions = HashMap::new();
+    let mut targets = Vec::new();
     for draft in drafts {
         let urls = draft.image_url.iter().cloned().chain(
             draft
                 .body_html
                 .as_deref()
-                .map(image_sources)
-                .unwrap_or_default(),
+                .into_iter()
+                .flat_map(image_sources_iter),
         );
         for url in urls {
             // 保存済みの参照 (詳細を取り直さなかった記事の画像) や旧形式の画像は、ここでは取れない。
@@ -2833,12 +2961,67 @@ pub fn prefetch_targets(identity: &ImageIdentity, drafts: &[EntryDraft]) -> Vec<
                 continue;
             }
             let key = identity.identify(&url).into_owned();
-            if !targets.iter().any(|(known, _)| *known == key) {
-                targets.push((key, url));
+            if let std::collections::hash_map::Entry::Vacant(slot) = positions.entry(key) {
+                slot.insert(targets.len());
+                targets.push((String::new(), url));
             }
         }
     }
+    for (key, index) in positions {
+        targets[index].0 = key;
+    }
     targets
+}
+
+/// 通信を取り消したときも、待ち行列に持っている鍵をすべて返す。
+struct PrefetchReservation {
+    services: Services,
+    keys: Vec<String>,
+}
+
+impl PrefetchReservation {
+    fn new(services: &Services) -> Self {
+        Self {
+            services: services.clone(),
+            keys: Vec::new(),
+        }
+    }
+
+    fn reserve(&mut self, key: &str) -> bool {
+        let key = ImageCache::normalize(key);
+        let mut pending = self.services.0.prefetch_keys.lock();
+        if pending.len() >= IMAGE_PREFETCH_LIMIT || !pending.insert(key.clone()) {
+            return false;
+        }
+        self.keys.push(key);
+        true
+    }
+
+    async fn wait(services: &Services, key: &str) -> Self {
+        let mut reservation = Self::new(services);
+        loop {
+            // 空きを調べる前に合図を用意する。調べてから await するまでの解放も見落とさない。
+            let released = services.0.prefetch_released.notified();
+            if reservation.reserve(key) {
+                return reservation;
+            }
+            released.await;
+        }
+    }
+}
+
+impl Drop for PrefetchReservation {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut pending = self.services.0.prefetch_keys.lock();
+        for key in &self.keys {
+            pending.remove(key);
+        }
+        drop(pending);
+        self.services.0.prefetch_released.notify_waiters();
+    }
 }
 
 /// 先読みで入れた・入れ直した画像の鍵。
@@ -3237,6 +3420,82 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_keeps_first_url_and_order_across_articles() {
+        let identity = signed_images();
+        let mut inputs = Vec::new();
+        let mut expected = Vec::new();
+        for i in (0..128).rev() {
+            let url = format!("https://cdn.example.com/secure/{i}.png?s=first");
+            let mut article = draft(
+                &i.to_string(),
+                "告知",
+                &format!(r#"<img src="https://cdn.example.com/secure/{i}.png?s=second">"#),
+            );
+            article.image_url = Some(url.clone());
+            expected.push((identity.reference(&url).unwrap(), url));
+            inputs.push(article);
+        }
+        // 既出の画像が後の記事に別の署名で現れても、最初に見た順と取得先を保つ。
+        inputs.push(draft(
+            "again",
+            "追記",
+            r#"<img src="https://cdn.example.com/secure/127.png?s=third">"#,
+        ));
+        assert_eq!(prefetch_targets(&identity, &inputs), expected);
+    }
+
+    #[test]
+    #[ignore = "画像の先読み候補を集める時間を比較する"]
+    fn benchmark_prefetch_targets() {
+        let identity = ImageIdentity::default();
+        for count in [10, 1_000, 4_000] {
+            for distinct in [count, count / 10] {
+                let html: String = (0..count)
+                    .map(|i| {
+                        format!(
+                            r#"<img src="https://example.com/image/{:05}.jpg">"#,
+                            i % distinct
+                        )
+                    })
+                    .collect();
+                let inputs = [draft("1", "告知", &html)];
+                // 変更前はすべての既出キーを順に調べていた。入力は本文画像のみ。
+                let linear = || {
+                    let mut targets = Vec::new();
+                    for url in image_sources(&html) {
+                        if !url.starts_with("http") || ImageCache::is_internal(&url) {
+                            continue;
+                        }
+                        let key = identity.identify(&url).into_owned();
+                        if !targets.iter().any(|(known, _)| *known == key) {
+                            targets.push((key, url));
+                        }
+                    }
+                    targets
+                };
+                let indexed = || prefetch_targets(&identity, &inputs);
+                assert_eq!(linear(), indexed());
+                let median = |run: &dyn Fn() -> Vec<(String, String)>| {
+                    let mut times = [StdDuration::ZERO; 7];
+                    for elapsed in &mut times {
+                        let start = Instant::now();
+                        let targets = run();
+                        *elapsed = start.elapsed();
+                        assert_eq!(targets.len(), distinct);
+                    }
+                    times.sort_unstable();
+                    times[3]
+                };
+                eprintln!(
+                    "{count} 枚、{distinct} 種類　線形探索 {:?}、ハッシュ表 {:?}",
+                    median(&linear),
+                    median(&indexed)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn checks_icons_once_per_local_day_even_without_new_articles() {
         let (_dir, services, _events) = offline_services();
         let url = "https://example.com/icon.png?v=1";
@@ -3286,6 +3545,268 @@ mod tests {
         let mut plan = PrefetchPlan::default();
         services.plan_icon(&mut plan, &next, today);
         assert_eq!(plan.missing, [(next.clone(), next)]);
+    }
+
+    /// 通信の枠を取ったところで、テストからの合図まで応答を保留する。
+    fn hold_prefetch(services: &Services) -> (flume::Receiver<String>, flume::Sender<()>) {
+        let (sent, started) = flume::unbounded();
+        let (release, wait) = flume::unbounded();
+        *services.0.prefetch_probe.write() = Some((sent, wait));
+        (started, release)
+    }
+
+    fn two_feeds(services: &Services) -> flume::Receiver<Instant> {
+        use std::io::{Read as _, Write as _};
+
+        services.0.shared.write().settings.concurrency = 1;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        add_local_feed(services, "first", port);
+        let mut source = news_source(services).config;
+        source.icon = Some("http://127.0.0.1/icon.png".into());
+        services
+            .save_local_source("first", &source.to_yaml().unwrap(), true)
+            .unwrap();
+        add_local_feed(services, "second", port);
+        let (requested, requests) = flume::unbounded();
+        std::thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                let _ = requested.send(Instant::now());
+                let body = if index == 0 {
+                    (0..6)
+                        .map(|i| format!(r#"<img src="http://127.0.0.1/{i}.png">"#))
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
+                let feed = format!(
+                    r#"<rss version="2.0"><channel><title>Game</title>
+                    <item><title>News</title><guid>1</guid>
+                    <description><![CDATA[{body}]]></description></item></channel></rss>"#
+                );
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}", feed.len()).unwrap();
+            }
+        });
+        requests
+    }
+
+    fn wait_for_fetch(events: &flume::Receiver<ServiceEvent>, id: &str, notify: bool) -> Instant {
+        let deadline = Instant::now() + WATCHDOG;
+        let mut saved = None;
+        loop {
+            match events.recv_deadline(deadline).unwrap() {
+                ServiceEvent::FetchFinished(summary) => {
+                    assert_eq!(summary.source_id, id);
+                    assert_eq!(summary.status, RunStatus::Ok);
+                    assert_eq!(summary.added, 1);
+                    saved = Some(Instant::now());
+                }
+                ServiceEvent::CycleFinished { added, .. } => {
+                    if notify {
+                        assert_eq!(added.len(), 1);
+                        assert_eq!(added[0].source_id, id);
+                        assert_eq!(added[0].title, "News");
+                    } else {
+                        assert!(added.is_empty(), "初回は通知しない");
+                    }
+                    return saved.expect("巡回完了の前に一覧を更新する");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn prefetch_does_not_hold_articles_or_delay_the_next_fetch() {
+        let (_dir, services, events) = offline_services();
+        let requests = two_feeds(&services);
+        let (started, _release) = hold_prefetch(&services);
+        // 先に記事のあるソースだけ、画像の完了前にも新着を知らせる。
+        services
+            .with_store(|store| {
+                store.import_legacy(
+                    &[("first".into(), draft("old", "以前", "本文"))],
+                    Utc::now(),
+                )
+            })
+            .unwrap();
+        services.fetch_now(Some(vec!["first".into()]));
+        requests.recv_timeout(WATCHDOG).unwrap();
+        let keys: HashSet<_> = (0..IMAGE_PREFETCH_CONCURRENCY)
+            .map(|_| started.recv_timeout(WATCHDOG).unwrap())
+            .collect();
+        assert!(keys.contains("http://127.0.0.1/icon.png"));
+        assert_eq!(keys.len(), IMAGE_PREFETCH_CONCURRENCY);
+        wait_for_fetch(&events, "first", true);
+        assert_eq!(
+            services
+                .with_store(|store| store.entry_counts(Channel::News))
+                .unwrap()["first"],
+            2
+        );
+        // 先読みがまだ応答していないまま、唯一の取得枠で次のソースに要求する。
+        services.fetch_now(Some(vec!["second".into()]));
+        requests.recv_timeout(WATCHDOG).unwrap();
+        wait_for_fetch(&events, "second", false);
+        assert!(services.shutdown(LONG));
+        assert!(services.0.tasks.is_empty());
+        assert_eq!(
+            services.0.image_permits.available_permits(),
+            IMAGE_PREFETCH_CONCURRENCY
+        );
+    }
+
+    /// 同じ 2 ソースと 200 ms の画像待ちを使い、旧処理の待ち合わせを模した場合とも比較する。
+    /// 旧処理のバイナリを動かすものではない。開始・終了の順序は別のテストで合図を使って確かめる。
+    #[test]
+    #[ignore = "画像待ちによる一覧反映と次の要求の遅れを測る"]
+    fn measure_prefetch_latency() {
+        for wait in [true, false] {
+            let (_dir, services, events) = offline_services();
+            let requests = two_feeds(&services);
+            let (started, release) = hold_prefetch(&services);
+            services.fetch_now(Some(vec!["first".into()]));
+            let first = requests.recv_timeout(WATCHDOG).unwrap();
+            for _ in 0..IMAGE_PREFETCH_CONCURRENCY {
+                started.recv_timeout(WATCHDOG).unwrap();
+            }
+            let active = IMAGE_PREFETCH_CONCURRENCY - services.0.image_permits.available_permits();
+            let pending = services.0.prefetch_keys.lock().len() - active;
+            let answer = std::thread::spawn(move || {
+                std::thread::sleep(StdDuration::from_millis(200));
+                drop(release);
+            });
+            if wait {
+                wait_until(|| services.0.prefetch_keys.lock().is_empty());
+            }
+            let visible = wait_for_fetch(&events, "first", false) - first;
+            let cycle = first.elapsed();
+            services.fetch_now(Some(vec!["second".into()]));
+            let next = requests.recv_timeout(WATCHDOG).unwrap() - first;
+            wait_for_fetch(&events, "second", false);
+            answer.join().unwrap();
+            eprintln!(
+                "画像完了まで保留={wait} 一覧反映={visible:?} 巡回完了={cycle:?} 次の要求={next:?} 同時通信={active} 待機={pending}"
+            );
+            assert!(services.shutdown(LONG));
+        }
+    }
+
+    #[test]
+    fn fetch_once_waits_for_prefetch_after_both_articles_are_saved() {
+        let (_dir, services, events) = offline_services();
+        let requests = two_feeds(&services);
+        let (started, release) = hold_prefetch(&services);
+        let (finished, done) = flume::bounded(1);
+        let worker = services.clone();
+        let handle = std::thread::spawn(move || {
+            finished.send(worker.fetch_once_blocking()).unwrap();
+        });
+        for _ in 0..2 {
+            requests.recv_timeout(WATCHDOG).unwrap();
+        }
+        started.recv_timeout(WATCHDOG).unwrap();
+        let deadline = Instant::now() + WATCHDOG;
+        let mut saved = HashSet::new();
+        while saved.len() < 2 {
+            if let ServiceEvent::FetchFinished(summary) = events.recv_deadline(deadline).unwrap() {
+                assert_eq!(summary.status, RunStatus::Ok);
+                saved.insert(summary.source_id);
+            }
+        }
+        assert!(matches!(done.try_recv(), Err(flume::TryRecvError::Empty)));
+        drop(release);
+        assert_eq!(done.recv_timeout(WATCHDOG).unwrap().len(), 2);
+        handle.join().unwrap();
+        assert!(services.0.prefetch_keys.lock().is_empty());
+        assert_eq!(
+            services.0.image_permits.available_permits(),
+            IMAGE_PREFETCH_CONCURRENCY
+        );
+        assert!(services.shutdown(LONG));
+    }
+
+    fn test_images(start: usize, count: usize) -> Vec<(String, String)> {
+        (start..start + count)
+            .map(|i| {
+                let url = format!("http://127.0.0.1/{i}.png");
+                (url.clone(), url)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prefetch_waits_for_existing_request_and_skips_images_cached_while_queued() {
+        let (_dir, services, _events) = offline_services();
+        let (started, _release) = hold_prefetch(&services);
+        let key = "http://127.0.0.1/0.png";
+        services.runtime().block_on(async {
+            let mut held = PrefetchReservation::new(&services);
+            assert!(held.reserve(&format!("{key}#article")));
+            let mut recovery = std::pin::pin!(services.download_images(
+                test_images(0, 1),
+                true,
+                PrefetchMode::Wait,
+            ));
+            assert!(futures::poll!(recovery.as_mut()).is_pending());
+            assert_eq!(
+                services.0.image_permits.available_permits(),
+                IMAGE_PREFETCH_CONCURRENCY
+            );
+            services.images().write(key, b"cached").unwrap();
+            drop(held);
+            let results = tokio::time::timeout(WATCHDOG, recovery).await.unwrap();
+            assert!(matches!(results[0].2, Ok(Refreshed::Unchanged)));
+        });
+        assert!(started.try_recv().is_err());
+        assert!(services.0.prefetch_keys.lock().is_empty());
+        assert!(services.shutdown(LONG));
+    }
+
+    #[test]
+    fn prefetch_is_bounded_across_sources_and_cancelled_when_removed() {
+        let (_dir, services, _events) = offline_services();
+        add_local_feed(&services, "first", 1);
+        add_local_feed(&services, "second", 1);
+        let (started, _release) = hold_prefetch(&services);
+        let first = news_source(&services);
+        let second = services
+            .sources()
+            .into_iter()
+            .find(|source| source.id() == "second")
+            .unwrap();
+        services.runtime().block_on(async {
+            services
+                .schedule_prefetch(&first.config, test_images(0, 2), PrefetchMode::Background)
+                .await;
+            services
+                .schedule_prefetch(
+                    &second.config,
+                    test_images(0, IMAGE_PREFETCH_LIMIT + 1),
+                    PrefetchMode::Background,
+                )
+                .await;
+        });
+        let mut keys = HashSet::new();
+        for _ in 0..IMAGE_PREFETCH_CONCURRENCY {
+            assert!(keys.insert(started.recv_timeout(WATCHDOG).unwrap()));
+        }
+        assert_eq!(services.0.prefetch_keys.lock().len(), IMAGE_PREFETCH_LIMIT);
+        assert_eq!(services.0.image_permits.available_permits(), 0);
+        assert!(started.try_recv().is_err());
+        services.0.shared.write().resolved.clear();
+        services
+            .0
+            .sources_version
+            .send_modify(|version| *version += 1);
+        wait_until(|| services.0.prefetch_keys.lock().is_empty());
+        assert_eq!(
+            services.0.image_permits.available_permits(),
+            IMAGE_PREFETCH_CONCURRENCY
+        );
+        assert!(services.shutdown(LONG));
     }
 
     #[test]
@@ -3628,6 +4149,7 @@ detail:
                     &source,
                     &services.settings(),
                     HashSet::from(["9".into()]),
+                    PrefetchMode::Wait,
                 ))
                 .unwrap();
             assert_eq!(
@@ -4342,6 +4864,38 @@ detail:
         assert!(events.recv_timeout(STILL_WAITING).is_err());
         // 2 回目は 1 回目の結果を返す。
         assert!(services.shutdown(LONG));
+    }
+
+    #[test]
+    fn shutdown_waits_for_image_io_after_the_fetch_was_cancelled() {
+        let (_dir, services, _events) = offline_services();
+        let images = services.images().clone();
+        let (started, ready) = flume::bounded(1);
+        let (release, wait) = flume::bounded(1);
+        let task = services.0.runtime.spawn(async move {
+            images
+                .blocking(
+                    &tokio::runtime::Handle::current(),
+                    "key",
+                    move |cache, key| {
+                        started.send(()).unwrap();
+                        wait.recv().unwrap();
+                        cache.write(key, b"saved")
+                    },
+                )
+                .await
+        });
+        ready.recv_timeout(WATCHDOG).unwrap();
+        task.abort();
+        let shutdown = spawn_shutdown(&services, LONG);
+        wait_until(|| services.stopping());
+        assert!(shutdown.recv_timeout(STILL_WAITING).is_err());
+        release.send(()).unwrap();
+        assert!(shutdown.recv_timeout(WATCHDOG).unwrap());
+        assert_eq!(
+            services.images().read("key").as_deref(),
+            Some(&b"saved"[..])
+        );
     }
 
     #[test]

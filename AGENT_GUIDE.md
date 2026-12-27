@@ -108,8 +108,8 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   そのため services の runtime の上の処理は `Services::spawn` で始め (受け付けと合図を `admission` で並べ、
   `TaskTracker` に数える)、ループ・通信・順番待ちは合図で抜ける (`Services::unless_stopped`。合図と同時に済んでも
   合図を先に見る)。`runtime.spawn`・`tokio::task::spawn_blocking` を直接使うのは、終わるときに待たないもの (切れても
-  害がない画像キャッシュの掃除 (prune と、gpui が読めなかった画像を捨てる `CachingHttpClient::decode_failed`)、合図で
-  取り消す画面の画像の取得と読み直しの予約 (`http_client.rs`)、`shutdown` 自身の待つ係) だけ。画像の取り直しの
+  害がない画像キャッシュの掃除 (prune)、合図で
+  取り消す画面の画像の取得・破損の確認と読み直しの予約 (`http_client.rs`)、`shutdown` 自身の待つ係) だけ。画像の取り直しの
   ループ (`image_recovery_loop`) も `Services::spawn` で始め、合図で抜ける (取り直しの途中なら取り消す)。画面の
   HTTP クライアントは、合図のあとは取り直しも自動の読み直しも頼まず、gpui が読めなかった画像も捨てない。
 - サービスからのストアの処理 (`blocking`) は、ロックを取ったあとで合図を見て、合図のあとなら `Stopped` を返して
@@ -213,10 +213,14 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   `Intact` なのに読めない画像は配信元のバイト列が読めないので取り直さない。ほかのプロセス (`--fetch-once`) と同時に
   入れ直した画像は、まれに捨てて取り直すことがある (プロセスをまたぐロックはない)。
 - 画像キャッシュのファイル (画像と `.meta`) は、書き込みごとに名前の違う書きかけ (`<名前>.<PID>.<通し番号>.tmp`)
-  に書いて閉じてから置き換える (`ImageCache::replace`)。PID だけの名前にすると、同じ画像を同時に書く処理
+  に書いて閉じてから置き換える (`PendingFile::replace`)。PID だけの名前にすると、同じ画像を同時に書く処理
   (先読みと画面) が 1 つの書きかけを分け合い、中身が混ざる。書くのにも置き換えるのにも失敗したら書きかけを消す。
   Windows は、置き換える先をほかのプログラム (ウイルス対策の検査など) が開いていると置き換えを断ることがある
-  (`ERROR_ACCESS_DENIED`) が、前の画像が残るだけなので待ってやり直さない (呼び出し元は async の中で同期のまま呼ぶ)。
+  (`ERROR_ACCESS_DENIED`) が、前の画像が残るだけなので待ってやり直さない。
+- 画面と先読みの画像の読み書き・照合は `ImageCache::blocking` で同時 4 件まで受け付ける。未取得なら
+  `reserve_missing` で鍵ごとに通信を 1 つにまとめ、先行した取得が失敗すれば待っていた側が取り直す。
+  一時ファイルは世代のロックを取る前に作り、置き換えの直前に世代を確認する。終了時には `shutdown_io` で
+  既に始まった処理を `SHUTDOWN_TIMEOUT` の範囲で待つ。
   書き込みの途中で落ちたり終了で切れたりしても書きかけが残るだけで、`prune` が 1 時間たったものを消す。
 - ゲームのアイコンは、端末の日付が変わってから最初の取得で確かめる (`Services::plan_icon`)。購読を反映した
   `icon` の HTTP(S) URL だけを使い、切り抜いた画像は触らない。再起動後も画像の更新時刻で当日の確認が分かる。
@@ -225,6 +229,11 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   アイコンを手元のファイルか `ImageCache::read_checked` から読み、通知ごとに `cache/notification-icons` に
   PNG を作る。Windows は `appLogoOverride`、macOS は `UNNotificationAttachment` で渡す。macOS が添付ファイルを
   移動するので原本は渡さない。画像を用意できないときは gpui の通知を使う。送信直前にも通知設定と購読を確かめる。
+- 記事保存後の `FetchFinished` で画面に通知し、取得枠を返してから `Services::schedule_prefetch` で先読みを手配する。
+  定期・手動を通して同時 4 枚、通信中を含め 1,024 枚まで引き受ける。未取得を優先し、入り切らない分は次回に回す。
+  ソース削除や終了時は待機と通信を取り消し、画像の復旧と `--fetch-once` では画像の処理を待つ。
+- `prefetch_targets` は代表画像と本文の画像を順に読み、同じ参照の最初の位置と取得 URL を使う。
+  候補が増えても前の画像をすべて調べ直さないよう、鍵からその位置を引く。
 - 記事の画像の先読み (`Services::prefetch_images`) は、キャッシュにない画像を先に取り、確かめてから 24 時間たった
   画像 (参照も普通の URL も) を古い順に 32 枚・64 MB まで条件付きで確かめ直す。失敗した確かめ直しはメモリで
   待たせる (`ImageFailure`)。入れた・入れ直した鍵は `ServiceEvent::ImagesCached { available, changed }` で画面へ送る。
