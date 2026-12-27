@@ -209,6 +209,13 @@ pub struct NewEntry {
     pub title: String,
 }
 
+/// 1 つのソースに保存した記事数と、そのうち未読の記事数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryCounts {
+    pub total: usize,
+    pub unread: usize,
+}
+
 /// 1 回の取得の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunStatus {
@@ -848,6 +855,27 @@ impl Store {
             values.extend(source_ids.iter().map(|id| id.clone().into()));
         }
         Ok(self.conn.execute(&sql, params_from_iter(values))?)
+    }
+
+    /// ソースごとの記事数と未読数をまとめて集計する。全件既読のソースも含む。
+    pub fn entry_and_unread_counts(
+        &self,
+        channel: Channel,
+    ) -> Result<HashMap<String, EntryCounts>> {
+        let mut statement = self.conn.prepare(
+            "SELECT source_id, COUNT(*), COUNT(*) FILTER (WHERE read_at IS NULL)
+             FROM entries WHERE channel = ?1 GROUP BY source_id",
+        )?;
+        let rows = statement.query_map([channel.as_str()], |row| {
+            Ok((
+                row.get(0)?,
+                EntryCounts {
+                    total: row.get::<_, i64>(1)? as usize,
+                    unread: row.get::<_, i64>(2)? as usize,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// ソースごとの保存済みの記事の数。
@@ -4674,6 +4702,45 @@ mod tests {
         assert_eq!(state.consecutive_failures, 0);
         assert_eq!(state.last_success_at, Some(now()));
         assert_eq!(store.recent_runs(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn counts_entries_and_unread_together_after_read_undo_and_removal() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut old = draft("old", "期限切れ", "");
+        old.published = Some(Published::datetime(now() - Duration::days(400)));
+        for source in ["a", "b"] {
+            store
+                .apply_fetch(
+                    source,
+                    Channel::News,
+                    &ImageIdentity::default(),
+                    &[draft("1", "お知らせ", ""), old.clone()],
+                    None,
+                    now(),
+                )
+                .unwrap();
+        }
+        let counts = |store: &Store| store.entry_and_unread_counts(Channel::News).unwrap();
+        store.set_read(1, true, now()).unwrap();
+        let query = EntryQuery {
+            source_ids: Some(vec!["a".into()]),
+            ..EntryQuery::channel(Channel::News)
+        };
+        let marked = store.mark_read_matching(&query, now()).unwrap();
+        let expected = |total, unread| EntryCounts { total, unread };
+        let all = counts(&store);
+        assert_eq!(all["a"], expected(2, 0));
+        assert_eq!(all["b"], expected(2, 2));
+        store.mark_unread_ids(&marked).unwrap();
+        assert_eq!(counts(&store)["a"], expected(2, 1));
+
+        store.delete_source("b").unwrap();
+        store.prune(now() - Duration::days(365)).unwrap();
+        assert_eq!(
+            counts(&store),
+            HashMap::from([("a".into(), expected(1, 0))])
+        );
     }
 
     #[test]
