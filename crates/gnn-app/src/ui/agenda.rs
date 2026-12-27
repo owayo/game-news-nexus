@@ -30,9 +30,11 @@ use crate::ui::Layout;
 use crate::ui::article::{ArticleEvent, ArticleView};
 use crate::ui::components::{EmptyState, ScheduleChip, SourceAvatar, segmented};
 use crate::ui::theme::Palette;
+use crate::ui::workspace::PageLoad;
 
 pub struct AgendaPage {
     app: Entity<AppState>,
+    load: PageLoad,
     article: Entity<ArticleView>,
     day: Day,
     /// 予定の根拠の記事の題名。
@@ -50,6 +52,22 @@ pub struct AgendaPage {
 }
 
 impl AgendaPage {
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.load.set_visible(visible) {
+            self.reload(cx);
+        } else if !visible {
+            self.titles_task = Task::ready(());
+            self.read_on_open = None;
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.load.request() {
+            self.load_titles(cx);
+            self.article.update(cx, |article, cx| article.refresh(cx));
+        }
+    }
+
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let article = cx.new(|cx| {
             ArticleView::new(app.clone(), cx).with_empty_hint(
@@ -59,10 +77,7 @@ impl AgendaPage {
         });
         let subscriptions = vec![
             cx.subscribe(&app, |this, _, event, cx| match event {
-                AppEvent::EntriesChanged | AppEvent::AgendaChanged => {
-                    this.load_titles(cx);
-                    this.article.update(cx, |article, cx| article.refresh(cx));
-                }
+                AppEvent::EntriesChanged | AppEvent::AgendaChanged => this.reload(cx),
                 AppEvent::ReadChanged { .. } | AppEvent::NewEntries(_) => {}
             }),
             cx.observe(&app, |_, _, cx| cx.notify()),
@@ -79,8 +94,9 @@ impl AgendaPage {
                 }
             }),
         ];
-        let mut page = Self {
+        Self {
             app,
+            load: PageLoad::default(),
             article,
             day: Day::Today,
             titles: HashMap::new(),
@@ -90,9 +106,7 @@ impl AgendaPage {
             read_on_open: None,
             titles_task: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        page.load_titles(cx);
-        page
+        }
     }
 
     /// 今日と明日の予定の根拠の記事の題名を読む。
@@ -107,6 +121,9 @@ impl AgendaPage {
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
+            self.titles_task = Task::ready(());
+            self.titles.clear();
+            self.load.finish();
             return;
         }
         let services = app.services().clone();
@@ -121,6 +138,7 @@ impl AgendaPage {
                 .spawn(async move { services.with_store(|store| store.query(&query)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.load.finish();
                 match result {
                     Ok(entries) => {
                         this.titles = entries
@@ -419,6 +437,9 @@ impl AgendaPage {
 
 impl Render for AgendaPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.load == PageLoad::Resuming {
+            return v_flex().size_full();
+        }
         let layout = Layout::of(window);
         let narrow = !layout.side_by_side();
         self.article.update(cx, |article, cx| {
