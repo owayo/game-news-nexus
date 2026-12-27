@@ -13,6 +13,7 @@ use gnn_core::agenda::{self, Agenda, Day, DayEntry, Days, SourceMark};
 use gnn_core::catalog::{Catalog, ResolvedSource, SourceOrigin};
 use gnn_core::config::LocalSourceFile;
 use gnn_core::source::Channel;
+use gnn_core::store::EntryCounts;
 use gnn_core::{AppSettings, FetchRun, RunStatus, SourceConfig, SourceState, Subscriptions};
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 
@@ -39,6 +40,59 @@ pub struct ViewMemory {
     pub news_schedule: Option<gnn_core::agenda::ScheduleFilter>,
     /// ニュースで開いていた記事。
     pub news_selected: Option<i64>,
+}
+
+/// 短い間に届いた取得完了や既読の知らせをまとめる。最初の知らせからの待ち時間は延ばさない。
+const COUNT_COALESCE: StdDuration = StdDuration::from_millis(50);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CountRefresh {
+    entries: bool,
+    history: bool,
+}
+
+impl CountRefresh {
+    const ENTRIES: Self = Self {
+        entries: true,
+        history: false,
+    };
+    const HISTORY: Self = Self {
+        entries: false,
+        history: true,
+    };
+    const ALL: Self = Self {
+        entries: true,
+        history: true,
+    };
+}
+
+/// 件数と取得状況は一度に 1 回だけ読む。読み始めた後に来た知らせは次の回にまとめる。
+#[derive(Default)]
+struct CountQueue {
+    active: bool,
+    pending: CountRefresh,
+}
+
+impl CountQueue {
+    /// 待つタスクを新しく始めるときだけ true。
+    fn request(&mut self, request: CountRefresh) -> bool {
+        self.pending.entries |= request.entries;
+        self.pending.history |= request.history;
+        !std::mem::replace(&mut self.active, true)
+    }
+
+    fn start(&mut self) -> CountRefresh {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// 読んでいる間に変わったものは古い結果を使わず、次の回で反映する。
+    fn finish(&mut self, loaded: CountRefresh) -> CountRefresh {
+        self.active = self.pending.entries || self.pending.history;
+        CountRefresh {
+            entries: loaded.entries && !self.pending.entries,
+            history: loaded.history && !self.pending.history,
+        }
+    }
 }
 
 /// 予定の表を読み直す知らせが続いたときに、まとめるために待つ時間。
@@ -227,9 +281,9 @@ pub struct AppState {
     subscriptions: Subscriptions,
     local_files: Vec<LocalSourceFile>,
     states: HashMap<String, SourceState>,
-    unread: HashMap<Channel, HashMap<String, usize>>,
-    /// ソースごとの保存済みの記事の数 (お知らせ)。
-    entry_counts: HashMap<String, usize>,
+    /// ソースごとの保存済みの記事数と未読数 (お知らせ)。
+    entry_counts: HashMap<String, EntryCounts>,
+    count_queue: CountQueue,
     /// ソースごとの最後の取得の記録。
     last_runs: HashMap<String, FetchRun>,
     view: ViewMemory,
@@ -269,8 +323,8 @@ impl AppState {
                 local_files: services.local_files(),
                 services,
                 states: HashMap::new(),
-                unread: HashMap::new(),
                 entry_counts: HashMap::new(),
+                count_queue: CountQueue::default(),
                 last_runs: HashMap::new(),
                 view: ViewMemory::default(),
                 running: HashSet::new(),
@@ -283,7 +337,7 @@ impl AppState {
                 agenda_task: Task::ready(()),
                 clock: Task::ready(()),
             };
-            state.refresh_counts(cx);
+            state.refresh_counts(CountRefresh::ALL, cx);
             state.reload_agenda(cx);
             cx.spawn(async move |this, cx| {
                 while this.update(cx, Self::check_app_update).is_ok() {
@@ -419,16 +473,19 @@ impl AppState {
     }
 
     pub fn unread(&self, channel: Channel, source_id: &str) -> usize {
-        self.unread
-            .get(&channel)
-            .and_then(|counts| counts.get(source_id))
-            .copied()
-            .unwrap_or(0)
+        match channel {
+            Channel::News => self
+                .entry_counts
+                .get(source_id)
+                .map_or(0, |counts| counts.unread),
+        }
     }
 
     /// 保存済みの記事の数 (お知らせ)。
     pub fn entry_count(&self, source_id: &str) -> usize {
-        self.entry_counts.get(source_id).copied().unwrap_or(0)
+        self.entry_counts
+            .get(source_id)
+            .map_or(0, |counts| counts.total)
     }
 
     /// 最後の取得の記録。
@@ -487,33 +544,61 @@ impl AppState {
             .min()
     }
 
-    /// 未読数と取得状況をストアから読み直す。
-    pub fn refresh_counts(&mut self, cx: &mut Context<Self>) {
+    /// 既読変更では取得履歴を、記事に変化のない取得では記事数を読み直さない。
+    fn refresh_counts(&mut self, request: CountRefresh, cx: &mut Context<Self>) {
+        if !self.count_queue.request(request) {
+            return;
+        }
         let services = self.services.clone();
         cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_spawn(async move {
-                    services.with_store(|store| -> Result<_> {
-                        let states = store.source_states()?;
-                        let mut unread = HashMap::new();
-                        unread.insert(Channel::News, store.unread_counts(Channel::News)?);
-                        let counts = store.entry_counts(Channel::News)?;
-                        let runs = store.last_runs()?;
-                        Ok((states, unread, counts, runs))
+            loop {
+                cx.background_executor().timer(COUNT_COALESCE).await;
+                let Ok(request) = this.update(cx, |this, _| this.count_queue.start()) else {
+                    return;
+                };
+                let services = services.clone();
+                let loaded = cx
+                    .background_spawn(async move {
+                        services.with_store(|store| -> Result<_> {
+                            let counts = request
+                                .entries
+                                .then(|| store.entry_and_unread_counts(Channel::News))
+                                .transpose()?;
+                            let history = if request.history {
+                                Some((store.source_states()?, store.last_runs()?))
+                            } else {
+                                None
+                            };
+                            Ok((counts, history))
+                        })
                     })
-                })
-                .await;
-            match loaded {
-                Ok((states, unread, counts, runs)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.states = states;
-                        this.unread = unread;
-                        this.entry_counts = counts;
-                        this.last_runs = runs;
-                        cx.notify();
-                    });
+                    .await;
+                let again = this.update(cx, |this, cx| {
+                    let current = this.count_queue.finish(request);
+                    match loaded {
+                        Ok((counts, history)) => {
+                            if current.entries
+                                && let Some(counts) = counts
+                            {
+                                this.entry_counts = counts;
+                            }
+                            if current.history
+                                && let Some((states, runs)) = history
+                            {
+                                this.states = states;
+                                this.last_runs = runs;
+                            }
+                            if current.entries || current.history {
+                                cx.notify();
+                            }
+                        }
+                        Err(err) => tracing::error!("取得状況を読めません: {err:#}"),
+                    }
+                    this.count_queue.active
+                });
+                if !matches!(again, Ok(true)) {
+                    break;
                 }
-                Err(err) => tracing::error!("取得状況を読めません: {err:#}"),
             }
         })
         .detach();
@@ -544,7 +629,9 @@ impl AppState {
             if let Err(err) = result {
                 tracing::error!("既読を変えられません: {err:#}");
             }
-            let _ = this.update(cx, |this, cx| this.refresh_counts(cx));
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_counts(CountRefresh::ENTRIES, cx)
+            });
         })
         .detach();
     }
@@ -554,12 +641,12 @@ impl AppState {
         if !ids.is_empty() {
             cx.emit(AppEvent::ReadChanged { ids, read });
         }
-        self.refresh_counts(cx);
+        self.refresh_counts(CountRefresh::ENTRIES, cx);
     }
 
     /// 記事が変わったことを知らせる。
     pub fn entries_changed(&mut self, cx: &mut Context<Self>) {
-        self.refresh_counts(cx);
+        self.refresh_counts(CountRefresh::ALL, cx);
         cx.emit(AppEvent::EntriesChanged);
         self.reload_agenda(cx);
     }
@@ -683,8 +770,7 @@ impl AppState {
         if enabled_before != enabled_after || hidden_before != self.hidden {
             // on/off が変わると、一覧に出す記事と予定の表が変わる。隠すソースが変わると、開いている
             // 記事も閉じる (本文の画面が `EntriesChanged` で確かめる)。
-            cx.emit(AppEvent::EntriesChanged);
-            self.reload_agenda(cx);
+            self.entries_changed(cx);
         }
         self.prune_icons(cx);
         cx.notify();
@@ -698,16 +784,17 @@ impl AppState {
             }
             ServiceEvent::FetchFinished(summary) => {
                 self.running.remove(&summary.source_id);
+                cx.notify();
                 if summary.changed() {
-                    cx.emit(AppEvent::EntriesChanged);
-                    // 中身が変わった・消えた記事の古い予定は、表から外れている。
-                    self.reload_agenda(cx);
+                    self.entries_changed(cx);
+                } else {
+                    self.refresh_counts(CountRefresh::HISTORY, cx);
                 }
-                self.refresh_counts(cx);
             }
             ServiceEvent::CycleFinished { added, pruned } => {
                 self.last_cycle_at = Some(Utc::now());
                 self.running = self.services.running();
+                cx.notify();
                 if pruned > 0 {
                     cx.emit(AppEvent::EntriesChanged);
                     self.reload_agenda(cx);
@@ -724,7 +811,7 @@ impl AppState {
                 if !added.is_empty() {
                     cx.emit(AppEvent::NewEntries(added));
                 }
-                self.refresh_counts(cx);
+                self.refresh_counts(CountRefresh::ALL, cx);
             }
             ServiceEvent::ScheduleChanged { sources } => {
                 // 画面に出していない (off の) ソースだけなら、読み直さなくてよい。
@@ -1130,6 +1217,37 @@ mod tests {
                 start.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn count_refreshes_coalesce_before_and_during_a_read() {
+        let mut queue = CountQueue::default();
+        assert!(queue.request(CountRefresh::HISTORY));
+        for _ in 1..24 {
+            assert!(!queue.request(CountRefresh::HISTORY));
+        }
+        assert!(!queue.request(CountRefresh::ALL));
+        let first = queue.start();
+        assert_eq!(first, CountRefresh::ALL);
+
+        // 読み取り中の既読・取り消しは 1 回にまとめ、先に読んだ件数は使わない。
+        for _ in 0..10 {
+            assert!(!queue.request(CountRefresh::ENTRIES));
+        }
+        assert_eq!(queue.finish(first), CountRefresh::HISTORY);
+        assert!(queue.active);
+        let again = queue.start();
+        assert_eq!(again, CountRefresh::ENTRIES);
+        assert_eq!(queue.finish(again), CountRefresh::ENTRIES);
+        assert!(!queue.active);
+
+        // 取得に失敗して記事が変わらなければ、取得状況だけを更新する。
+        assert!(queue.request(CountRefresh::HISTORY));
+        let history = queue.start();
+        assert_eq!(history, CountRefresh::HISTORY);
+        assert!(!queue.request(CountRefresh::ALL));
+        assert_eq!(queue.finish(history), CountRefresh::default());
+        assert_eq!(queue.start(), CountRefresh::ALL);
     }
 
     #[test]
