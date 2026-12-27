@@ -988,6 +988,14 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// のを、この PC の実験で見ている (置き換えが戻った直後に同じスレッドで開く実験では起きなかった)。書き込みと
 /// 重なりうる読み手は、見つからないことを「ない」と決めつけない。
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_with(path, |file| file.write_all(bytes).map_err(Into::into))
+}
+
+/// 一時ファイルに順に書き、すべて書けたときだけ置き換える。
+pub(crate) fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let dir = path.parent().context("保存先のディレクトリがありません")?;
     fs::create_dir_all(dir).with_context(|| format!("{} を作成できません", dir.display()))?;
     let file_name = path
@@ -997,7 +1005,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let (tmp, file) = create_temp(dir, file_name, &TEMP_SEQUENCE)?;
     #[cfg(test)]
     run_after_temp_created();
-    replace_with(file, bytes, &tmp, path)?;
+    replace_with(file, write, &tmp, path)?;
     remove_stale_temps(dir, file_name, SystemTime::now());
     Ok(())
 }
@@ -1043,10 +1051,14 @@ fn create_temp(dir: &Path, file_name: &str, counter: &AtomicU64) -> Result<(Path
 /// 一時ファイル `tmp` (開いた `file`) に書いて sync し、閉じてから `path` に置き換える。書く段か置き換える段で
 /// 失敗したら、閉じた一時ファイルを消す (書きかけや、置き換えられなかった一時ファイルを残さない)。消せなくても、
 /// 返すのは元の誤り。
-fn replace_with(mut file: File, bytes: &[u8], tmp: &Path, path: &Path) -> Result<()> {
-    let written = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
+fn replace_with(
+    mut file: File,
+    write: impl FnOnce(&mut File) -> Result<()>,
+    tmp: &Path,
+    path: &Path,
+) -> Result<()> {
+    let written = write(&mut file)
+        .and_then(|()| file.sync_all().map_err(Into::into))
         .with_context(|| format!("{} に書き込めません", tmp.display()));
     drop(file);
     let result = written.and_then(|()| {
@@ -2395,6 +2407,20 @@ kind = "feed"
     }
 
     #[test]
+    fn failed_stream_keeps_the_previous_file_and_removes_the_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game_info.jsonl");
+        fs::write(&path, b"previous").unwrap();
+        let result = write_atomic_with(&path, |file| {
+            file.write_all(b"first\n")?;
+            anyhow::bail!("2 件目を読めません")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(listing(dir.path()), [path]);
+    }
+
+    #[test]
     fn failed_writes_to_the_temp_file_leave_no_temp_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
@@ -2403,7 +2429,13 @@ kind = "feed"
         drop(file);
         // 書けないハンドル (読むだけで開いたもの) を渡すと、書く段で失敗する (ディスクがいっぱいのときなど)。
         let read_only = File::open(&tmp).unwrap();
-        let err = replace_with(read_only, b"new", &tmp, &path).unwrap_err();
+        let err = replace_with(
+            read_only,
+            |file| file.write_all(b"new").map_err(Into::into),
+            &tmp,
+            &path,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             format!("{} に書き込めません", tmp.display())

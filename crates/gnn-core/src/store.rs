@@ -1016,38 +1016,88 @@ impl Store {
         Ok(removed)
     }
 
-    /// 旧形式から取り込んだ記事かどうか。取得元が決める外部 ID だけでは判別できない。
-    pub fn is_legacy_entry(&self, id: i64) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT origin = 'legacy' FROM entries WHERE id = ?1",
-            [id],
-            |row| row.get(0),
-        )?)
+    /// 旧形式の書き出し用。起動時に開いたストアと同じデータベースを読み取り専用で開く。
+    /// WAL なので、書き出し中にも別の接続から一覧を読んだり既読にしたりできる。
+    pub fn open_legacy_reader(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("{} を開けません", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self { conn })
     }
 
-    /// 旧形式で書き出すための全お知らせ。新しい順。
-    pub fn legacy_rows(&self) -> Result<Vec<(String, Entry)>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id FROM entries WHERE channel = 'news' ORDER BY sort_at DESC")?;
-        let ids: Vec<i64> = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(mut entry) = self.entry(id)? {
-                // 画像の参照はこのアプリの中でしか使えないので、最後に見た配信元の URL に戻す。
-                let expanded = image_ref::expand_references(&entry.body_html, |source_id, key| {
-                    fetch_url_of(&self.conn, Some(id), source_id, key)
-                        .ok()
-                        .flatten()
-                })
-                .into_owned();
-                entry.body_html = expanded;
-                rows.push((entry.summary.source_id.clone(), entry));
+    /// 旧形式に必要な列だけを新しい順に読み、本文を 1 記事ずつ書き出す。
+    /// 画像をコピーしてよいかは外部 ID で判断せず、保存した出どころを使う。
+    pub fn export_legacy(
+        &self,
+        path: &Path,
+        hidden: &BTreeSet<String>,
+        now: DateTime<Utc>,
+        mut prepare_images: impl FnMut(&mut String, bool) -> Result<()>,
+    ) -> Result<()> {
+        // どの SELECT も最初に読んだ時点の内容を見る。読み取り専用なので終了時にそのまま解放する。
+        let tx = self.conn.unchecked_transaction()?;
+        let dates = {
+            let mut items =
+                self.agenda(None, now - agenda::LOAD_BEHIND, now + agenda::LOAD_AHEAD)?;
+            items.retain(|item| !hidden.contains(&item.source_id));
+            crate::legacy::legacy_dates(&items)
+        };
+        let hidden = serde_json::to_string(hidden)?;
+
+        // fetch_url_of と同じく、記事自身の記録を優先し、なければ同じソースの最新の記録を使う。
+        // 後者は seen_at が同じなら記事 ID が大きい方。画像ごとに SQL を実行しない。
+        #[derive(Default)]
+        struct Observations {
+            latest: Option<(i64, i64)>,
+            by_entry: HashMap<i64, String>,
+        }
+        let mut urls = HashMap::<(String, String), Observations>::new();
+        {
+            let mut images = tx.prepare(
+                "SELECT source_id, key, entry_id, seen_at, fetch_url FROM entry_images
+                 WHERE source_id NOT IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut rows = images.query([&hidden])?;
+            while let Some(row) = rows.next()? {
+                let observations = urls.entry((row.get(0)?, row.get(1)?)).or_default();
+                let id = row.get(2)?;
+                observations.latest = observations.latest.max(Some((row.get(3)?, id)));
+                observations.by_entry.insert(id, row.get(4)?);
             }
         }
-        Ok(rows)
+
+        let mut statement = tx.prepare(
+            "SELECT id, source_id, sort_at, title, body_html, origin = 'legacy'
+             FROM entries WHERE channel = 'news' AND source_id NOT IN (SELECT value FROM json_each(?1))
+             ORDER BY sort_at DESC, id ASC",
+        )?;
+        let rows = statement.query_and_then([&hidden], |row| -> Result<_> {
+            let id = row.get(0)?;
+            let html: &str = row.get_ref(4)?.as_str()?;
+            let mut body = image_ref::expand_references(html, |source, key| {
+                let observed = urls.get(&(source.to_owned(), key.to_owned()))?;
+                let (_, latest) = observed.latest?;
+                observed
+                    .by_entry
+                    .get(&id)
+                    .or_else(|| observed.by_entry.get(&latest))
+                    .cloned()
+            })
+            .into_owned();
+            if body.contains("<img") {
+                prepare_images(&mut body, row.get(5)?)?;
+            }
+            Ok((
+                id,
+                crate::legacy::LegacyRow {
+                    game: row.get(1)?,
+                    time: from_unix(row.get(2)?).timestamp(),
+                    title: row.get(3)?,
+                    body,
+                },
+            ))
+        })?;
+        crate::legacy::write_jsonl(path, rows, &dates)
     }
 
     /// 画像の参照 (`https://source-image.invalid/<source_id>/<key>`) を取りに行く URL。
@@ -3390,6 +3440,90 @@ mod tests {
     }
 
     #[test]
+    fn legacy_export_keeps_one_snapshot_and_filters_before_processing_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let mut store = Store::open(&db).unwrap();
+        let images = signed_images("game", &[]);
+        let first = signed_draft("AAA", 100);
+        let mut second = signed_draft("BBB", 200);
+        second.external_id = "2".into();
+        second.title = "続報".into();
+        let mut third = signed_draft("CCC", 300);
+        third.external_id = "3".into();
+        third.title = "記録なし".into();
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &images,
+                &[first, second, third],
+                None,
+                now(),
+            )
+            .unwrap();
+        // 同じ時刻なら従来どおり登録順。自分の画像の記録がない 3 件目だけ、同じソースの最新を使う。
+        store.conn.execute(
+            "DELETE FROM entry_images WHERE entry_id = (SELECT id FROM entries WHERE external_id = '3')",
+            [],
+        ).unwrap();
+        store
+            .apply_fetch(
+                "hidden",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[draft("secret", "非表示", "<img>")],
+                None,
+                now(),
+            )
+            .unwrap();
+
+        let reader = Store::open_legacy_reader(&db).unwrap();
+        let output = dir.path().join("game_info.jsonl");
+        let mut visited = 0;
+        reader
+            .export_legacy(
+                &output,
+                &BTreeSet::from(["hidden".into()]),
+                now(),
+                |_, imported| {
+                    assert!(!imported);
+                    if visited == 0 {
+                        assert_eq!(store.delete_source("game")?, 3);
+                    }
+                    visited += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(visited, 3);
+        let rows = crate::legacy::read_jsonl(&output).unwrap().rows;
+        assert_eq!(rows.len(), 3);
+        for ((source, draft), (title, sig, t)) in rows.iter().zip([
+            ("イベント開催", "AAA", 100),
+            ("続報", "BBB", 200),
+            ("記録なし", "BBB", 200),
+        ]) {
+            assert_eq!(source, "game");
+            assert_eq!(draft.title, title);
+            assert!(
+                draft
+                    .body_html
+                    .as_ref()
+                    .unwrap()
+                    .contains(&crate::text::escape_html(&signed("banner", sig, t)))
+            );
+        }
+        assert!(
+            store
+                .query(&EntryQuery::channel(Channel::News))
+                .unwrap()
+                .iter()
+                .all(|e| e.source_id == "hidden")
+        );
+    }
+
+    #[test]
     fn legacy_rows_expand_image_references() {
         let mut store = Store::open_in_memory().unwrap();
         let images = signed_images("game", &[]);
@@ -3403,8 +3537,13 @@ mod tests {
                 now(),
             )
             .unwrap();
-        let rows = store.legacy_rows().unwrap();
-        let body = &rows[0].1.body_html;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game_info.jsonl");
+        store
+            .export_legacy(&path, &BTreeSet::new(), now(), |_, _| Ok(()))
+            .unwrap();
+        let rows = crate::legacy::read_jsonl(&path).unwrap().rows;
+        let body = rows[0].1.body_html.as_deref().unwrap();
         // アプリの外 (旧形式を読む別のアプリ) では参照を使えないので、配信元の URL に戻す。
         assert!(
             body.contains(&crate::text::escape_html(&signed("banner", "AAA", 100))),

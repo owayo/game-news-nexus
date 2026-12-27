@@ -14,16 +14,16 @@ use chrono::{DateTime, Datelike as _, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::entry::{Entry, EntryDraft, Published, list_signature};
+use crate::entry::{EntryDraft, Published, list_signature};
 
 /// 読む行。`time_range` などほかの項目は読み捨てる。
 #[derive(Debug, Deserialize)]
-struct LegacyRow {
-    game: String,
-    time: i64,
-    title: String,
+pub(crate) struct LegacyRow {
+    pub game: String,
+    pub time: i64,
+    pub title: String,
     #[serde(default)]
-    body: String,
+    pub body: String,
 }
 
 /// 書く行。旧アプリは `time_range` があることを前提に読むので、空でも必ず書く。
@@ -143,24 +143,36 @@ pub fn write_image(dir: &Path, bytes: &[u8], extension: &str) -> Result<String> 
     Ok(name)
 }
 
-/// 旧形式で書き出す。新しい順に並べた記事と、記事ごとの `time_range` の日付
-/// (`agenda::legacy_dates` で予定の表から作る) を受け取る。
-pub fn write_jsonl(
+/// 旧形式の `time_range` に書く日付 (この PC の地域時刻の暦日)。
+pub(crate) fn legacy_dates(items: &[crate::agenda::AgendaItem]) -> HashMap<i64, Vec<NaiveDate>> {
+    let mut by_entry: HashMap<i64, Vec<_>> = HashMap::new();
+    for item in items {
+        by_entry.entry(item.entry_id).or_default().push(item);
+    }
+    by_entry
+        .into_iter()
+        .map(|(id, items)| (id, crate::agenda::legacy_dates(items, &chrono::Local)))
+        .filter(|(_, dates)| !dates.is_empty())
+        .collect()
+}
+
+/// 画像のコピー、記事の読み出し、最後の flush まで済んでからファイルを置き換える。
+pub(crate) fn write_jsonl(
     path: &Path,
-    rows: &[(String, Entry)],
+    rows: impl IntoIterator<Item = Result<(i64, LegacyRow)>>,
     dates: &HashMap<i64, Vec<NaiveDate>>,
 ) -> Result<()> {
-    let mut bytes = Vec::new();
-    {
-        let mut writer = BufWriter::new(&mut bytes);
-        for (source_id, entry) in rows {
+    crate::config::write_atomic_with(path, |file| {
+        let mut writer = BufWriter::new(file);
+        for row in rows {
+            let (id, entry) = row?;
             let row = LegacyOutput {
-                game: source_id,
-                time: entry.summary.sort_at.timestamp(),
-                title: &entry.summary.title,
-                body: &entry.body_html,
+                game: &entry.game,
+                time: entry.time,
+                title: &entry.title,
+                body: &entry.body,
                 time_range: dates
-                    .get(&entry.summary.id)
+                    .get(&id)
                     .into_iter()
                     .flatten()
                     .map(|date| (date.year(), date.month(), date.day()))
@@ -170,8 +182,8 @@ pub fn write_jsonl(
             writer.write_all(b"\n")?;
         }
         writer.flush()?;
-    }
-    crate::config::write_atomic(path, &bytes)
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -195,7 +207,9 @@ mod tests {
         store
             .import_legacy(&read_jsonl(&path).unwrap().rows, Utc::now())
             .unwrap();
-        write_jsonl(&path, &store.legacy_rows().unwrap(), &HashMap::new()).unwrap();
+        store
+            .export_legacy(&path, &Default::default(), Utc::now(), |_, _| Ok(()))
+            .unwrap();
         let loaded = read_jsonl(&path).unwrap();
         assert_eq!(loaded.rows[0].1.body_html.as_ref(), Some(&body));
         assert_eq!(read_image(dir.path(), &src).unwrap(), bytes);
@@ -266,13 +280,171 @@ mod tests {
             .id;
         let dates = HashMap::from([(tenkei, vec![NaiveDate::from_ymd_opt(2026, 2, 13).unwrap()])]);
         let output = dir.path().join("out.jsonl");
-        write_jsonl(&output, &store.legacy_rows().unwrap(), &dates).unwrap();
+        let rows = entries.iter().map(|entry| {
+            Ok((
+                entry.id,
+                LegacyRow {
+                    game: entry.source_id.clone(),
+                    time: entry.sort_at.timestamp(),
+                    title: entry.title.clone(),
+                    body: store.entry(entry.id)?.unwrap().body_html,
+                },
+            ))
+        });
+        write_jsonl(&output, rows, &dates).unwrap();
         let text = std::fs::read_to_string(&output).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"game\":\"edens\""));
         assert!(lines[0].contains("\"time_range\":[]"), "{}", lines[0]);
         assert!(lines[1].contains("[[2026,2,13]]"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn exports_legacy_dates_per_entry() {
+        use crate::agenda::{self, AgendaDetail, AgendaItem};
+        use crate::schedule::{Disposition, Window};
+        let now = Utc::now();
+        let item = |entry_id: i64, disposition| AgendaItem {
+            entry_id,
+            source_id: "game".into(),
+            detail: AgendaDetail::from(agenda::ResolvedMaintenance {
+                index: 0,
+                scope: Default::default(),
+                disposition,
+                planned: Window {
+                    start: crate::schedule::Slot::Value(crate::schedule::TimeValue {
+                        when: crate::schedule::When::Instant {
+                            at: now,
+                            zone: crate::schedule::Zone::Offset(0),
+                        },
+                        certainty: crate::schedule::Certainty::Explicit,
+                        evidence: Vec::new(),
+                    }),
+                    end: Default::default(),
+                },
+                actual: Window::default(),
+                changes: Vec::new(),
+                ongoing: None,
+                resolved_by: None,
+                reports: Vec::new(),
+            }),
+        };
+        let dates = legacy_dates(&[
+            item(1, Disposition::Scheduled),
+            item(2, Disposition::Completed),
+        ]);
+        assert_eq!(dates.len(), 1);
+        assert_eq!(
+            dates[&1],
+            vec![now.with_timezone(&chrono::Local).date_naive()]
+        );
+    }
+
+    // ピークメモリはそれぞれのテストだけを別プロセスで動かし、OS で測る。
+    #[test]
+    #[ignore = "旧形式の書き出しを変更前と比較する"]
+    fn benchmark_legacy_export_buffered() -> Result<()> {
+        measure_export(true)
+    }
+
+    #[test]
+    #[ignore = "旧形式の書き出しを変更前と比較する"]
+    fn benchmark_legacy_export_streamed() -> Result<()> {
+        measure_export(false)
+    }
+
+    fn measure_export(buffered: bool) -> Result<()> {
+        use std::sync::{Barrier, Mutex};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("news.db");
+        let output = dir.path().join("game_info.jsonl");
+        let store = Mutex::new(Store::open(&db)?);
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute(
+            "WITH RECURSIVE articles(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM articles WHERE n < 12000)
+             INSERT INTO entries(source_id, channel, external_id, title, first_seen_at, updated_at,
+                                 sort_at, body_html, body_text)
+             SELECT 'game' || (n % 24), 'news', n, 'お知らせ' || n, n, n, n, ?1, ?1 FROM articles",
+            ["ゲームのお知らせです。".repeat(32)],
+        )?;
+        let gate = Barrier::new(2);
+        let now = Utc::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let list = scope.spawn(|| {
+                gate.wait();
+                let start = Instant::now();
+                let store = store.lock().unwrap();
+                let wait = start.elapsed();
+                let entries = store.query(&EntryQuery::channel(Channel::News)).unwrap();
+                assert!(!entries.is_empty());
+                wait
+            });
+            let start = Instant::now();
+            if buffered {
+                // 変更前の画像なしの経路。ID 一覧と予定を各 1 回、記事を 1 件ずつ読む。
+                let guard = store.lock().unwrap();
+                gate.wait();
+                let mut statement = conn.prepare(
+                    "SELECT id FROM entries WHERE channel = 'news' ORDER BY sort_at DESC",
+                )?;
+                let ids = statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+                let entries = ids
+                    .iter()
+                    .map(|&id| guard.entry(id)?.context("記事が見つかりません"))
+                    .collect::<Result<Vec<_>>>()?;
+                let _items = guard.agenda(
+                    None,
+                    now - crate::agenda::LOAD_BEHIND,
+                    now + crate::agenda::LOAD_AHEAD,
+                )?;
+                let mut bytes = Vec::new();
+                let mut writer = BufWriter::new(&mut bytes);
+                for entry in &entries {
+                    let row = LegacyOutput {
+                        game: &entry.summary.source_id,
+                        time: entry.summary.sort_at.timestamp(),
+                        title: &entry.summary.title,
+                        body: &entry.body_html,
+                        time_range: Vec::new(),
+                    };
+                    serde_json::to_writer(&mut writer, &row)?;
+                    writer.write_all(b"\n")?;
+                }
+                writer.flush()?;
+                drop(writer);
+                crate::config::write_atomic(&output, &bytes)?;
+                eprintln!("SELECT {} 回 (処理から算出)", ids.len() + 2);
+            } else {
+                gate.wait();
+                Store::open_legacy_reader(&db)?.export_legacy(
+                    &output,
+                    &Default::default(),
+                    now,
+                    |_, _| Ok(()),
+                )?;
+                eprintln!("SELECT 3 回 (予定、画像、記事の処理から算出)");
+            }
+            let elapsed = start.elapsed();
+            let wait = list.join().unwrap();
+            let mut digest = Sha256::new();
+            let mut count = 0;
+            for line in BufReader::new(File::open(&output)?).split(b'\n') {
+                digest.update(line?);
+                digest.update(b"\n");
+                count += 1;
+            }
+            assert_eq!(count, 12_000);
+            eprintln!(
+                "書き出し {elapsed:?}、一覧のロック待ち {wait:?}、SHA-256 {}",
+                hex::encode(digest.finalize())
+            );
+            Ok(())
+        })
     }
 
     #[test]
