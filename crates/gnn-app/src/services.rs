@@ -55,6 +55,8 @@ const TICK: StdDuration = StdDuration::from_secs(60);
 const RECHECK_HOURS: i64 = 48;
 /// 1 回にまとめて予定を読む記事の数。読むあいだはストアのロックを外す。
 const ANALYSIS_BATCH: usize = 48;
+/// 最初の 1 回を表示したあと、同じソースの予定表を作り直す回数を抑えるためにまとめる上限。
+const ANALYSIS_BATCHES_PER_SAVE: usize = 4;
 /// カタログを取り込み直す間隔。
 const CATALOG_REFRESH_HOURS: i64 = 24;
 /// 初回の取り込みに失敗したときの再試行の間隔。
@@ -2313,7 +2315,7 @@ impl Services {
         }
     }
 
-    /// 読み直しが要る記事を 1 回分 (新しい順に [`ANALYSIS_BATCH`] 件まで) 読み、保存する。
+    /// 読み直しが要る記事を新しい順に [`ANALYSIS_BATCH`] 件ずつ読み、結果をまとめて保存する。
     /// 続きか、先頭からの再確認が必要なら `true`。位置はこの一巡の間だけ持つ。
     ///
     /// 読むあいだはストアのロックを外す。保存のときに記事の版を照合し、読んでいるあいだに中身が
@@ -2323,44 +2325,63 @@ impl Services {
     /// (保存されていないので、次の起動のときに読み直す)。
     async fn analyze_batch(&self, cursor: &mut Option<AnalysisCursor>) -> Result<bool> {
         let sources = self.0.sources_version.subscribe();
-        let contexts = self.analysis_contexts();
-        let fingerprints: Vec<(String, String)> = contexts
+        let contexts = Arc::new(self.analysis_contexts());
+        let fingerprints: Arc<[(String, String)]> = contexts
             .iter()
             .map(|(id, context)| (id.clone(), context.fingerprint.clone()))
             .collect();
         let extractor = gnn_schedule::extractor_id();
-        let after = *cursor;
-        let ((inputs, next), stale) = {
-            let extractor = extractor.clone();
-            self.blocking(move |store| {
-                Ok((
-                    store.pending_analyses_after(
-                        &extractor,
-                        &fingerprints,
-                        ANALYSIS_BATCH,
-                        after,
-                    )?,
-                    store.has_stale_schedules()?,
-                ))
-            })
-            .await?
+        // 最初の予定を待たせない。続きは本文をため込まず、解析結果だけをまとめる。
+        let batches = if cursor.is_none() {
+            1
+        } else {
+            ANALYSIS_BATCHES_PER_SAVE
         };
-        // 末尾まで来たら先頭に戻る。途中で増えたり変わったりした記事も拾い、
-        // 先頭から調べて読み直しも予定表の作り直しもなかったときだけ終える。
-        *cursor = next.filter(|_| inputs.len() == ANALYSIS_BATCH);
-        if inputs.is_empty() && !stale {
-            return Ok(after.is_some());
+        let mut results = Vec::new();
+        for _ in 0..batches {
+            let after = *cursor;
+            let fingerprints = fingerprints.clone();
+            let ((inputs, next), stale) = {
+                let extractor = extractor.clone();
+                self.blocking(move |store| {
+                    Ok((
+                        store.pending_analyses_after(
+                            &extractor,
+                            &fingerprints,
+                            ANALYSIS_BATCH,
+                            after,
+                        )?,
+                        store.has_stale_schedules()?,
+                    ))
+                })
+                .await?
+            };
+            // 末尾なら、ためた結果を保存してから先頭に戻る。巡回中の追加や変更も拾う。
+            *cursor = next.filter(|_| inputs.len() == ANALYSIS_BATCH);
+            if inputs.is_empty() {
+                if results.is_empty() && !stale {
+                    return Ok(after.is_some());
+                }
+                break;
+            }
+            let stop = self.0.stop.clone();
+            let contexts = contexts.clone();
+            let extractor = extractor.clone();
+            let batch = self
+                .0
+                .tasks
+                .spawn_blocking_on(
+                    move || analyze(&inputs, &contexts, &extractor, &stop),
+                    self.0.runtime.handle(),
+                )
+                .await
+                .context("予定の読み取りが中断されました")?;
+            results.extend(batch);
+            // 記事の削除などで表が古くなっているときは次の解析を待たずに直す。
+            if cursor.is_none() || stale || sources.has_changed()? {
+                break;
+            }
         }
-        let stop = self.0.stop.clone();
-        let results = self
-            .0
-            .tasks
-            .spawn_blocking_on(
-                move || analyze(&inputs, &contexts, &extractor, &stop),
-                self.0.runtime.handle(),
-            )
-            .await
-            .context("予定の読み取りが中断されました")?;
         // 途中でやめた回の結果は、止める合図のあとなので保存されない (`blocking`)。
         let saved = self
             .blocking(move |store| {
@@ -4605,6 +4626,54 @@ detail:
         // 期限は長めにする。
         assert!(services.shutdown(LONG));
         assert!(services.with_store(|store| store.source_states()).is_err());
+    }
+
+    #[test]
+    fn analysis_shows_the_first_batch_then_publishes_later_batches_together() {
+        let (_dir, services, events) = start_services();
+        let id = news_source(&services).id().to_string();
+        let drafts: Vec<_> = (0..ANALYSIS_BATCH * 3)
+            .map(|n| {
+                draft(
+                    &n.to_string(),
+                    "定期メンテナンスのお知らせ",
+                    "<p>2026年11月12日(木) 14:00～17:00 にメンテナンスを実施いたします。</p>",
+                )
+            })
+            .collect();
+        services
+            .with_store(|store| {
+                store.apply_fetch(
+                    &id,
+                    Channel::News,
+                    &ImageIdentity::default(),
+                    &drafts,
+                    None,
+                    Utc::now(),
+                )
+            })
+            .unwrap();
+        let notifications = || {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    ServiceEvent::ScheduleChanged { sources } => Some(sources),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut cursor = None;
+        services.runtime().block_on(async {
+            assert!(services.analyze_batch(&mut cursor).await.unwrap());
+            assert_eq!(pending(&services).len(), ANALYSIS_BATCH * 2);
+            assert_eq!(notifications(), vec![vec![id.clone()]]);
+
+            assert!(services.analyze_batch(&mut cursor).await.unwrap());
+            assert!(pending(&services).is_empty());
+            assert_eq!(notifications(), vec![vec![id]]);
+            assert!(!services.analyze_batch(&mut cursor).await.unwrap());
+            assert!(notifications().is_empty());
+        });
     }
 
     #[test]
