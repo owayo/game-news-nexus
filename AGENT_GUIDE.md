@@ -232,6 +232,8 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - 記事保存後の `FetchFinished` で画面に通知し、取得枠を返してから `Services::schedule_prefetch` で先読みを手配する。
   定期・手動を通して同時 4 枚、通信中を含め 1,024 枚まで引き受ける。未取得を優先し、入り切らない分は次回に回す。
   ソース削除や終了時は待機と通信を取り消し、画像の復旧と `--fetch-once` では画像の処理を待つ。
+- `prefetch_targets` は代表画像と本文の画像を順に読み、同じ参照の最初の位置と取得 URL を使う。
+  候補が増えても前の画像をすべて調べ直さないよう、鍵からその位置を引く。
 - 記事の画像の先読み (`Services::prefetch_images`) は、キャッシュにない画像を先に取り、確かめてから 24 時間たった
   画像 (参照も普通の URL も) を古い順に 32 枚・64 MB まで条件付きで確かめ直す。失敗した確かめ直しはメモリで
   待たせる (`ImageFailure`)。入れた・入れ直した鍵は `ServiceEvent::ImagesCached { available, changed }` で画面へ送る。

@@ -2944,14 +2944,16 @@ pub(crate) fn image_sources_iter(html: &str) -> impl Iterator<Item = String> + '
 /// 下書きの画像のうち先読みするもの (キャッシュの鍵, 取りに行く URL)。鍵は、宣言
 /// (`url_identity.images`) に合う画像なら保存する本文と同じ参照、ほかは URL そのもの。同じ鍵は 1 つにする。
 pub fn prefetch_targets(identity: &ImageIdentity, drafts: &[EntryDraft]) -> Vec<(String, String)> {
-    let mut targets: Vec<(String, String)> = Vec::new();
+    // 最初に現れた位置を鍵ごとに記録する。長い鍵を複製せず、最後に表から出力へ移す。
+    let mut positions = HashMap::new();
+    let mut targets = Vec::new();
     for draft in drafts {
         let urls = draft.image_url.iter().cloned().chain(
             draft
                 .body_html
                 .as_deref()
-                .map(image_sources)
-                .unwrap_or_default(),
+                .into_iter()
+                .flat_map(image_sources_iter),
         );
         for url in urls {
             // 保存済みの参照 (詳細を取り直さなかった記事の画像) や旧形式の画像は、ここでは取れない。
@@ -2959,10 +2961,14 @@ pub fn prefetch_targets(identity: &ImageIdentity, drafts: &[EntryDraft]) -> Vec<
                 continue;
             }
             let key = identity.identify(&url).into_owned();
-            if !targets.iter().any(|(known, _)| *known == key) {
-                targets.push((key, url));
+            if let std::collections::hash_map::Entry::Vacant(slot) = positions.entry(key) {
+                slot.insert(targets.len());
+                targets.push((String::new(), url));
             }
         }
+    }
+    for (key, index) in positions {
+        targets[index].0 = key;
     }
     targets
 }
@@ -3411,6 +3417,82 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn prefetch_keeps_first_url_and_order_across_articles() {
+        let identity = signed_images();
+        let mut inputs = Vec::new();
+        let mut expected = Vec::new();
+        for i in (0..128).rev() {
+            let url = format!("https://cdn.example.com/secure/{i}.png?s=first");
+            let mut article = draft(
+                &i.to_string(),
+                "告知",
+                &format!(r#"<img src="https://cdn.example.com/secure/{i}.png?s=second">"#),
+            );
+            article.image_url = Some(url.clone());
+            expected.push((identity.reference(&url).unwrap(), url));
+            inputs.push(article);
+        }
+        // 既出の画像が後の記事に別の署名で現れても、最初に見た順と取得先を保つ。
+        inputs.push(draft(
+            "again",
+            "追記",
+            r#"<img src="https://cdn.example.com/secure/127.png?s=third">"#,
+        ));
+        assert_eq!(prefetch_targets(&identity, &inputs), expected);
+    }
+
+    #[test]
+    #[ignore = "画像の先読み候補を集める時間を比較する"]
+    fn benchmark_prefetch_targets() {
+        let identity = ImageIdentity::default();
+        for count in [10, 1_000, 4_000] {
+            for distinct in [count, count / 10] {
+                let html: String = (0..count)
+                    .map(|i| {
+                        format!(
+                            r#"<img src="https://example.com/image/{:05}.jpg">"#,
+                            i % distinct
+                        )
+                    })
+                    .collect();
+                let inputs = [draft("1", "告知", &html)];
+                // 変更前はすべての既出キーを順に調べていた。入力は本文画像のみ。
+                let linear = || {
+                    let mut targets = Vec::new();
+                    for url in image_sources(&html) {
+                        if !url.starts_with("http") || ImageCache::is_internal(&url) {
+                            continue;
+                        }
+                        let key = identity.identify(&url).into_owned();
+                        if !targets.iter().any(|(known, _)| *known == key) {
+                            targets.push((key, url));
+                        }
+                    }
+                    targets
+                };
+                let indexed = || prefetch_targets(&identity, &inputs);
+                assert_eq!(linear(), indexed());
+                let median = |run: &dyn Fn() -> Vec<(String, String)>| {
+                    let mut times = [StdDuration::ZERO; 7];
+                    for elapsed in &mut times {
+                        let start = Instant::now();
+                        let targets = run();
+                        *elapsed = start.elapsed();
+                        assert_eq!(targets.len(), distinct);
+                    }
+                    times.sort_unstable();
+                    times[3]
+                };
+                eprintln!(
+                    "{count} 枚、{distinct} 種類　線形探索 {:?}、ハッシュ表 {:?}",
+                    median(&linear),
+                    median(&indexed)
+                );
+            }
+        }
     }
 
     #[test]
