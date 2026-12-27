@@ -759,6 +759,20 @@ impl Store {
         Ok(changed)
     }
 
+    /// 指定した記事の本文 HTML だけをまとめて読む。ID が多くても SQL の変数は 1 個に収める。
+    pub fn body_htmls(&self, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT id, body_html FROM entries WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = statement.query_map([serde_json::to_string(ids)?], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
         let sql = format!(
             "SELECT {SUMMARY_COLUMNS}, body_html, body_text, updated_at, body_checked_at FROM entries WHERE id = ?1"
@@ -2908,6 +2922,40 @@ mod tests {
         assert_eq!(
             store.image_fetch_url("game", &detail).unwrap(),
             Some(signed("detail", "A2", 1))
+        );
+    }
+
+    #[test]
+    fn body_htmls_reads_only_requested_html_even_for_many_ids() {
+        let mut store = Store::open_in_memory().unwrap();
+        let added = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[
+                    draft("1", "記事", "<p>本文</p>"),
+                    draft("2", "別記事", "別の本文"),
+                ],
+                None,
+                now(),
+            )
+            .unwrap()
+            .added;
+        // 全文を読み直すと失敗する。HTML 以外の列は使わない。
+        let id = added[0].id;
+        store
+            .conn
+            .execute("UPDATE entries SET body_text = x'FF' WHERE id = ?1", [id])
+            .unwrap();
+        assert!(store.entry(id).is_err());
+        assert!(store.body_htmls(&[]).unwrap().is_empty());
+        // 同じ ID や削除済みの ID が含まれ、SQLite の変数の上限を超える件数でも読める。
+        let mut ids = vec![id; 33_000];
+        ids.push(i64::MAX);
+        assert_eq!(
+            store.body_htmls(&ids).unwrap(),
+            HashMap::from([(id, "<p>本文</p>".to_string())])
         );
     }
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use gnn_core::agenda::{Agenda, Days};
 use gnn_core::config::{PickupSettings, PickupTopic};
-use gnn_core::{Channel, EntryQuery, EntrySummary};
+use gnn_core::{Channel, EntryQuery, EntrySummary, Store};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use crate::http_client::display_uri;
-use crate::services::image_sources;
+use crate::services::image_sources_iter;
 use crate::state::{AppEvent, AppState};
 use crate::ui::components::SourceAvatar;
 use crate::ui::theme::Palette;
@@ -55,6 +55,50 @@ struct Slide {
     entry: EntrySummary,
     topics: Vec<PickupTopic>,
     image: Option<String>,
+}
+
+/// ストアから読み出した要約と、代表画像を補う記事だけの本文。
+struct PickupRows {
+    slides: Vec<Slide>,
+    bodies: HashMap<i64, String>,
+}
+
+impl PickupRows {
+    fn load(
+        store: &Store,
+        query: &EntryQuery,
+        mut matches: HashMap<i64, Vec<PickupTopic>>,
+    ) -> anyhow::Result<Self> {
+        let mut missing = Vec::new();
+        let slides = store
+            .query(query)?
+            .into_iter()
+            .map(|entry| {
+                let image = entry.image_url.as_deref().and_then(hero_image);
+                if image.is_none() {
+                    missing.push(entry.id);
+                }
+                let topics = matches.remove(&entry.id).unwrap_or_default();
+                Slide {
+                    entry,
+                    topics,
+                    image,
+                }
+            })
+            .collect();
+        let bodies = store.body_htmls(&missing)?;
+        Ok(Self { slides, bodies })
+    }
+
+    /// 本文から画像を探す間はストアのロックを持たない。
+    fn into_slides(mut self) -> Vec<Slide> {
+        for slide in &mut self.slides {
+            if let Some(html) = self.bodies.remove(&slide.entry.id) {
+                slide.image = image_sources_iter(&html).find_map(|uri| hero_image(&uri));
+            }
+        }
+        self.slides
+    }
 }
 
 const SLIDE_DURATION: Duration = Duration::from_millis(320);
@@ -170,7 +214,7 @@ impl NewsHero {
     fn reload(&mut self, cx: &mut Context<Self>) {
         let app = self.app.read(cx);
         let now = Utc::now();
-        let mut matches = matches(
+        let matches = matches(
             app.agenda(),
             &self.settings.topics,
             now,
@@ -209,28 +253,9 @@ impl NewsHero {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    services.with_store(|store| -> anyhow::Result<Vec<Slide>> {
-                        store
-                            .query(&query)?
-                            .into_iter()
-                            .map(|entry| {
-                                let mut image = entry.image_url.as_deref().and_then(hero_image);
-                                if image.is_none()
-                                    && let Some(full) = store.entry(entry.id)?
-                                {
-                                    image = image_sources(&full.body_html)
-                                        .iter()
-                                        .find_map(|uri| hero_image(uri));
-                                }
-                                let topics = matches.remove(&entry.id).unwrap_or_default();
-                                Ok(Slide {
-                                    entry,
-                                    topics,
-                                    image,
-                                })
-                            })
-                            .collect()
-                    })
+                    services
+                        .with_store(|store| PickupRows::load(store, &query, matches))
+                        .map(PickupRows::into_slides)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
@@ -609,6 +634,157 @@ mod tests {
         assert_eq!(previous.offset(halfway), 0.5);
         assert_eq!(previous.offset(halfway + SLIDE_DURATION / 2), 0.25);
         assert_eq!(previous.offset(halfway + SLIDE_DURATION), 0.0);
+    }
+
+    fn pickup_draft(id: usize, image: Option<&str>, body: &str) -> gnn_core::EntryDraft {
+        gnn_core::EntryDraft {
+            external_id: id.to_string(),
+            title: format!("記事{id}"),
+            url: None,
+            published: None,
+            body_html: Some(body.into()),
+            image_url: image.map(String::from),
+            note: None,
+            list_signature: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn pickup_reads_only_missing_images_and_keeps_the_first_usable_reference() {
+        use gnn_core::source::{UrlIdentity, UrlIdentityRule};
+
+        let mut store = Store::open_in_memory().unwrap();
+        let images = gnn_core::ImageIdentity::new(
+            "game",
+            &UrlIdentity {
+                images: vec![UrlIdentityRule {
+                    origin: "https://cdn.example.com".into(),
+                    path_prefix: Some("/signed/".into()),
+                    ignore_query: vec!["s".into()],
+                }],
+            },
+        );
+        let signed = "https://cdn.example.com/signed/photo.jpg?s=one";
+        let html = format!(
+            r#"<img src="data:,skip"><img src="{signed}"><img src="https://example.com/last">"#
+        );
+        let drafts = [
+            pickup_draft(1, Some("https://example.com/main#top"), &html),
+            pickup_draft(2, Some("file:///skip"), &html),
+            pickup_draft(
+                3,
+                None,
+                r#"<img src="https://example.com/a?v=1&amp;b=2#top">"#,
+            ),
+            pickup_draft(4, None, "画像なし"),
+        ];
+        let added = store
+            .apply_fetch("game", Channel::News, &images, &drafts, None, Utc::now())
+            .unwrap()
+            .added;
+        let topics = vec![PickupTopic::StartsToday, PickupTopic::EndsToday];
+        let pending = PickupRows::load(
+            &store,
+            &EntryQuery::channel(Channel::News),
+            HashMap::from([(added[1].id, topics.clone())]),
+        )
+        .unwrap();
+        assert!(!pending.bodies.contains_key(&added[0].id));
+        assert_eq!(pending.bodies.len(), 3);
+        let slides = pending.into_slides();
+        assert_eq!(slides.len(), 4);
+        assert_eq!(slides[3].image.as_deref(), Some("https://example.com/main"));
+        assert_eq!(slides[2].topics, topics);
+        assert_eq!(slides[2].image, Some(images.reference(signed).unwrap()));
+        assert_eq!(
+            slides[1].image.as_deref(),
+            Some("https://example.com/a?v=1&b=2")
+        );
+        assert_eq!(slides[0].image, None);
+    }
+
+    /// ストアを占有する区間を旧処理と比較する。新処理でロックを外してから探す時間は含めない。
+    #[test]
+    #[ignore = "手動の性能計測。通常のテストでは時間を評価しない"]
+    fn measure_pickup_images() {
+        let text = "ゲームのお知らせです。".repeat(32);
+        let url = "https://example.com/image.jpg";
+        let html = format!(r#"{text}<img src="{url}">"#);
+        for (case, image, body) in [
+            ("代表画像", Some(url), &html),
+            ("本文画像", None, &html),
+            ("画像なし", None, &text),
+        ] {
+            let mut store = Store::open_in_memory().unwrap();
+            let drafts: Vec<_> = (0..200).map(|i| pickup_draft(i, image, body)).collect();
+            let added = store
+                .apply_fetch(
+                    "game",
+                    Channel::News,
+                    &gnn_core::ImageIdentity::default(),
+                    &drafts,
+                    None,
+                    Utc::now(),
+                )
+                .unwrap()
+                .added;
+            let query = EntryQuery {
+                ids: Some(added.iter().map(|row| row.id).collect()),
+                limit: added.len(),
+                ..EntryQuery::channel(Channel::News)
+            };
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for trial in 0..9 {
+                let start = Instant::now();
+                let mut previous = Vec::new();
+                let mut individual_reads = 0;
+                for entry in store.query(&query).unwrap() {
+                    let image = entry.image_url.as_deref().and_then(hero_image).or_else(|| {
+                        individual_reads += 1;
+                        let full = store.entry(entry.id).unwrap().unwrap();
+                        crate::services::image_sources(&full.body_html)
+                            .iter()
+                            .find_map(|uri| hero_image(uri))
+                    });
+                    previous.push(Slide {
+                        entry,
+                        image,
+                        topics: Vec::new(),
+                    });
+                }
+                let before = start.elapsed();
+                let start = Instant::now();
+                let pending = PickupRows::load(&store, &query, HashMap::new()).unwrap();
+                let after = start.elapsed();
+                assert_eq!(individual_reads, pending.bodies.len());
+                if trial == 0 {
+                    // 一覧 1 回に加え、旧処理は entry ごとに 1 回、現行は補完対象があれば 1 回。
+                    eprintln!(
+                        "{case} 読み取り回数 {} → {}",
+                        1 + individual_reads,
+                        1 + usize::from(!pending.bodies.is_empty())
+                    );
+                }
+                let slides = pending.into_slides();
+                assert!(
+                    slides
+                        .iter()
+                        .map(|slide| &slide.image)
+                        .eq(previous.iter().map(|slide| &slide.image))
+                );
+                if trial >= 2 {
+                    old.push(before);
+                    new.push(after);
+                }
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            eprintln!(
+                "{case} 200件のストア占有時間の中央値 {:?} → {:?}",
+                old[3], new[3]
+            );
+        }
     }
 
     #[test]
