@@ -1427,7 +1427,7 @@ impl Services {
             }
             Err(err) => Err(err),
         };
-        let output = match &known {
+        let mut output = match &known {
             Ok(known) => {
                 // 詳細ページから本文を取るソースは、予定の時間が近いメンテナンスの記事の本文を取り直す
                 // (1 週間前の予告に当日足された完了・延長の追記を拾うため)。
@@ -1499,24 +1499,24 @@ impl Services {
         let channel = source.channel;
         let images = ImageIdentity::of(source);
         let save_images = images.clone();
-        let drafts = output.drafts.clone();
-        let listed = output.listed;
-        let fetch_status = output.status;
-        let fetch_message = output.message.clone();
+        // 保存に失敗しても、今回の署名付き URL で画像を先読みできるよう、本文を複製せず共有する。
+        let recheck_misses = std::mem::take(&mut output.recheck_misses);
+        let output = Arc::new(output);
+        let save_output = Arc::clone(&output);
         let saved = self
             .blocking(move |store| {
                 if !services.has_source(&source_id) {
                     return Ok(None);
                 }
-                let mut status = fetch_status;
-                let mut message = fetch_message;
+                let mut status = save_output.status;
+                let mut message = save_output.message.clone();
                 let mut report = gnn_core::ApplyReport::default();
                 if status != RunStatus::Failed {
                     match store.apply_fetch(
                         &source_id,
                         channel,
                         &save_images,
-                        &drafts,
+                        &save_output.drafts,
                         None,
                         Utc::now(),
                     ) {
@@ -1532,7 +1532,7 @@ impl Services {
                     started_at,
                     finished_at: Utc::now(),
                     status,
-                    listed,
+                    listed: save_output.listed,
                     added: report.added.len(),
                     updated: report.updated,
                     message: message.clone(),
@@ -1616,7 +1616,7 @@ impl Services {
         Some(FetchOutcome {
             summary,
             added,
-            recheck_misses: output.recheck_misses,
+            recheck_misses,
         })
     }
 
@@ -3331,6 +3331,56 @@ mod tests {
                 .try_iter()
                 .any(|event| matches!(event, ServiceEvent::ImagesCached { .. }))
         );
+    }
+
+    #[test]
+    fn failed_save_still_prefetches_the_signed_image_from_the_drafts() {
+        use std::io::{Read as _, Write as _};
+
+        let (_dir, services, _events) = offline_services();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        add_local_feed(&services, "game", listener.local_addr().unwrap().port());
+        let image = "http://127.0.0.1/banner.png?s=A";
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let feed = format!(
+                r#"<rss version="2.0"><channel><title>Game</title>
+                <item><title>News</title><guid>1</guid><description><![CDATA[<img src="{image}">]]></description></item></channel></rss>"#
+            );
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}", feed.len()).unwrap();
+        });
+        let mut source = news_source(&services).config;
+        source
+            .url_identity
+            .images
+            .push(gnn_core::source::UrlIdentityRule {
+                origin: "http://127.0.0.1".into(),
+                path_prefix: None,
+                ignore_query: vec!["s".into()],
+            });
+        let key = ImageIdentity::of(&source).reference(image).unwrap();
+        services
+            .save_local_source("game", &source.to_yaml().unwrap(), true)
+            .unwrap();
+        let db = rusqlite::Connection::open(services.paths().database_file()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_article BEFORE INSERT ON entries
+            BEGIN SELECT RAISE(ABORT, 'reject article'); END;",
+        )
+        .unwrap();
+
+        let summaries = services.fetch_once_blocking();
+        assert_eq!(summaries[0].status, RunStatus::Failed);
+        assert!(
+            summaries[0]
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("reject article")
+        );
+        // 画像は公開 URL に限るため、保存が失敗しても先読みを試せば参照の鍵に失敗が記録される。
+        assert_eq!(services.0.image_failures.lock()[&key].count, 1);
     }
 
     #[test]

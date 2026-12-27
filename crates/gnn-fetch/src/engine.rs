@@ -174,7 +174,7 @@ impl Trace {
 }
 
 /// 一覧から読んだ 1 件。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct ListItem {
     id: Option<String>,
     title: Option<String>,
@@ -188,6 +188,15 @@ struct ListItem {
 }
 
 impl ListItem {
+    /// ページ送りと候補の統合で同じ記事 URL を使うため、一覧を読み出したときに一度だけ解決する。
+    fn resolve_links(&mut self, base: &Url) {
+        self.url = self.url.as_deref().and_then(|url| resolve(url, base));
+        self.image = self
+            .image
+            .as_deref()
+            .and_then(|image| resolve(&decode_entities(image), base));
+    }
+
     /// 保存済みの記事の値から作る。一覧に見つからなかった、詳細を取り直す記事に使う。
     fn from_known(external_id: &str, known: &KnownItem) -> Self {
         Self {
@@ -596,6 +605,11 @@ impl Engine {
     ) -> Result<(Vec<(ListItem, Url)>, Vec<String>)> {
         let label = list.label(index);
         let pages = list.pages();
+        let keep_json = input
+            .source
+            .detail
+            .as_ref()
+            .is_some_and(detail_needs_list_json);
         let max_pages = pages.map_or(1, |pages| pages.max_pages().clamp(1, MAX_PAGES));
         let html_fields = match list {
             ListSpec::Html(list) => Some(CompiledFields::compile(&list.fields, vars)?),
@@ -638,7 +652,16 @@ impl Engine {
                     break;
                 }
             };
-            let page = match read_page(list, &fetched, first, vars, html_fields.as_ref(), ctx) {
+            let base = fetched.url.clone();
+            let mut page = match read_page(
+                list,
+                fetched,
+                first,
+                vars,
+                html_fields.as_ref(),
+                ctx,
+                keep_json,
+            ) {
                 Ok(page) => page,
                 Err(err) if first => return Err(err),
                 // 2 ページ目以降を読めなければ、一部の失敗として止める。正常な終わりとみなすと、
@@ -654,33 +677,25 @@ impl Engine {
             };
             let count = page.items.len();
             let raw = page.raw;
-            let base = fetched.url.clone();
             // お知らせでは、このページの記事がすべて取得済みか古ければ、先は読まない。
             // 条件で全件を除いたページは、次のページに記事があるかもしれないので続ける。
             // 取り直す記事がまだ見つかっていなければ、取得済みの記事だけのページでも続ける
             // (古い記事だけのページなら、その先にもないので止める)。
-            let ids: Vec<Option<String>> = page
-                .items
-                .iter()
-                .map(|item| {
-                    let mut resolved = item.clone();
-                    resolved.url = item.url.as_deref().and_then(|url| resolve(url, &base));
-                    external_id(&resolved)
-                })
-                .collect();
-            for id in ids.iter().flatten() {
-                unseen_rechecks.remove(id.as_str());
+            let mut all_old = true;
+            let mut all_known_or_old = true;
+            for item in &mut page.items {
+                item.resolve_links(&base);
+                let id = external_id(item);
+                if let Some(id) = id {
+                    unseen_rechecks.remove(id);
+                }
+                if !is_too_old(item.published, cutoff) {
+                    all_old = false;
+                    all_known_or_old &= id.is_some_and(|id| input.known.contains_key(id));
+                }
             }
-            let all_old = page
-                .items
-                .iter()
-                .all(|item| is_too_old(item.published, cutoff));
-            let nothing_new = !page.items.is_empty()
-                && (all_old || unseen_rechecks.is_empty())
-                && page.items.iter().zip(&ids).all(|(item, id)| {
-                    is_too_old(item.published, cutoff)
-                        || id.as_ref().is_some_and(|id| input.known.contains_key(id))
-                });
+            let nothing_new =
+                count > 0 && all_known_or_old && (all_old || unseen_rechecks.is_empty());
             trace.push(Stage::List, page_title, format!("{url} → {count} 件"), true);
             items.extend(page.items.into_iter().map(|item| (item, base.clone())));
             next = page.next.and_then(|next| match pages {
@@ -1125,7 +1140,7 @@ struct Merged {
     recheck_misses: HashMap<String, RecheckMiss>,
 }
 
-/// 一覧の記事の URL と画像を絶対 URL にして見分け、重複を除く (同じ記事は先の一覧の値を使う)。
+/// 一覧を読んだときに URL を解決した記事を見分け、重複を除く (同じ記事は先の一覧の値を使う)。
 /// 一覧に記事があるのにどれも見分けられなければ、ページの構造が変わったとみなして誤りにする。
 ///
 /// 取り直す記事 (`recheck_ids`) のうち一覧に見つからなかったもの (ページ送りの外・一覧から外れた記事) は、
@@ -1141,21 +1156,16 @@ fn merge_candidates(
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     let mut unidentified = 0;
-    for (mut item, base) in items {
-        item.url = item.url.as_deref().and_then(|url| resolve(url, &base));
-        item.image = item
-            .image
-            .as_deref()
-            .and_then(|image| resolve(&decode_entities(image), &base));
+    for (item, base) in items {
         let Some(external_id) = external_id(&item) else {
             unidentified += 1;
             continue;
         };
-        if !seen.insert(external_id.clone()) {
+        if !seen.insert(external_id.to_owned()) {
             continue;
         }
         candidates.push(Candidate {
-            external_id,
+            external_id: external_id.to_owned(),
             item,
             base: Some(base),
             revisit: false,
@@ -1310,11 +1320,11 @@ fn detail_from_json(
 }
 
 /// 記事を見分ける値。ID → URL → タイトルの順。
-fn external_id(item: &ListItem) -> Option<String> {
+fn external_id(item: &ListItem) -> Option<&str> {
     item.id
-        .clone()
-        .or_else(|| item.url.clone())
-        .or_else(|| item.title.clone())
+        .as_deref()
+        .or(item.url.as_deref())
+        .or(item.title.as_deref())
 }
 
 /// リクエストを組み立てる。`param` があれば問い合わせに足す (同じ名前があれば置き換える)。
@@ -1492,13 +1502,16 @@ fn clean_title(title: &str) -> String {
 /// 1 ページを読む。`first` なら一覧の要素が見つからないことを誤りにする。
 fn read_page(
     list: &ListSpec,
-    fetched: &Fetched,
+    fetched: Fetched,
     first: bool,
     vars: &BTreeMap<String, String>,
     html_fields: Option<&CompiledFields>,
     ctx: DateContext,
+    keep_json: bool,
 ) -> Result<Page> {
-    let text = || fetched.text(list.request().encoding.as_deref());
+    // JSON や HTML を組み立てる前に、文字列化した応答の元のバイト列を解放する。
+    let text = fetched.text(list.request().encoding.as_deref());
+    drop(fetched);
     let json_next = |json: &Value| match list.pages() {
         Some(PagesSpec::NextLink(next)) => next
             .pointer
@@ -1513,7 +1526,7 @@ fn read_page(
     match list {
         ListSpec::Feed(feed) => {
             // 取得の定義の文字コード (`request.encoding`) と応答の charset を効かせるため、先に文字列にする。
-            let items = parse_feed(&feed_bytes(&text()), feed.content, ctx)?;
+            let items = parse_feed(&feed_bytes(&text), feed.content, ctx)?;
             Ok(Page {
                 raw: items.len(),
                 items,
@@ -1521,30 +1534,41 @@ fn read_page(
             })
         }
         ListSpec::Json(list) => {
-            let json = parse_json(&text()).context("応答が JSON ではありません")?;
-            let (items, raw) =
-                json_items(&json, &list.items, &list.fields, &list.filter, ctx, vars)?;
-            Ok(Page {
-                items,
-                raw,
-                next: json_next(&json),
-            })
+            let json = parse_json(&text).context("応答が JSON ではありません")?;
+            drop(text);
+            let next = json_next(&json);
+            let (items, raw) = json_items(
+                json,
+                &list.items,
+                &list.fields,
+                &list.filter,
+                ctx,
+                vars,
+                keep_json,
+            )?;
+            Ok(Page { items, raw, next })
         }
         ListSpec::HtmlJson(list) => {
-            let json = embedded_json(&text(), &list.selector, list.attr.as_deref())?;
-            let (items, raw) =
-                json_items(&json, &list.items, &list.fields, &list.filter, ctx, vars)?;
-            Ok(Page {
-                items,
-                raw,
-                next: json_next(&json),
-            })
+            let json = embedded_json(&text, &list.selector, list.attr.as_deref())?;
+            drop(text);
+            let next = json_next(&json);
+            let (items, raw) = json_items(
+                json,
+                &list.items,
+                &list.fields,
+                &list.filter,
+                ctx,
+                vars,
+                keep_json,
+            )?;
+            Ok(Page { items, raw, next })
         }
         ListSpec::Html(list) => {
             let fields = html_fields.context("一覧の項目を解釈できません")?;
             let items_selector = selector(&list.items)?;
             let require = list.require.as_deref().map(selector).transpose()?;
-            let document = Html::parse_document(&text());
+            let document = Html::parse_document(&text);
+            drop(text);
             let elements: Vec<_> = document.select(&items_selector).collect();
             if elements.is_empty() && first {
                 bail!(
@@ -1614,14 +1638,16 @@ fn default_link(element: scraper::ElementRef<'_>) -> Option<String> {
 }
 
 fn json_items(
-    json: &Value,
+    mut json: Value,
     items: &str,
     fields: &JsonFields,
     filter: &[gnn_core::source::Condition],
     ctx: DateContext,
     vars: &BTreeMap<String, String>,
+    keep_json: bool,
 ) -> Result<(Vec<ListItem>, usize)> {
-    let array = match pointer(json, items) {
+    // 次のページの値を読み終えた JSON から、記事の配列を複製せずに取り出す。
+    let array = match json.pointer_mut(items).map(Value::take) {
         Some(Value::Array(array)) => array,
         Some(_) => bail!(
             "`{}` は配列ではありません",
@@ -1629,16 +1655,17 @@ fn json_items(
         ),
         None => bail!("記事の配列 `{items}` が見つかりません"),
     };
+    let raw = array.len();
     let items = array
-        .iter()
+        .into_iter()
         .filter(|item| filter.iter().all(|condition| matches(item, condition)))
         .map(|item| {
-            let mut list_item = read_json_item(item, fields, ctx, vars);
-            list_item.json = Some(item.clone());
+            let mut list_item = read_json_item(&item, fields, ctx, vars);
+            list_item.json = keep_json.then_some(item);
             list_item
         })
         .collect();
-    Ok((items, array.len()))
+    Ok((items, raw))
 }
 
 fn read_json_item(
@@ -2539,7 +2566,7 @@ lists:
             parse_feed(&feed_bytes(&feed(title)), FeedContent::Auto, test_ctx())
                 .unwrap()
                 .iter()
-                .map(external_id)
+                .map(|item| external_id(item).map(str::to_owned))
                 .collect::<Vec<Option<String>>>()
         };
         // `guid` がなければ、feed-rs が作る「リンク + 題名」のハッシュ (リンクもなければ毎回変わる UUID)
@@ -3875,16 +3902,16 @@ lists:
         url: &str,
         published: Option<DateTime<Utc>>,
     ) -> (ListItem, Url) {
-        (
-            ListItem {
-                id: id.map(str::to_string),
-                title: Some(format!("記事 {url}")),
-                url: Some(url.to_string()),
-                published: published.map(Published::datetime),
-                ..ListItem::default()
-            },
-            Url::parse("https://example.com/news/").unwrap(),
-        )
+        let base = Url::parse("https://example.com/news/").unwrap();
+        let mut item = ListItem {
+            id: id.map(str::to_string),
+            title: Some(format!("記事 {url}")),
+            url: Some(url.to_string()),
+            published: published.map(Published::datetime),
+            ..ListItem::default()
+        };
+        item.resolve_links(&base);
+        (item, base)
     }
 
     fn candidate_ids(candidates: &[Candidate]) -> Vec<&str> {
@@ -4041,6 +4068,83 @@ lists:
         }
     }
 
+    #[tokio::test]
+    async fn keeps_list_json_only_when_the_detail_request_uses_it() {
+        let json =
+            r#"{"items":[{"url":"article","title":"告知","nested":{"slug":"one"},"next":"2"}]}"#;
+        let engine = engine();
+        for (kind, text) in [
+            ("json", json.to_string()),
+            (
+                "html_json\n    selector: script",
+                format!("<script>{json}</script>"),
+            ),
+        ] {
+            let (base, hits) = serve(vec![
+                ("/list/1", "text/plain; charset=utf-8", text.clone()),
+                ("/list/2", "text/plain; charset=utf-8", text),
+            ])
+            .await;
+            for (suffix, needs_json) in [
+                ("", false),
+                (
+                    "detail:\n  kind: html\n  request: { url: '{base}/detail/{{item.id}}' }",
+                    false,
+                ),
+                (
+                    "detail:\n  kind: html\n  request: { url: '{base}/detail/{{/nested/slug}}' }",
+                    true,
+                ),
+            ] {
+                let config = source(
+                    &format!(
+                        r#"
+lists:
+  - kind: {kind}
+    request: {{ url: '{{base}}/list/1' }}
+    items: /items
+    fields: {{ id: /id, title: /title, url: /url }}
+    pages: {{ kind: next_link, pointer: /items/0/next, max_pages: 2 }}
+{suffix}
+"#
+                    ),
+                    &base,
+                );
+                hits.lock().clear();
+                let (items, warnings) = engine
+                    .read_list(
+                        &config.lists[0],
+                        0,
+                        &BTreeMap::new(),
+                        test_ctx(),
+                        &input(&config, &HashMap::new()),
+                        None,
+                        &mut Trace::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(warnings.is_empty(), "{warnings:?}");
+                // 記事の配列の中に次のページの指定があっても、取り出す前に読めている。
+                assert_eq!(hits.lock().as_slice(), ["/list/1", "/list/2"]);
+                let item = &items[0].0;
+                assert_eq!(item.title.as_deref(), Some("告知"));
+                assert_eq!(item.json.is_some(), needs_json);
+                if needs_json {
+                    assert_eq!(item.json.as_ref().unwrap()["nested"]["slug"], "one");
+                }
+                // ID がない記事は解決済みの URL で、ページ送りと候補の統合の両方を決める。
+                if suffix.is_empty() {
+                    let url = format!("{base}/list/article");
+                    let known = HashMap::from([(url.clone(), stored_item(Some(&url)))]);
+                    hits.lock().clear();
+                    let output = engine.run(input(&config, &known)).await;
+                    assert_eq!(hits.lock().as_slice(), ["/list/1"]);
+                    assert_eq!(output.listed_ids, [url]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn json_filters_distinguish_large_integer_categories() {
         use gnn_core::source::Condition;
@@ -4064,12 +4168,13 @@ lists:
                 ..Condition::default()
             };
             json_items(
-                &items,
+                items,
                 "",
                 &fields,
                 &[condition],
                 test_ctx(),
                 &BTreeMap::new(),
+                false,
             )
             .unwrap()
             .0
