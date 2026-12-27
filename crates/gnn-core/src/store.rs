@@ -1815,11 +1815,10 @@ fn upsert(
 
     let published_changed = existing.published_at != published_at
         || existing.published_precision != published_precision;
-    let metadata_changed = existing.title != draft.title
-        || existing.url != draft.url
-        || image_changed
-        || existing.note != draft.note
-        || published_changed;
+    let title_changed = existing.title != draft.title;
+    let title_or_note_changed = title_changed || existing.note != draft.note;
+    let metadata_changed =
+        title_or_note_changed || existing.url != draft.url || image_changed || published_changed;
     if !metadata_changed && !body_changed {
         // 記事は変わっていない。取り直しの判断に使う一覧の署名と、本文を確かめた時刻を残す。
         // 画像の参照だけが直った値も差し替える。本文の文字は変わらないので、版・既読・検索は
@@ -1857,7 +1856,7 @@ fn upsert(
         return Ok(Upsert::Unchanged);
     }
     // 予定の読み取りに使う中身 (題名・本文・投稿日時) が変わったら、記事の版を上げる。
-    let content_changed = existing.title != draft.title || published_changed || body_changed;
+    let content_changed = title_changed || published_changed || body_changed;
 
     let first_seen_at = from_unix(existing.first_seen_at);
     let sort_at = sort_time(draft.published, first_seen_at).timestamp();
@@ -1886,28 +1885,32 @@ fn upsert(
         invalidate_schedule(tx, existing.id)?;
     }
 
-    let body_text = match body_to_write {
-        Some((body_html, hash)) => {
-            let body_text = html_to_text(body_html);
-            tx.execute(
-                "UPDATE entries SET body_html = ?2, body_text = ?3, content_hash = ?4 WHERE id = ?1",
-                params![existing.id, body_html, body_text, hash],
-            )?;
-            body_text
-        }
-        None => tx.query_row(
-            "SELECT body_text FROM entries WHERE id = ?1",
-            [existing.id],
-            |row| row.get(0),
-        )?,
-    };
-    tx.execute(
-        "UPDATE entries_fts SET search = ?2 WHERE rowid = ?1",
-        params![
-            existing.id,
-            search_text(&draft.title, &body_text, draft.note.as_deref())
-        ],
-    )?;
+    // 検索対象は題名・注記・本文だけ。本文を差し替えるときは、画像の参照を直す場合も
+    // 保存するテキストと検索索引を同じ HTML から作る。
+    if title_or_note_changed || body_to_write.is_some() {
+        let body_text = match body_to_write {
+            Some((body_html, hash)) => {
+                let body_text = html_to_text(body_html);
+                tx.execute(
+                    "UPDATE entries SET body_html = ?2, body_text = ?3, content_hash = ?4 WHERE id = ?1",
+                    params![existing.id, body_html, body_text, hash],
+                )?;
+                body_text
+            }
+            None => tx.query_row(
+                "SELECT body_text FROM entries WHERE id = ?1",
+                [existing.id],
+                |row| row.get(0),
+            )?,
+        };
+        tx.execute(
+            "UPDATE entries_fts SET search = ?2 WHERE rowid = ?1",
+            params![
+                existing.id,
+                search_text(&draft.title, &body_text, draft.note.as_deref())
+            ],
+        )?;
+    }
     record_images(
         tx,
         existing.id,
@@ -2592,6 +2595,120 @@ mod tests {
             )
             .unwrap();
         assert!(!store.entry(id).unwrap().unwrap().summary.read);
+    }
+
+    #[test]
+    fn metadata_updates_skip_fts_but_keep_revision_and_read_rules() {
+        let mut store = Store::open_in_memory().unwrap();
+        let images = ImageIdentity::default();
+        let mut article = draft("1", "告知", "<p>メンテナンス</p>");
+        let save = |store: &mut Store, article: &EntryDraft| {
+            store
+                .apply_fetch(
+                    "game",
+                    Channel::News,
+                    &images,
+                    std::slice::from_ref(article),
+                    None,
+                    now(),
+                )
+                .unwrap()
+        };
+        let id = save(&mut store, &article).added[0].id;
+        store.set_read(id, true, now()).unwrap();
+        let input = store
+            .pending_analyses("ext/1", &contexts(&["game"]), 1)
+            .unwrap();
+        store
+            .save_analyses(
+                &[result(&input[0], Ok(Schedule::default()))],
+                &mut as_written,
+            )
+            .unwrap();
+        let initial = revision(&store, id);
+        let check = |store: &mut Store, article: &EntryDraft, current: bool| {
+            let changes = store.conn.total_changes();
+            assert_eq!(save(store, article).updated, 1);
+            // 画像の参照も予定の行もない記事なので、書き込むのは記事の 1 行だけ。
+            assert_eq!(store.conn.total_changes() - changes, 1);
+            assert_eq!(store.entry_schedule(id).unwrap().unwrap().current, current);
+            assert!(store.entry(id).unwrap().unwrap().summary.read);
+        };
+        article.url = Some("https://example.com/new".into());
+        check(&mut store, &article, true);
+        article.body_html = None;
+        article.image_url = Some("https://example.com/new.png".into());
+        check(&mut store, &article, true);
+        assert_eq!(revision(&store, id), initial);
+        article.published = Some(Published::datetime(now()));
+        check(&mut store, &article, false);
+        assert_eq!(revision(&store, id), initial + 1);
+        let mut query = EntryQuery::channel(Channel::News);
+        query.search = Some("ﾒﾝﾃﾅﾝｽ".into());
+        assert_eq!(store.query(&query).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn metadata_updates_match_a_fresh_index_with_or_without_detail() {
+        let mut store = Store::open_in_memory().unwrap();
+        let images = ImageIdentity::default();
+        let mut body = "<p>ゲーム</p>";
+        let mut article = draft("1", "予告", body);
+        store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &images,
+                std::slice::from_ref(&article),
+                None,
+                now(),
+            )
+            .unwrap();
+        for (index, (title, note, detail)) in [
+            ("予告", Some("ＳＳＲ"), None),
+            ("開催", Some("ＳＳＲ"), None),
+            ("開催", None, None),
+            ("開催", None, Some("<p>ガチャ</p>")),
+            ("予告", Some("ＳＳＲ"), Some("<p>ゲーム</p>")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            article.title = title.into();
+            article.note = note.map(String::from);
+            article.body_html = detail.map(String::from);
+            body = detail.unwrap_or(body);
+            // 直前の対照を削除し、新規に作った同じ内容の記事と比較する。
+            let mut fresh = draft(&format!("new-{index}"), title, body);
+            fresh.note = article.note.clone();
+            let report = store
+                .apply_fetch(
+                    "game",
+                    Channel::News,
+                    &images,
+                    &[article.clone(), fresh],
+                    Some(&[]),
+                    now(),
+                )
+                .unwrap();
+            assert_eq!((report.updated, report.added.len()), (1, 1));
+            for (word, matches) in [
+                ("予告", title == "予告"),
+                ("開催", title == "開催"),
+                ("ssr", note.is_some()),
+                ("ｹﾞｰﾑ", body.contains("ゲーム")),
+                ("ガチャ", body.contains("ガチャ")),
+            ] {
+                let mut query = EntryQuery::channel(Channel::News);
+                query.search = Some(word.into());
+                let hits = store.query(&query).unwrap();
+                assert_eq!(
+                    hits.len(),
+                    if matches { 2 } else { 0 },
+                    "{word} / {article:?}"
+                );
+            }
+        }
     }
 
     #[test]
