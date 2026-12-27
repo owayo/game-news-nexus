@@ -23,7 +23,7 @@ use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures::StreamExt as _;
-use gnn_core::agenda::{self, AgendaDetail, AgendaItem, Resolution, SourceSchedule};
+use gnn_core::agenda::{self, AgendaDetail, Resolution, SourceSchedule};
 use gnn_core::catalog::{
     Adopted, CATALOG_READER_VERSION, CATALOG_URL, Catalog, ResolvedSource, hidden_adult_sources,
     resolve,
@@ -239,6 +239,8 @@ enum Pause {
     Register,
     /// `blocking` がストアのロックを取りに行く前。
     StoreLock,
+    /// 書き出し用の接続を開いたあと、ファイルに書き始める前。
+    LegacyExport,
     /// `shutdown` がストアを閉じる前 (閉じる係の中)。
     Close,
 }
@@ -263,6 +265,8 @@ struct Inner {
     runtime: FetchRuntime,
     /// 終わるときに閉じて `None` にする ([`Services::shutdown`])。
     store: Mutex<Option<Store>>,
+    /// 手動と定期の巡回が重なっても、古い内容で後から上書きしない。
+    legacy_export: Mutex<()>,
     engine: Engine,
     images: ImageCache,
     events: flume::Sender<ServiceEvent>,
@@ -582,6 +586,7 @@ impl Services {
                 config,
                 runtime: FetchRuntime(Some(runtime)),
                 store: Mutex::new(Some(store)),
+                legacy_export: Mutex::new(()),
                 engine: Engine::new(http),
                 images: ImageCache::new(paths.images_dir()),
                 events,
@@ -1778,18 +1783,10 @@ impl Services {
         // カタログを未取得のときは、保存済みの記事の公開区分を確認できない。
         if let Some(dir) = settings.legacy_export_dir.clone()
             && self.catalog_status().checked_at.is_some()
+            && let Err(err) = self.export_legacy(dir).await
+            && !is_stopped(&err)
         {
-            // 使わない成人向けのソースの記事と予定は書き出さない。
-            let hidden = self.hidden_sources();
-            let images = self.0.images.clone();
-            let result = self
-                .blocking(move |store| write_legacy(store, &dir, &hidden, &images))
-                .await;
-            if let Err(err) = result
-                && !is_stopped(&err)
-            {
-                tracing::error!("旧形式を書き出せません: {err:#}");
-            }
+            tracing::error!("旧形式を書き出せません: {err:#}");
         }
 
         let now = SystemTime::now();
@@ -1806,6 +1803,26 @@ impl Services {
             let _ = self.unless_stopped(prune).await;
         }
         pruned
+    }
+
+    /// 書き出しだけを直列にする。画像のコピーやファイルの置き換え中も共有ストアを使える。
+    async fn export_legacy(&self, dir: std::path::PathBuf) -> Result<()> {
+        let services = self.clone();
+        let work = move || {
+            let _export = services.0.legacy_export.lock();
+            if services.stopping() {
+                return Err(Stopped.into());
+            }
+            let store = Store::open_legacy_reader(&services.paths().database_file())?;
+            #[cfg(test)]
+            services.pause(Pause::LegacyExport);
+            write_legacy(&store, &dir, &services.hidden_sources(), services.images())
+        };
+        self.0
+            .tasks
+            .spawn_blocking_on(work, self.0.runtime.handle())
+            .await
+            .context("旧形式の書き出しが中断されました")?
     }
 
     /// サービスの処理からストアを使う。tokio のブロッキング用スレッドで動かし、終わるときに待つ処理として
@@ -2557,43 +2574,19 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "理由は分かりません".to_string())
 }
 
-/// 旧形式の `time_range` に書く日付 (この PC の地域時刻の暦日)。
-fn legacy_dates(items: &[AgendaItem]) -> HashMap<i64, Vec<chrono::NaiveDate>> {
-    let mut by_entry: HashMap<i64, Vec<&AgendaItem>> = HashMap::new();
-    for item in items {
-        by_entry.entry(item.entry_id).or_default().push(item);
-    }
-    by_entry
-        .into_iter()
-        .map(|(id, items)| (id, agenda::legacy_dates(items, &chrono::Local)))
-        .filter(|(_, dates)| !dates.is_empty())
-        .collect()
-}
-
-/// 書き出す記事と予定を絞ってから画像を用意する。途中で失敗したら以前の JSONL を残す。
+/// 使わない成人向けのソースを除き、旧形式から取り込んだ画像だけをコピーする。
 fn write_legacy(
     store: &Store,
     dir: &std::path::Path,
     hidden: &BTreeSet<String>,
     images: &ImageCache,
 ) -> Result<()> {
-    let mut rows = store.legacy_rows()?;
-    rows.retain(|(source_id, _)| !hidden.contains(source_id));
-    // 旧アプリの「今日・明日」の並べ替え用の日付は、予定の表から作る。
-    let now = Utc::now();
-    let mut items = store.agenda(None, now - agenda::LOAD_BEHIND, now + agenda::LOAD_AHEAD)?;
-    items.retain(|item| !hidden.contains(&item.source_id));
-    let dates = legacy_dates(&items);
-
-    for (_, entry) in &mut rows {
-        if entry.body_html.contains("<img") {
-            // 配信元が本文に内部 URL を書き込んでも手元の画像を書き出さない。
-            let legacy = entry.body_html.contains(LEGACY_IMAGE_HOST)
-                && store.is_legacy_entry(entry.summary.id)?;
-            export_legacy_images(&mut entry.body_html, images, dir, legacy)?;
-        }
-    }
-    gnn_core::legacy::write_jsonl(&dir.join("game_info.jsonl"), &rows, &dates)
+    store.export_legacy(
+        &dir.join("game_info.jsonl"),
+        hidden,
+        Utc::now(),
+        |body, legacy| export_legacy_images(body, images, dir, legacy),
+    )
 }
 
 /// 旧形式を取り込んだ結果。
@@ -3037,6 +3030,49 @@ mod tests {
     }
 
     #[test]
+    fn legacy_export_does_not_block_the_store_and_shutdown_waits_for_it() {
+        let (dir, services, _events) = offline_services();
+        let out = dir.path().join("export");
+        let (paused, resume) = pause_once(&services, Pause::LegacyExport);
+        let worker = services.clone();
+        let dest = out.clone();
+        let export = services
+            .spawn(async move { worker.export_legacy(dest).await })
+            .unwrap();
+        paused.recv_timeout(WATCHDOG).unwrap();
+
+        // 別の巡回の書き出しは同時に進まず、終了の合図が来たら古い内容を上書きしない。
+        assert!(services.0.legacy_export.try_lock().is_none());
+        let worker = services.clone();
+        let dest = out.clone();
+        let queued = services
+            .spawn(async move { worker.export_legacy(dest).await })
+            .unwrap();
+
+        // 書き出しを止めたまま一覧を開ける。待つ側を取り消しても、処理が済むまで終了しない。
+        assert!(services.0.store.try_lock().is_some());
+        services
+            .with_store(|store| store.query(&gnn_core::EntryQuery::channel(Channel::News)))
+            .unwrap();
+        export.abort();
+        assert!(
+            services
+                .runtime()
+                .block_on(export)
+                .unwrap_err()
+                .is_cancelled()
+        );
+        let shutdown = spawn_shutdown(&services, LONG);
+        wait_until(|| services.stopping());
+        assert!(shutdown.recv_timeout(STILL_WAITING).is_err());
+        resume.send(()).unwrap();
+        assert!(shutdown.recv_timeout(WATCHDOG).unwrap());
+        assert_eq!(std::fs::read(out.join("game_info.jsonl")).unwrap(), b"");
+        let result = services.runtime().block_on(queued).unwrap();
+        assert!(is_stopped(&result.unwrap_err()));
+    }
+
+    #[test]
     fn legacy_image_round_trip_between_independent_caches() {
         let (dir, first, _events) = offline_services();
         let png = include_bytes!("../assets/icons/tray.png");
@@ -3053,8 +3089,10 @@ mod tests {
         std::fs::remove_file(&original).unwrap();
 
         let out = dir.path().join("export");
-        let export =
-            |hidden| first.with_store(|store| write_legacy(store, &out, &hidden, first.images()));
+        let export = |hidden| {
+            let reader = Store::open_legacy_reader(&first.paths().database_file())?;
+            write_legacy(&reader, &out, &hidden, first.images())
+        };
         let jsonl = out.join("game_info.jsonl");
         export(BTreeSet::from(["game".to_string()])).unwrap();
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
@@ -3075,8 +3113,14 @@ mod tests {
         std::fs::copy(&jsonl, &copy).unwrap();
         std::fs::copy(&image, other.path().join(&sources[0])).unwrap();
         assert_eq!(second.import_legacy(&copy).unwrap().images, 1);
-        let rows = second.with_store(|store| store.legacy_rows()).unwrap();
-        let url = &image_sources(&rows[0].1.body_html)[0];
+        let rows = second
+            .with_store(|store| store.query(&gnn_core::EntryQuery::channel(Channel::News)))
+            .unwrap();
+        let article = second
+            .with_store(|store| store.entry(rows[0].id))
+            .unwrap()
+            .unwrap();
+        let url = &image_sources(&article.body_html)[0];
         assert!(url.starts_with("https://legacy-image.invalid/"));
         assert_eq!(second.images().read(url).as_deref(), Some(png.as_slice()));
         second.shutdown(SHUTDOWN_TIMEOUT);
@@ -3087,6 +3131,7 @@ mod tests {
         assert!(export(BTreeSet::new()).is_err());
         assert_eq!(std::fs::read(&image).unwrap(), b"other");
         assert_eq!(std::fs::read(&jsonl).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
         first.shutdown(SHUTDOWN_TIMEOUT);
     }
 
@@ -4901,42 +4946,6 @@ detail:
             .collect();
         ids.sort();
         assert_eq!(ids, vec!["running", "soon"]);
-    }
-
-    #[test]
-    fn exports_legacy_dates_per_entry() {
-        use gnn_core::schedule::{Disposition, Window};
-        let item = |entry_id: i64, disposition| AgendaItem {
-            entry_id,
-            source_id: "game".into(),
-            detail: AgendaDetail::from(agenda::ResolvedMaintenance {
-                index: 0,
-                scope: Default::default(),
-                disposition,
-                planned: Window {
-                    start: gnn_core::schedule::Slot::Value(gnn_core::schedule::TimeValue {
-                        when: gnn_core::schedule::When::Instant {
-                            at: Utc::now(),
-                            zone: gnn_core::schedule::Zone::Offset(0),
-                        },
-                        certainty: gnn_core::schedule::Certainty::Explicit,
-                        evidence: Vec::new(),
-                    }),
-                    end: Default::default(),
-                },
-                actual: Window::default(),
-                changes: Vec::new(),
-                ongoing: None,
-                resolved_by: None,
-                reports: Vec::new(),
-            }),
-        };
-        let dates = legacy_dates(&[
-            item(1, Disposition::Scheduled),
-            item(2, Disposition::Completed),
-        ]);
-        assert_eq!(dates.len(), 1);
-        assert_eq!(dates[&1], vec![chrono::Local::now().date_naive()]);
     }
 
     #[test]
