@@ -126,6 +126,8 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   メンテ中・失敗などの状態は `Palette::tone` の色とアイコン・文言で示す (色だけで区別しない)。
 - 今日と明日の予定は `AppState::day_list` で読む。サイドバーの件数と予定画面の行を同じ一覧から取り、
   予定表が変わるか次の開始・終了・日付の境界を越えたら作り直す。時計が戻ったときも期限を確認する。
+- ソース画面とサイドバーのゲームは `AppState::source_order` の順に `uniform_list` の範囲だけ描く。
+  行の位置はソース・カタログ・手元のファイルを入れ替えるまで有効。未読数や取得状況は描画時に読む。
 - 既読・未読の変更は `AppState::set_read` (ストアに書く) か `AppState::read_changed` (ストアで変えたあと) を通し、
   `AppEvent::ReadChanged` ですべての画面 (一覧・本文・今日の予定) に知らせる。記事は本文を出せてから既読にする
   (`ArticleEvent::Opened`)。

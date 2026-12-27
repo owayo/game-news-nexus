@@ -4,6 +4,7 @@
 //! 下に「ソース」「設定」を固定する。ウィンドウが狭いとき ([`Layout`]) は 64px の細いナビにし、
 //! ゲームはボタンから開く一覧で選ぶ。全体の取得はタイトルバーの「すべて取得」1 か所に置く。
 
+use std::ops::Range;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -21,7 +22,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, image_cache, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    Window, div, image_cache, px, uniform_list,
 };
 
 pub use crate::state::Page;
@@ -55,6 +57,7 @@ pub struct Workspace {
     /// 画像の読み込みを見て、gpui が読めなかったキャッシュの画像を取り直させる (`image_cache` で根に置く)。
     watched_images: Option<Entity<WatchedImages>>,
     focus_handle: FocusHandle,
+    games_scroll: UniformListScrollHandle,
     _ticker: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -112,6 +115,7 @@ impl Workspace {
             settings,
             watched_images,
             focus_handle: cx.focus_handle(),
+            games_scroll: UniformListScrollHandle::new(),
             _ticker: ticker,
             _subscriptions: subscriptions,
         }
@@ -220,7 +224,7 @@ impl Workspace {
     fn render_sidebar(&self, collapsed: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let app = self.app.read(cx);
-        let filter = self.news.read(cx).filter().map(str::to_string);
+        let filter = self.news.read(cx).filter();
         let on_news = self.page == Page::News;
         let unread_total = app.unread_total(Channel::News);
         let today = app.today_count();
@@ -269,20 +273,6 @@ impl Workspace {
             .collapsed(collapsed)
             .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx)));
 
-        let mut games: Vec<(String, String, Option<String>, usize)> = app
-            .enabled_sources()
-            .filter(|source| source.channel == Channel::News)
-            .map(|source| {
-                (
-                    source.id.clone(),
-                    source.name.clone(),
-                    source.icon.clone(),
-                    app.unread(Channel::News, &source.id),
-                )
-            })
-            .collect();
-        games.sort_by_cached_key(|(_, name, _, _)| name.to_lowercase());
-
         let frame = v_flex()
             .h_full()
             .flex_none()
@@ -293,6 +283,8 @@ impl Workspace {
         if collapsed {
             let page = cx.entity().downgrade();
             let game_active = on_news && filter.is_some();
+            let state = self.app.clone();
+            let news = self.news.clone();
             let picker = Button::new("nav-games")
                 .ghost()
                 .icon(IconName::Gamepad2)
@@ -300,11 +292,19 @@ impl Workspace {
                 .when(game_active, |this| {
                     this.text_color(Palette::of(cx).selected_foreground)
                 })
-                .dropdown_menu(move |menu, _, _| {
+                .dropdown_menu(move |menu, _, cx| {
                     let mut menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
-                    for (id, name, icon, unread) in games.clone() {
+                    // 細いナビでは、メニューを開いたときにだけ各ゲームの情報を読む。
+                    let app = state.read(cx);
+                    let filter = news.read(cx).filter();
+                    for &index in &app.source_order().games {
+                        let source = &app.sources()[index].config;
+                        let id = source.id.clone();
+                        let name = source.name.clone();
+                        let icon = source.icon.clone();
+                        let unread = app.unread(Channel::News, &id);
                         let page = page.clone();
-                        let checked = filter.as_deref() == Some(id.as_str());
+                        let checked = filter == Some(id.as_str());
                         menu = menu.item(
                             PopupMenuItem::element(move |_, _| {
                                 h_flex()
@@ -338,30 +338,44 @@ impl Workspace {
                 .into_any_element();
         }
 
-        let game_items: Vec<AnyElement> = games
-            .into_iter()
-            .map(|(id, name, icon, unread)| {
-                let active = on_news && filter.as_deref() == Some(id.as_str());
-                // 今メンテナンスの予定の時間内か、今日メンテナンスがあれば印を出す (ストアの予定の表から)。
-                let mark = app.maintenance_mark(&id).cloned();
-                let mark_id = SharedString::from(format!("mark-{id}"));
-                let target = id.clone();
-                NavItem::new(
-                    ElementId::Name(format!("nav-game-{id}").into()),
-                    name.clone(),
-                )
-                .leading(SourceAvatar::new(name, icon))
-                .when_some(mark, |this, mark| {
-                    this.trailing(MaintenanceMark::new(mark_id, mark))
-                })
-                .trailing(CountPill::new(unread).active(active))
-                .active(active)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.show_news(Some(target.clone()), window, cx)
-                }))
-                .into_any_element()
-            })
-            .collect();
+        let games = uniform_list(
+            "sidebar-game-rows",
+            app.source_order().games.len(),
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let app = this.app.read(cx);
+                let filter = this.news.read(cx).filter();
+                let indices = &app.source_order().games;
+                range
+                    .map(|i| {
+                        let source = &app.sources()[indices[i]].config;
+                        let active = on_news && filter == Some(source.id.as_str());
+                        let unread = app.unread(Channel::News, &source.id);
+                        let mark = app.maintenance_mark(&source.id).cloned();
+                        let target = source.id.clone();
+                        let item = NavItem::new(
+                            ElementId::Name(format!("nav-game-{target}").into()),
+                            source.name.clone(),
+                        )
+                        .leading(SourceAvatar::new(source.name.clone(), source.icon.clone()))
+                        .when_some(mark, |this, mark| {
+                            let id = SharedString::from(format!("mark-{target}"));
+                            this.trailing(MaintenanceMark::new(id, mark))
+                        })
+                        .trailing(CountPill::new(unread).active(active))
+                        .active(active)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.show_news(Some(target.clone()), window, cx)
+                            },
+                        ));
+                        div().w_full().px_3().pb_0p5().child(item)
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.games_scroll)
+        .size_full()
+        .pb_2();
 
         frame
             .w(px(SIDEBAR_WIDTH))
@@ -381,8 +395,9 @@ impl Workspace {
                     .id("sidebar-games")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(v_flex().px_3().pb_2().gap_0p5().children(game_items)),
+                    .relative()
+                    .child(games)
+                    .vertical_scrollbar(&self.games_scroll),
             )
             .child(
                 v_flex()

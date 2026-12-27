@@ -1,6 +1,6 @@
 //! 画面全体で共有する状態。設定・カタログ・使うソース・取得状況・未読数・予定の表を持つ。
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -123,12 +123,103 @@ impl AgendaView {
     }
 }
 
+/// ソースを入れ替えるまで有効な、各一覧の中での位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceRow {
+    Source { index: usize, enabled: bool },
+    Unavailable { index: usize, adult: bool },
+    Broken(usize),
+}
+
+struct SourceName {
+    row: SourceRow,
+    name: String,
+    id: String,
+    group: String,
+}
+
+/// ソース画面とサイドバーの表示順。未読数や取得状況は描画時に読む。
+pub struct SourceOrder {
+    rows: Vec<SourceName>,
+    /// サイドバーに出すゲームの、sources 内の位置。
+    pub games: Vec<usize>,
+}
+
+impl SourceOrder {
+    pub fn new(sources: &[ResolvedSource], catalog: &Catalog, local: &[LocalSourceFile]) -> Self {
+        let mut rows = Vec::with_capacity(sources.len() + catalog.unavailable().len());
+        for (index, source) in sources.iter().enumerate() {
+            let group = source
+                .group
+                .as_deref()
+                .map_or("手元", |id| catalog.group_name(id));
+            rows.push(SourceName {
+                row: SourceRow::Source {
+                    index,
+                    enabled: source.enabled,
+                },
+                name: source.config.name.to_lowercase(),
+                id: source.id().to_lowercase(),
+                group: group.to_lowercase(),
+            });
+        }
+        for (index, entry) in catalog.unavailable().iter().enumerate() {
+            rows.push(SourceName {
+                row: SourceRow::Unavailable {
+                    index,
+                    adult: entry.adult,
+                },
+                name: entry.name.to_lowercase(),
+                id: entry.id.to_lowercase(),
+                group: catalog.group_name(&entry.group).to_lowercase(),
+            });
+        }
+        for (index, file) in local.iter().enumerate() {
+            if file.source.is_err() {
+                let id = file.id.to_lowercase();
+                rows.push(SourceName {
+                    row: SourceRow::Broken(index),
+                    name: format!("{id}.yaml"),
+                    id,
+                    group: "手元".into(),
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        let games = rows
+            .iter()
+            .filter_map(|entry| match entry.row {
+                SourceRow::Source {
+                    index,
+                    enabled: true,
+                } if sources[index].config.channel == Channel::News => Some(index),
+                _ => None,
+            })
+            .collect();
+        Self { rows, games }
+    }
+
+    /// 検索語は入力時に小文字にしてある。壊れたファイルの拡張子は並べ替えにだけ使う。
+    pub fn matching(&self, query: &str) -> impl Iterator<Item = SourceRow> {
+        self.rows
+            .iter()
+            .filter(move |entry| {
+                query.is_empty()
+                    || entry.id.contains(query)
+                    || entry.group.contains(query)
+                    || (!matches!(entry.row, SourceRow::Broken(_)) && entry.name.contains(query))
+            })
+            .map(|entry| entry.row)
+    }
+}
+
 pub struct AppState {
     services: Services,
     settings: AppSettings,
     pub app_update: AppUpdateStatus,
     /// 使うソース。off のものも含む。
     sources: Vec<ResolvedSource>,
+    source_order: OnceCell<SourceOrder>,
     /// 使わない成人向けのソース。記事を開く・通知するときにも隠す。
     hidden: BTreeSet<String>,
     catalog: Arc<Catalog>,
@@ -170,6 +261,7 @@ impl AppState {
                 settings: services.settings(),
                 app_update: AppUpdateStatus::default(),
                 sources: services.sources(),
+                source_order: OnceCell::new(),
                 hidden: services.hidden_sources(),
                 catalog: services.catalog(),
                 catalog_status: services.catalog_status(),
@@ -254,6 +346,11 @@ impl AppState {
     /// 使うソース。off のものも含む。
     pub fn sources(&self) -> &[ResolvedSource] {
         &self.sources
+    }
+
+    pub fn source_order(&self) -> &SourceOrder {
+        self.source_order
+            .get_or_init(|| SourceOrder::new(&self.sources, &self.catalog, &self.local_files))
     }
 
     /// on のソースの定義。
@@ -360,9 +457,9 @@ impl AppState {
 
     /// on のソースの未読の合計。
     pub fn unread_total(&self, channel: Channel) -> usize {
-        self.enabled_ids(channel)
-            .iter()
-            .map(|id| self.unread(channel, id))
+        self.enabled_sources()
+            .filter(|source| source.channel == channel)
+            .map(|source| self.unread(channel, &source.id))
             .sum()
     }
 
@@ -578,6 +675,7 @@ impl AppState {
         self.catalog_status = self.services.catalog_status();
         self.subscriptions = self.services.subscriptions();
         self.local_files = self.services.local_files();
+        self.source_order.take();
         let enabled_after: Vec<String> = self
             .enabled_sources()
             .map(|source| source.id.clone())
