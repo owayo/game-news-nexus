@@ -31,7 +31,7 @@ use gnn_core::catalog::{
 use gnn_core::config::{CachedFile, CatalogCache, LocalSourceFile};
 use gnn_core::image_ref;
 use gnn_core::source::Channel;
-use gnn_core::store::NewEntry;
+use gnn_core::store::{AnalysisCursor, NewEntry};
 use gnn_core::{
     AnalysisInput, AnalysisResult, AppPaths, AppSettings, ConfigStore, EntryDraft, FetchRun,
     ImageHolder, ImageIdentity, RunStatus, SourceConfig, SourceState, Store, Subscriptions,
@@ -55,6 +55,8 @@ const TICK: StdDuration = StdDuration::from_secs(60);
 const RECHECK_HOURS: i64 = 48;
 /// 1 回にまとめて予定を読む記事の数。読むあいだはストアのロックを外す。
 const ANALYSIS_BATCH: usize = 48;
+/// 最初の 1 回を表示したあと、同じソースの予定表を作り直す回数を抑えるためにまとめる上限。
+const ANALYSIS_BATCHES_PER_SAVE: usize = 4;
 /// カタログを取り込み直す間隔。
 const CATALOG_REFRESH_HOURS: i64 = 24;
 /// 初回の取り込みに失敗したときの再試行の間隔。
@@ -2298,8 +2300,9 @@ impl Services {
 
     /// 読み直しが要る記事がなくなるまで読む。止める合図のあとは次の回を読まない。
     async fn drain_analysis(&self) {
+        let mut cursor = None;
         while !self.stopping() {
-            match self.analyze_batch().await {
+            match self.analyze_batch(&mut cursor).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(err) if is_stopped(&err) => break,
@@ -2312,49 +2315,89 @@ impl Services {
         }
     }
 
-    /// 読み直しが要る記事を 1 回分 (新しい順に [`ANALYSIS_BATCH`] 件まで) 読み、保存する。
-    /// 読んだ記事があれば `true` (続きがあるかもしれない)。
+    /// 読み直しが要る記事を新しい順に [`ANALYSIS_BATCH`] 件ずつ読み、結果をまとめて保存する。
+    /// 続きか、先頭からの再確認が必要なら `true`。位置はこの一巡の間だけ持つ。
     ///
     /// 読むあいだはストアのロックを外す。保存のときに記事の版を照合し、読んでいるあいだに中身が
-    /// 変わった記事・消えた記事の結果は捨てる (変わった記事は次の回に読み直す)。
+    /// 変わった記事・消えた記事の結果は捨てる (変わった記事は次の一巡で読み直す)。
     ///
     /// 止める合図が立ったら、記事 1 件の切れ目で読むのをやめ、その回の結果は保存しない
     /// (保存されていないので、次の起動のときに読み直す)。
-    async fn analyze_batch(&self) -> Result<bool> {
-        let contexts = self.analysis_contexts();
-        let fingerprints: Vec<(String, String)> = contexts
+    async fn analyze_batch(&self, cursor: &mut Option<AnalysisCursor>) -> Result<bool> {
+        let sources = self.0.sources_version.subscribe();
+        let contexts = Arc::new(self.analysis_contexts());
+        let fingerprints: Arc<[(String, String)]> = contexts
             .iter()
             .map(|(id, context)| (id.clone(), context.fingerprint.clone()))
             .collect();
         let extractor = gnn_schedule::extractor_id();
-        let (inputs, stale) = {
-            let extractor = extractor.clone();
-            self.blocking(move |store| {
-                Ok((
-                    store.pending_analyses(&extractor, &fingerprints, ANALYSIS_BATCH)?,
-                    store.has_stale_schedules()?,
-                ))
-            })
-            .await?
+        // 最初の予定を待たせない。続きは本文をため込まず、解析結果だけをまとめる。
+        let batches = if cursor.is_none() {
+            1
+        } else {
+            ANALYSIS_BATCHES_PER_SAVE
         };
-        if inputs.is_empty() && !stale {
-            return Ok(false);
+        let mut results = Vec::new();
+        for _ in 0..batches {
+            let after = *cursor;
+            let fingerprints = fingerprints.clone();
+            let ((inputs, next), stale) = {
+                let extractor = extractor.clone();
+                self.blocking(move |store| {
+                    Ok((
+                        store.pending_analyses_after(
+                            &extractor,
+                            &fingerprints,
+                            ANALYSIS_BATCH,
+                            after,
+                        )?,
+                        store.has_stale_schedules()?,
+                    ))
+                })
+                .await?
+            };
+            // 末尾なら、ためた結果を保存してから先頭に戻る。巡回中の追加や変更も拾う。
+            *cursor = next.filter(|_| inputs.len() == ANALYSIS_BATCH);
+            if inputs.is_empty() {
+                if results.is_empty() && !stale {
+                    return Ok(after.is_some());
+                }
+                break;
+            }
+            let stop = self.0.stop.clone();
+            let contexts = contexts.clone();
+            let extractor = extractor.clone();
+            let batch = self
+                .0
+                .tasks
+                .spawn_blocking_on(
+                    move || analyze(&inputs, &contexts, &extractor, &stop),
+                    self.0.runtime.handle(),
+                )
+                .await
+                .context("予定の読み取りが中断されました")?;
+            results.extend(batch);
+            // 記事の削除などで表が古くなっているときは次の解析を待たずに直す。
+            if cursor.is_none() || stale || sources.has_changed()? {
+                break;
+            }
         }
-        let count = inputs.len();
-        let stop = self.0.stop.clone();
-        let results = self
-            .0
-            .tasks
-            .spawn_blocking_on(
-                move || analyze(&inputs, &contexts, &extractor, &stop),
-                self.0.runtime.handle(),
-            )
-            .await
-            .context("予定の読み取りが中断されました")?;
         // 途中でやめた回の結果は、止める合図のあとなので保存されない (`blocking`)。
         let saved = self
-            .blocking(move |store| store.save_analyses(&results, &mut reconcile_source))
+            .blocking(move |store| {
+                // 解析中に購読や文脈が変わっていたら、古い条件の結果を保存せず次の一巡で拾う。
+                if sources.has_changed()? {
+                    return Ok(None);
+                }
+                store
+                    .save_analyses(&results, &mut reconcile_source)
+                    .map(Some)
+            })
             .await?;
+        let Some(saved) = saved else {
+            *cursor = None;
+            return Ok(true);
+        };
         if saved.saved + saved.discarded > 0 {
             tracing::debug!(
                 "予定を {} 件読み取りました (中身が変わった・消えた記事 {} 件の結果は捨てました)",
@@ -2367,7 +2410,8 @@ impl Services {
                 sources: saved.rebuilt,
             });
         }
-        Ok(count > 0)
+        // 予定表を作り直すだけの回でも、読めない結果を消して未解析に戻すことがある。
+        Ok(true)
     }
 
     /// 予定を読むソース (on のお知らせのソース) と、その文脈。
@@ -4582,6 +4626,118 @@ detail:
         // 期限は長めにする。
         assert!(services.shutdown(LONG));
         assert!(services.with_store(|store| store.source_states()).is_err());
+    }
+
+    #[test]
+    fn analysis_shows_the_first_batch_then_publishes_later_batches_together() {
+        let (_dir, services, events) = start_services();
+        let id = news_source(&services).id().to_string();
+        let drafts: Vec<_> = (0..ANALYSIS_BATCH * 3)
+            .map(|n| {
+                draft(
+                    &n.to_string(),
+                    "定期メンテナンスのお知らせ",
+                    "<p>2026年11月12日(木) 14:00～17:00 にメンテナンスを実施いたします。</p>",
+                )
+            })
+            .collect();
+        services
+            .with_store(|store| {
+                store.apply_fetch(
+                    &id,
+                    Channel::News,
+                    &ImageIdentity::default(),
+                    &drafts,
+                    None,
+                    Utc::now(),
+                )
+            })
+            .unwrap();
+        let notifications = || {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    ServiceEvent::ScheduleChanged { sources } => Some(sources),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut cursor = None;
+        services.runtime().block_on(async {
+            assert!(services.analyze_batch(&mut cursor).await.unwrap());
+            assert_eq!(pending(&services).len(), ANALYSIS_BATCH * 2);
+            assert_eq!(notifications(), vec![vec![id.clone()]]);
+
+            assert!(services.analyze_batch(&mut cursor).await.unwrap());
+            assert!(pending(&services).is_empty());
+            assert_eq!(notifications(), vec![vec![id]]);
+            assert!(!services.analyze_batch(&mut cursor).await.unwrap());
+            assert!(notifications().is_empty());
+        });
+    }
+
+    #[test]
+    fn analysis_queue_discards_disabled_sources_and_retries_unreadable_results() {
+        let (_dir, services, _events) = start_services();
+        let id = news_source(&services).id().to_string();
+        let entry = services
+            .with_store(|store| {
+                store.apply_fetch(
+                    &id,
+                    Channel::News,
+                    &ImageIdentity::default(),
+                    &[draft("1", "お知らせ", "本文")],
+                    None,
+                    Utc::now(),
+                )
+            })
+            .unwrap()
+            .added[0]
+            .id;
+        // 文脈を決めてから最初の読み取りを始めるまでにソースが外れた。
+        let (paused, resume) = pause_once(&services, Pause::StoreLock);
+        let worker = services.clone();
+        let task = services
+            .spawn(async move { worker.drain_analysis().await })
+            .unwrap();
+        paused.recv_timeout(WATCHDOG).unwrap();
+        services
+            .update_subscriptions(|subs| subs.set_enabled(&id, false))
+            .unwrap();
+        resume.send(()).unwrap();
+        services.runtime().block_on(task).unwrap();
+        assert!(
+            services
+                .with_store(|store| store.entry_schedule(entry))
+                .unwrap()
+                .is_none()
+        );
+
+        services
+            .update_subscriptions(|subs| subs.set_enabled(&id, true))
+            .unwrap();
+        services.runtime().block_on(services.drain_analysis());
+        assert!(pending(&services).is_empty());
+
+        // 再構築だけが必要なとき、その途中で読めない結果を消したら、同じ巡回で読み直す。
+        let conn = rusqlite::Connection::open(services.paths().database_file()).unwrap();
+        conn.execute(
+            "UPDATE schedule_analysis SET status = 'found', result = 'broken' WHERE entry_id = ?1",
+            [entry],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schedule_stale_sources (source_id) VALUES (?1)",
+            [&id],
+        )
+        .unwrap();
+        services.runtime().block_on(services.drain_analysis());
+        assert!(pending(&services).is_empty());
+        assert!(
+            !services
+                .with_store(|store| store.has_stale_schedules())
+                .unwrap()
+        );
     }
 
     #[test]

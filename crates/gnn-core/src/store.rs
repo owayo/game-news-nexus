@@ -292,6 +292,13 @@ pub struct SearchResults {
     pub read_by_id: HashMap<i64, bool>,
 }
 
+/// 予定を読み直す一巡で最後に取り出した記事の位置。記事が消えても続きから読める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisCursor {
+    sort_at: i64,
+    id: i64,
+}
+
 /// 予定を読み取る記事 1 件 (保存済みの値)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisInput {
@@ -1081,17 +1088,38 @@ impl Store {
         contexts: &[(String, String)],
         limit: usize,
     ) -> Result<Vec<AnalysisInput>> {
+        self.pending_analyses_after(extractor, contexts, limit, None)
+            .map(|(inputs, _)| inputs)
+    }
+
+    /// [`Self::pending_analyses`] と同じ条件で、前回の最後の記事より後ろを読む。
+    /// 返した位置が `None` なら一巡した。途中で先頭側に増えたり変わったりした記事は、
+    /// 次の一巡で拾う。位置は保存せず、起動時には必ず先頭から調べる。
+    pub fn pending_analyses_after(
+        &self,
+        extractor: &str,
+        contexts: &[(String, String)],
+        limit: usize,
+        after: Option<AnalysisCursor>,
+    ) -> Result<(Vec<AnalysisInput>, Option<AnalysisCursor>)> {
         if contexts.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
+        // 先頭では絞り込みを付けない。続きは並び順と同じ組で索引の途中から探す。
+        let bounds = if after.is_some() {
+            "AND (e.sort_at, e.id) < (?, ?)"
+        } else {
+            ""
+        };
         let sql = format!(
             "WITH ctx (source_id, context) AS (VALUES {})
              SELECT e.id, e.source_id, e.revision, e.title, e.body_html, e.body_text,
-                e.published_at, e.published_precision, e.first_seen_at
+                e.published_at, e.published_precision, e.first_seen_at, e.sort_at
              FROM entries e
              JOIN ctx ON ctx.source_id = e.source_id
              LEFT JOIN schedule_analysis a ON a.entry_id = e.id
              WHERE e.channel = 'news'
+               {bounds}
                AND (a.entry_id IS NULL OR a.extractor != ? OR a.revision != e.revision
                     OR a.context != ctx.context)
              ORDER BY e.sort_at DESC, e.id DESC
@@ -1103,12 +1131,22 @@ impl Store {
             values.push(source_id.clone().into());
             values.push(context.clone().into());
         }
+        if let Some(cursor) = after {
+            values.push(cursor.sort_at.into());
+            values.push(cursor.id.into());
+        }
         values.push(extractor.to_string().into());
         values.push((limit as i64).into());
         let mut statement = self.conn.prepare(&sql)?;
+        let mut next = None;
         let rows = statement.query_map(params_from_iter(values), |row| {
+            let entry_id = row.get(0)?;
+            next = Some(AnalysisCursor {
+                sort_at: row.get(9)?,
+                id: entry_id,
+            });
             Ok(AnalysisInput {
-                entry_id: row.get(0)?,
+                entry_id,
                 source_id: row.get(1)?,
                 revision: row.get(2)?,
                 title: row.get(3)?,
@@ -1118,7 +1156,8 @@ impl Store {
                 first_seen_at: from_unix(row.get(8)?),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let inputs = rows.collect::<rusqlite::Result<_>>()?;
+        Ok((inputs, next))
     }
 
     /// 予定の表を作り直す必要があるソースがあるか。
@@ -3249,6 +3288,87 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains(image_ref::REFERENCE_HOST), "{body}");
+    }
+
+    #[test]
+    fn analysis_cursor_follows_equal_timestamps_and_rechecks_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("news.db");
+        let mut store = Store::open(&path).unwrap();
+        let drafts: Vec<_> = (0..99).map(|i| draft(&i.to_string(), "告知", "")).collect();
+        let mut ids: Vec<_> = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &drafts,
+                None,
+                now(),
+            )
+            .unwrap()
+            .added
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        let contexts = contexts(&["game"]);
+        let (first, after) = store
+            .pending_analyses_after("ext/1", &contexts, 48, None)
+            .unwrap();
+        assert_eq!(first.len(), 48);
+        assert_eq!(first[47].entry_id, ids[47]);
+
+        // 読み取り中に境目の記事が消え、先頭の記事が変わり、さらに新しい記事が増えた。
+        let keep: Vec<_> = (0..99)
+            .filter(|&i| i != 51)
+            .map(|i| i.to_string())
+            .collect();
+        let added = store
+            .apply_fetch(
+                "game",
+                Channel::News,
+                &ImageIdentity::default(),
+                &[draft("98", "更新", ""), draft("new", "追加", "")],
+                Some(&keep),
+                now(),
+            )
+            .unwrap()
+            .added[0]
+            .id;
+        let save = |store: &mut Store, inputs: &[AnalysisInput]| {
+            let results: Vec<_> = inputs
+                .iter()
+                .map(|item| result(item, Ok(Schedule::default())))
+                .collect();
+            store.save_analyses(&results, &mut as_written).unwrap()
+        };
+        assert_eq!(save(&mut store, &first).discarded, 2);
+        let (second, after) = store
+            .pending_analyses_after("ext/1", &contexts, 48, after)
+            .unwrap();
+        assert_eq!(
+            second.iter().map(|item| item.entry_id).collect::<Vec<_>>(),
+            ids[48..96]
+        );
+        // 2 回目は保存しない。3 回目の保存後に再起動して未保存分と先頭の追加・更新分を拾う。
+        let (last, after) = store
+            .pending_analyses_after("ext/1", &contexts, 48, after)
+            .unwrap();
+        assert_eq!(last.len(), 3);
+        assert_eq!(save(&mut store, &last).saved, 3);
+        assert_eq!(
+            store
+                .pending_analyses_after("ext/1", &contexts, 48, after)
+                .unwrap(),
+            (vec![], None)
+        );
+        store.close().unwrap();
+        let store = Store::open(&path).unwrap();
+        let pending = store.pending_analyses("ext/1", &contexts, 100).unwrap();
+        assert_eq!(pending.len(), 50);
+        assert_eq!(pending[0].entry_id, added);
+        assert_eq!(pending[1].title, "更新");
+        assert_eq!(&pending[2..], second.as_slice());
     }
 
     #[test]

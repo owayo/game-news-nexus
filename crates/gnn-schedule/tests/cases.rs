@@ -42,6 +42,21 @@ fn broadcasts_have_their_own_schedule_kind() {
 }
 
 #[test]
+fn surrounding_sentences_do_not_change_the_broadcast_time_or_evidence() {
+    let title = "今月のお知らせ";
+    let sentence = "１１月１５日 １８：００より公式生放送を行います。";
+    let single = read(title, sentence);
+    let broadcasts = periods(&single, PeriodKind::Broadcast);
+    assert_eq!(broadcasts.len(), 1, "{}", describe(&single));
+    assert_eq!(
+        instant(&broadcasts[0].window.start),
+        Some(jst("2026-11-15 18:00"))
+    );
+    let body = format!("ご案内です。{sentence}ぜひご覧ください。");
+    assert_eq!(read(title, &body), single);
+}
+
+#[test]
 fn distributing_game_content_is_not_a_broadcast() {
     let schedule = read(
         "新ストーリー配信のお知らせ",

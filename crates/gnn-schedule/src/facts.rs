@@ -962,7 +962,14 @@ impl Reader<'_> {
         // 文ごとの読み。後ろの行に書いた時を指す文 (`以下の期間で、イベントを開催いたします。`) も読む
         // (前置きの文)。
         let relevant = |sentence: &str| {
-            !temporal::scan(sentence).is_empty()
+            // 文が単位全体なら、先に拾った日時を使う。文の境目では前後の文字が変わるので、
+            // 単位の一部だけを読むときは文ごとに調べる。
+            let has_temporal = if sentence.len() == text.len() {
+                !temporals.is_empty()
+            } else {
+                temporal::has_temporal(sentence)
+            };
+            has_temporal
                 || [
                     "メンテ",
                     "アップデート",
