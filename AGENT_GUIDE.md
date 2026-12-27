@@ -410,6 +410,8 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
 - DB の版 7 への移行時に、保存済みの `body_html` から `body_text` と検索索引 `entries_fts` を作り直す。
   本文と索引の更新、DB の版の変更は同じトランザクションで行う。合成した記事 1 万件の移行は
   `mise exec -- cargo test -p gnn-core measure_search_migration -- --ignored --nocapture` で測れる。
+- DB の版 8 では、ソースごとに取得済みの URL と旧形式の題名を調べる部分索引を追加する。
+  新規作成時も移行時も `SCHEMA` で作る。版 8 に移行した DB は版 7 までのアプリでは開けない。
 - データベースの形を変えたら `store.rs` の `DATABASE_VERSION` (SQLite の `user_version`) を上げ、`migrate`
   (列の有無で足し引きする) と、前の版のデータ入りの移行テストを足す。取得の定義の書式の版 (`source::SCHEMA_VERSION`)
   とは別物。
