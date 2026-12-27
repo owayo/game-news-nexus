@@ -123,25 +123,6 @@ struct SearchUnread {
 }
 
 impl SearchUnread {
-    fn load(
-        store: &Store,
-        query: &EntryQuery,
-        entries: &[EntrySummary],
-    ) -> anyhow::Result<Option<Self>> {
-        // 予定で絞った一覧は対象の ID の数まで読む。上限に達していなければ一覧の行から数えられる。
-        if query.search.is_none()
-            || (!query.unread_only && (query.ids.is_some() || entries.len() < query.limit))
-        {
-            return Ok(None);
-        }
-        // 「未読」でも、一括既読を取り消すと表示外の記事が未読に戻るので、既読の ID も覚える。
-        let mut all = query.clone();
-        all.unread_only = false;
-        let read_by_id = store.matching_read_states(&all)?;
-        let count = read_by_id.values().filter(|&&read| !read).count();
-        Ok(Some(Self { read_by_id, count }))
-    }
-
     fn set_read(&mut self, ids: &[i64], read: bool) {
         for id in ids {
             if let Some(previous) = self.read_by_id.get_mut(id)
@@ -165,8 +146,20 @@ fn load_entries(
     prioritized: Vec<i64>,
     selected: Option<i64>,
 ) -> anyhow::Result<(Vec<EntrySummary>, Option<SearchUnread>)> {
+    // 予定で絞り込み、既読も表示する場合は対象を全件読めるので、一覧だけで数えられる。
+    if query.search.is_some() && (query.unread_only || query.ids.is_none()) {
+        let limit = query.limit;
+        let unread_only = query.unread_only;
+        let result = store.search_entries(query, prioritized.into_iter().chain(selected))?;
+        let read_by_id = result.read_by_id;
+        let unread = (unread_only || read_by_id.len() >= limit).then(|| SearchUnread {
+            count: read_by_id.values().filter(|&&read| !read).count(),
+            read_by_id,
+        });
+        return Ok((result.entries, unread));
+    }
+
     let mut entries = store.query(&query)?;
-    let unread = SearchUnread::load(store, &query, &entries)?;
     // 予定で絞ったときは対象の ID の数まで読み込んでいる。別の ID で絞り直すと予定の条件が外れる。
     if query.ids.is_none() && entries.len() == query.limit {
         let mut listed: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
@@ -176,7 +169,7 @@ fn load_entries(
             .filter(|id| listed.insert(*id))
             .collect();
         if !missing.is_empty() {
-            // ソース (非表示の設定を含む)・検索・未読の条件は一覧と同じものを使う。
+            // ソース (非表示の設定を含む)・未読の条件は一覧と同じものを使う。
             let extra = EntryQuery {
                 limit: missing.len(),
                 ids: Some(missing),
@@ -185,7 +178,7 @@ fn load_entries(
             entries.extend(store.query(&extra)?);
         }
     }
-    Ok((entries, unread))
+    Ok((entries, None))
 }
 
 /// 選んだ記事が消えたか、表示条件から外れたときだけ、並べ替え後の先頭の記事に戻る。
@@ -1542,6 +1535,58 @@ mod tests {
         let (entries, _) = load_entries(&store, hidden, Vec::new(), Some(selected)).unwrap();
         assert!(entries.is_empty());
         assert_eq!(selection_after_reload(Some(selected), &entries, &[]), None);
+    }
+
+    #[test]
+    fn search_supplements_only_matching_unread_articles_in_date_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut drafts = news_drafts(7);
+        drafts[1].0 = "other".into();
+        drafts[2].1.title = "別の記事".into();
+        let now = Utc::now();
+        store.import_legacy(&drafts, now).unwrap();
+        let entries = store.query(&EntryQuery::channel(Channel::News)).unwrap();
+        let id = |index: usize| entries[6 - index].id;
+        store.set_read(id(3), true, now).unwrap();
+        store.set_read(id(6), true, now).unwrap();
+
+        for term in ["共", "共通", "共通の題名"] {
+            let query = EntryQuery {
+                search: Some(term.into()),
+                unread_only: true,
+                source_ids: Some(vec!["game".into()]),
+                limit: 1,
+                ..EntryQuery::channel(Channel::News)
+            };
+            let (entries, unread) = load_entries(
+                &store,
+                query.clone(),
+                vec![id(0), id(1), id(2), id(3), id(4), id(5)],
+                Some(id(0)),
+            )
+            .unwrap();
+            assert_eq!(
+                entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+                [id(5), id(4), id(0)]
+            );
+            let unread = unread.unwrap();
+            assert_eq!(unread.count, 3);
+            assert_eq!(unread.read_by_id.len(), 5);
+            assert!(unread.read_by_id[&id(3)]);
+            assert!(unread.read_by_id[&id(6)]);
+
+            // 予定の絞り込み中は優先・選択で別の記事が混ざらない。既読取消に備え既読も残す。
+            let scheduled = EntryQuery {
+                ids: Some(vec![id(0), id(6)]),
+                limit: 2,
+                ..query
+            };
+            let (entries, unread) =
+                load_entries(&store, scheduled, vec![id(4)], Some(id(5))).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, id(0));
+            assert_eq!(unread.unwrap().read_by_id.len(), 2);
+        }
     }
 
     #[test]
