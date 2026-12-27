@@ -25,7 +25,8 @@ use crate::text::{html_to_text, normalize};
 /// 5: 一般向けの版から成人向けの版へ記事を移した組 (`edition_migrations`) を持つ。
 /// 6: 解析中や通知・既読取消で保持している記事の ID を別の記事に使い回さない。
 /// 7: HTML 属性の中の語が検索に残らないよう、本文と検索索引を作り直す。
-const DATABASE_VERSION: i32 = 7;
+/// 8: 取得済みの URL と旧形式の題名をソースごとに照合する索引を持つ。
+const DATABASE_VERSION: i32 = 8;
 
 const CREATE_ENTRIES: &str = r#"
 CREATE TABLE entries (
@@ -59,6 +60,8 @@ const SCHEMA: &str = r#"
 CREATE INDEX IF NOT EXISTS entries_channel_sort ON entries (channel, sort_at DESC);
 CREATE INDEX IF NOT EXISTS entries_source_sort ON entries (source_id, sort_at DESC);
 CREATE INDEX IF NOT EXISTS entries_legacy ON entries (source_id, legacy_id);
+CREATE INDEX IF NOT EXISTS entries_fetch_url ON entries (source_id, url) WHERE origin = 'fetch' AND url IS NOT NULL;
+CREATE INDEX IF NOT EXISTS entries_legacy_title ON entries (source_id, title, sort_at DESC) WHERE origin = 'legacy';
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5 (search, tokenize = 'trigram');
 
 CREATE TABLE IF NOT EXISTS source_state (
@@ -1657,9 +1660,12 @@ fn find_existing(
         }
     }
 
+    // 投稿日時が同じだけ離れていたら、従来のソース別索引と同じ順で最初の候補を引き継ぐ。
     let candidates: Vec<(Existing, String)> = {
         let mut statement = tx.prepare(&format!(
-            "SELECT {COLUMNS}, external_id FROM entries WHERE source_id = ?1 AND origin = 'legacy' AND title = ?2"
+            "SELECT {COLUMNS}, external_id FROM entries
+             WHERE source_id = ?1 AND origin = 'legacy' AND title = ?2
+             ORDER BY sort_at DESC, id"
         ))?;
         let rows = statement.query_map(params![source_id, draft.title], |row| {
             Ok((map(row)?, row.get::<_, String>(10)?))
@@ -4215,6 +4221,90 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn legacy_ties_follow_sort_order_and_keep_read_state() {
+        for reverse in [false, true] {
+            let mut store = Store::open_in_memory().unwrap();
+            store
+                .conn
+                .pragma_update(None, "reverse_unordered_selects", reverse)
+                .unwrap();
+            let legacy = |id, hours| {
+                let mut row = draft(id, "同じ題名", "旧");
+                row.published = Some(Published::datetime(now() - Duration::hours(hours)));
+                ("game".into(), row)
+            };
+            // 取得記事は 1 時間前。同距離なら新しい記事、同時刻なら ID の小さい記事 (3) を選ぶ。
+            let rows = [
+                legacy("far", 5),
+                legacy("before", 2),
+                legacy("after", 0),
+                legacy("same", 0),
+            ];
+            store.import_legacy(&rows, now()).unwrap();
+            store.set_read(3, true, now()).unwrap();
+            // 投稿日時のない記事は候補が複数あるので、どれも引き継がない。
+            let mut unknown = draft("unknown", "同じ題名", "日付なし");
+            unknown.published = None;
+            let report = store
+                .apply_fetch(
+                    "game",
+                    Channel::News,
+                    &ImageIdentity::default(),
+                    &[unknown, draft("new", "同じ題名", "新")],
+                    None,
+                    now(),
+                )
+                .unwrap();
+            assert_eq!(report.added.len(), 1);
+            let adopted = store.entry(3).unwrap().unwrap();
+            assert_eq!(adopted.body_text, "新");
+            assert!(adopted.summary.read);
+            for id in [1, 2, 4] {
+                assert!(store.is_legacy_entry(id).unwrap());
+            }
+            assert_eq!(store.import_legacy(&rows, now()).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn new_and_migrated_stores_index_url_and_legacy_title() {
+        let check = |store: &Store| {
+            for (origin, column, index) in [
+                ("fetch", "url", "entries_fetch_url"),
+                ("legacy", "title", "entries_legacy_title"),
+            ] {
+                let plan: String = store
+                    .conn
+                    .query_row(
+                        &format!(
+                            "EXPLAIN QUERY PLAN SELECT * FROM entries
+                              WHERE source_id = ?1 AND origin = '{origin}' AND {column} = ?2"
+                        ),
+                        ["game", "sample"],
+                        |row| row.get(3),
+                    )
+                    .unwrap();
+                assert!(plan.contains(index), "{plan}");
+            }
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        check(&store);
+        add_search_entries(&mut store);
+        let saved = store.entry(1).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP INDEX entries_fetch_url;
+                 DROP INDEX entries_legacy_title;
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        let migrated = Store::init(store.conn).unwrap();
+        check(&migrated);
+        assert_eq!(migrated.entry(1).unwrap(), saved);
     }
 
     #[test]
