@@ -95,24 +95,15 @@ impl AgendaPage {
         page
     }
 
-    fn entries(&self, cx: &gpui_kit::App) -> Vec<DayEntry> {
-        let now = Utc::now();
-        self.app
-            .read(cx)
-            .agenda()
-            .day_entries(self.day, now, &AppState::days(now), &Local)
-    }
-
     /// 今日と明日の予定の根拠の記事の題名を読む。
     fn load_titles(&mut self, cx: &mut Context<Self>) {
         let now = Utc::now();
-        let days = AppState::days(now);
         let app = self.app.read(cx);
-        let mut ids: Vec<i64> = [Day::Today, Day::Tomorrow]
-            .into_iter()
-            .flat_map(|day| app.agenda().day_entries(day, now, &days, &Local))
-            .map(|entry| entry.entry_id)
-            .collect();
+        let mut ids = Vec::new();
+        for day in [Day::Today, Day::Tomorrow] {
+            let list = app.day_list(day, now);
+            ids.extend(list.entries.iter().map(|entry| entry.entry_id));
+        }
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
@@ -276,7 +267,12 @@ impl AgendaPage {
             .into_any_element()
     }
 
-    fn render_entry(&self, position: usize, entry: DayEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(
+        &self,
+        position: usize,
+        entry: &DayEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let palette = Palette::of(cx);
         let app = self.app.read(cx);
@@ -379,8 +375,8 @@ impl AgendaPage {
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let entries = self.entries(cx);
-        if entries.is_empty() {
+        let list = self.app.read(cx).day_list(self.day, Utc::now());
+        if list.entries.is_empty() {
             let title = match self.day {
                 Day::Today => "今日の予定はありません",
                 Day::Tomorrow => "明日の予定はありません",
@@ -393,12 +389,12 @@ impl AgendaPage {
                 .into_any_element();
         }
         let mut counts: HashMap<DayGroup, usize> = HashMap::new();
-        for entry in &entries {
+        for entry in &list.entries {
             *counts.entry(entry.group).or_default() += 1;
         }
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut current = None;
-        for (position, entry) in entries.into_iter().enumerate() {
+        for (position, entry) in list.entries.iter().enumerate() {
             if current != Some(entry.group) {
                 current = Some(entry.group);
                 rows.push(self.render_group_header(

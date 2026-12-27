@@ -1,12 +1,15 @@
 //! 画面全体で共有する状態。設定・カタログ・使うソース・取得状況・未読数・予定の表を持つ。
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
-use gnn_core::agenda::{self, Agenda, Days, SourceMark};
+use gnn_core::agenda::{self, Agenda, Day, DayEntry, Days, SourceMark};
 use gnn_core::catalog::{Catalog, ResolvedSource, SourceOrigin};
 use gnn_core::config::LocalSourceFile;
 use gnn_core::source::Channel;
@@ -73,6 +76,53 @@ pub enum AppEvent {
     ReadChanged { ids: Vec<i64>, read: bool },
 }
 
+/// 予定表を差し替えると、そこから作った今日・明日の一覧も一緒に破棄する。
+#[derive(Default)]
+struct AgendaView {
+    agenda: Arc<Agenda>,
+    today: RefCell<Option<Rc<DayList>>>,
+    tomorrow: RefCell<Option<Rc<DayList>>>,
+}
+
+pub(crate) struct DayList {
+    pub entries: Vec<DayEntry>,
+    count: usize,
+    valid: Range<DateTime<Utc>>,
+}
+
+impl AgendaView {
+    fn new(agenda: Agenda) -> Self {
+        Self {
+            agenda: Arc::new(agenda),
+            today: RefCell::default(),
+            tomorrow: RefCell::default(),
+        }
+    }
+
+    /// サイドバーと予定画面で同じ行を使う。スリープ復帰などで時計の通知より描画が先に来ても、
+    /// 状態の変わり目や日付をまたいだ一覧は使わない。
+    fn day(&self, day: Day, now: DateTime<Utc>, tz: &impl chrono::TimeZone) -> Rc<DayList> {
+        let mut cached = match day {
+            Day::Today => self.today.borrow_mut(),
+            Day::Tomorrow => self.tomorrow.borrow_mut(),
+        };
+        if let Some(list) = cached.as_ref()
+            && list.valid.contains(&now)
+        {
+            return list.clone();
+        }
+        let days = Days::at(now, tz);
+        let entries = self.agenda.day_entries(day, now, &days, tz);
+        let list = Rc::new(DayList {
+            count: entries.iter().filter(|entry| entry.counts()).count(),
+            entries,
+            valid: now..next_clock_tick(self.agenda.next_boundary(now), days.today.end),
+        });
+        *cached = Some(list.clone());
+        list
+    }
+}
+
 pub struct AppState {
     services: Services,
     settings: AppSettings,
@@ -97,7 +147,7 @@ pub struct AppState {
     /// 次にウィンドウを開いたときに知らせること。
     notice: Option<String>,
     /// on のお知らせのソースの予定の表 (今の前後の範囲)。一覧のバッジと並び、サイドバーの印に使う。
-    agenda: Arc<Agenda>,
+    agenda_view: AgendaView,
     /// ソースごとのサイドバーの印 (予定の表と今の時刻から計算したもの)。
     marks: HashMap<String, SourceMark>,
     agenda_loading: bool,
@@ -134,7 +184,7 @@ impl AppState {
                 running: HashSet::new(),
                 last_cycle_at: None,
                 notice: None,
-                agenda: Arc::default(),
+                agenda_view: AgendaView::default(),
                 marks: HashMap::new(),
                 agenda_loading: false,
                 agenda_dirty: false,
@@ -301,8 +351,11 @@ impl AppState {
 
     /// 今日に関係する予定の件数 (終わった・中止・延期を除く)。
     pub fn today_count(&self) -> usize {
-        let now = Utc::now();
-        self.agenda.today_count(now, &Self::days(now), &Local)
+        self.day_list(Day::Today, Utc::now()).count
+    }
+
+    pub(crate) fn day_list(&self, day: Day, now: DateTime<Utc>) -> Rc<DayList> {
+        self.agenda_view.day(day, now, &Local)
     }
 
     /// on のソースの未読の合計。
@@ -416,7 +469,7 @@ impl AppState {
 
     /// 予定の表 (on のお知らせのソース)。
     pub fn agenda(&self) -> &Arc<Agenda> {
-        &self.agenda
+        &self.agenda_view.agenda
     }
 
     /// サイドバーの印。今メンテナンスの予定の時間内か、今日メンテナンスがあるソースだけ。
@@ -453,7 +506,7 @@ impl AppState {
             let _ = this.update(cx, |this, cx| {
                 this.agenda_loading = false;
                 match loaded {
-                    Ok(items) => this.agenda = Arc::new(Agenda::new(items)),
+                    Ok(items) => this.agenda_view = AgendaView::new(Agenda::new(items)),
                     Err(err) => tracing::error!("予定の表を読めません: {err:#}"),
                 }
                 this.refresh_marks();
@@ -469,7 +522,7 @@ impl AppState {
 
     fn refresh_marks(&mut self) {
         let now = Utc::now();
-        self.marks = self.agenda.marks(now, &Days::at(now, &Local), &Local);
+        self.marks = self.agenda().marks(now, &Days::at(now, &Local), &Local);
     }
 
     /// 予定の状態が変わる次の時刻 (開始・終了など) か日付の変わり目を待ち、来たら予定の表を読み直す。
@@ -481,7 +534,8 @@ impl AppState {
     fn spawn_clock(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let started = Utc::now();
-            let Ok(boundary) = this.update(cx, |this, _| this.agenda.next_boundary(started)) else {
+            let Ok(boundary) = this.update(cx, |this, _| this.agenda().next_boundary(started))
+            else {
                 return;
             };
             let next = next_clock_tick(boundary, Self::days(started).today.end);
@@ -836,6 +890,149 @@ fn next_clock_tick(boundary: Option<DateTime<Utc>>, midnight: DateTime<Utc>) -> 
 mod tests {
     use super::*;
     use chrono::TimeZone as _;
+    use chrono_tz::Asia::Tokyo;
+    use gnn_core::agenda::{AgendaItem, AgendaPeriod, ReportRef, ResolvedMaintenance};
+    use gnn_core::schedule::{
+        Certainty, Disposition, Period, PeriodKind, Scope, Slot, TimeValue, When, Window, Zone,
+    };
+
+    fn jst(day: u32, hour: u32) -> DateTime<Utc> {
+        Tokyo
+            .with_ymd_and_hms(2026, 12, day, hour, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn time(day: u32, hour: u32) -> Slot<TimeValue> {
+        Slot::Value(TimeValue {
+            when: When::Instant {
+                at: jst(day, hour),
+                zone: Zone::Offset(9 * 3600),
+            },
+            certainty: Certainty::Explicit,
+            evidence: Vec::new(),
+        })
+    }
+
+    fn event(entry_id: i64, start: Slot<TimeValue>, end: Slot<TimeValue>) -> AgendaItem {
+        AgendaItem {
+            entry_id,
+            source_id: "game".into(),
+            detail: AgendaPeriod {
+                index: 0,
+                period: Period {
+                    kind: PeriodKind::Event,
+                    label: None,
+                    window: Window { start, end },
+                    changes: Vec::new(),
+                    evidence: Vec::new(),
+                },
+            }
+            .into(),
+        }
+    }
+
+    #[test]
+    fn daily_rows_are_shared_until_the_end_or_local_midnight() {
+        let view = AgendaView::new(Agenda::new(vec![
+            event(1, time(16, 10), time(17, 14)),
+            event(2, time(18, 10), time(19, 10)),
+        ]));
+        let today = |now| view.day(Day::Today, now, &Tokyo);
+        let first = today(jst(17, 12));
+        let tomorrow = view.day(Day::Tomorrow, jst(17, 12), &Tokyo);
+        assert_eq!(first.entries[0].entry_id, 1);
+        assert_eq!(tomorrow.entries[0].entry_id, 2);
+        assert!(Rc::ptr_eq(&first, &today(jst(17, 13))));
+        assert_eq!(today(jst(17, 14)).count, 0);
+        assert_eq!(today(jst(18, 0)).entries[0].entry_id, 2);
+        // 時計の更新通知が来る前に復帰した場合と、時計が戻った場合。
+        assert_eq!(today(jst(20, 8)).count, 0);
+        assert_eq!(today(jst(17, 12)).count, 1);
+    }
+
+    #[test]
+    fn daily_count_matches_folded_rows_when_the_agenda_changes() {
+        let now = jst(17, 12);
+        let maintenance = |entry_id, disposition, reports| AgendaItem {
+            entry_id,
+            source_id: "game".into(),
+            detail: ResolvedMaintenance {
+                index: 0,
+                scope: Scope::Unknown,
+                disposition,
+                planned: Window {
+                    start: time(17, 10),
+                    end: time(17, 13),
+                },
+                actual: Window::default(),
+                changes: Vec::new(),
+                ongoing: None,
+                resolved_by: None,
+                reports,
+            }
+            .into(),
+        };
+        let mut view = AgendaView::new(Agenda::new(vec![
+            maintenance(1, Disposition::Scheduled, vec![]),
+            maintenance(2, Disposition::Scheduled, vec![]),
+        ]));
+        let scheduled = view.day(Day::Today, now, &Tokyo);
+        assert_eq!(scheduled.entries.len(), 1);
+        assert_eq!(scheduled.count, 1);
+        view = AgendaView::new(Agenda::new(vec![
+            maintenance(
+                1,
+                Disposition::Completed,
+                vec![ReportRef {
+                    entry_id: 2,
+                    index: 0,
+                }],
+            ),
+            maintenance(2, Disposition::Completed, vec![]),
+        ]));
+        let completed = view.day(Day::Today, now, &Tokyo);
+        assert_eq!(completed.entries.len(), 1);
+        assert_eq!(completed.entries[0].entry_id, 1);
+        assert_eq!(completed.count, 0);
+        assert_eq!(
+            completed.count,
+            view.agenda.today_count(now, &Days::at(now, &Tokyo), &Tokyo)
+        );
+    }
+
+    #[test]
+    #[ignore = "サイドバーの再描画で日別一覧を作る回数と所要時間を比較する"]
+    fn benchmark_today_count() {
+        use std::time::Instant;
+
+        let now = jst(17, 12);
+        for size in [480, 960, 1920] {
+            let view = AgendaView::new(Agenda::new(
+                (0..size)
+                    .map(|id| event(id, time(17, 15), time(20, 15)))
+                    .collect(),
+            ));
+            let start = Instant::now();
+            for _ in 0..20 {
+                assert_eq!(
+                    view.agenda.today_count(now, &Days::at(now, &Tokyo), &Tokyo),
+                    size as usize
+                );
+            }
+            let before = start.elapsed();
+            let start = Instant::now();
+            let first = view.day(Day::Today, now, &Tokyo);
+            assert_eq!(first.count, size as usize);
+            for _ in 1..20 {
+                assert!(Rc::ptr_eq(&first, &view.day(Day::Today, now, &Tokyo)));
+            }
+            eprintln!(
+                "{size} 記事の一覧作成 20 回 {before:?}、初回作成と再利用 19 回 {:?}",
+                start.elapsed()
+            );
+        }
+    }
 
     #[test]
     fn clock_waits_for_midnight_unless_a_boundary_comes_first() {
