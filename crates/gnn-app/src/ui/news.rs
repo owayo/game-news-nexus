@@ -441,11 +441,11 @@ impl NewsPage {
             let _ = this.update(cx, |this, cx| {
                 if this.query != query {
                     this.query = query;
-                    this.article
-                        .update(cx, |article, cx| article.set_query(&this.query, cx));
                     this.new_above = 0;
                     this.list_state.scroll_to(ListOffset::default());
                     this.reload(cx);
+                    this.article
+                        .update(cx, |article, cx| article.set_query(&this.query, cx));
                 }
             });
         });
