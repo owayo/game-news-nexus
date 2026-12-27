@@ -438,7 +438,7 @@ pub(crate) fn debug(article: &crate::Article<'_>, analyzer: &mut Analyzer) -> St
             for span in sentences(text) {
                 let parse = clause::parse(analyzer, text, span.clone(), &temporals);
                 out.push_str(&clause::debug::render(&parse));
-                for reading in reading::from_parse(&parse, span.clone(), text) {
+                for reading in reading::from_parse(&parse, span) {
                     out.push_str(&format!(
                         "  読み 対象{:?} {:?} 種類{:?} 役割{:?} 動作{:?} 否定{} {:?} {:?} {:?} 時{:?} 受け{:?} 名詞{} 後ろの時{:?}
 ",
@@ -1011,9 +1011,9 @@ impl Reader<'_> {
             let readings = match engine {
                 Engine::Morphology(analyzer) => {
                     let parse = clause::parse(analyzer, text, span.clone(), &temporals);
-                    reading::from_parse(&parse, span.clone(), text)
+                    reading::from_parse(&parse, span)
                 }
-                Engine::Baseline => reading::baseline(text, span.clone(), &temporals),
+                Engine::Baseline => reading::baseline(text, span, &temporals),
             };
             self.readings(
                 &readings,

@@ -390,10 +390,8 @@ pub(crate) struct Parse {
 
 impl Parse {
     /// 名詞の塊に係る塊 (の・連体形・並び)。
-    pub fn modifiers(&self, noun: usize) -> Vec<usize> {
-        (0..noun)
-            .filter(|&index| self.heads[index] == Some(noun))
-            .collect()
+    pub fn modifiers(&self, noun: usize) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..noun).filter(move |&index| self.heads[index] == Some(noun))
     }
 }
 
