@@ -4546,9 +4546,15 @@ mod tests {
             let adopted = store.entry(3).unwrap().unwrap();
             assert_eq!(adopted.body_text, "新");
             assert!(adopted.summary.read);
-            for id in [1, 2, 4] {
-                assert!(store.is_legacy_entry(id).unwrap());
-            }
+            let remaining = store
+                .conn
+                .prepare("SELECT id FROM entries WHERE origin = 'legacy' ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(remaining, [1, 2, 4]);
             assert_eq!(store.import_legacy(&rows, now()).unwrap(), 0);
         }
     }
