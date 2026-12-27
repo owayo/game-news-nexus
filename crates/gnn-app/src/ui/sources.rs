@@ -6,6 +6,7 @@
 //! ゲームはカタログへの PR で足してもらう。編集中の変更を保存せずにほかのソースへ移るときは確かめる。
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use chrono::{Local, Utc};
@@ -28,12 +29,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, px,
+    uniform_list,
 };
 
 use crate::format;
 use crate::services::next_fetch;
-use crate::state::AppState;
+use crate::state::{AppState, SourceRow};
 use crate::ui::Layout;
 use crate::ui::components::icon_buttons;
 use crate::ui::components::{
@@ -76,6 +78,27 @@ impl ListFilter {
             ListFilter::Enabled => 1,
             ListFilter::Disabled => 2,
             ListFilter::Attention => 3,
+        }
+    }
+
+    fn includes(
+        self,
+        row: SourceRow,
+        adult: bool,
+        status: impl FnOnce(usize) -> Option<RunStatus>,
+    ) -> bool {
+        match row {
+            SourceRow::Source { index, enabled } => match self {
+                Self::All => true,
+                Self::Enabled => enabled,
+                Self::Disabled => !enabled,
+                Self::Attention => enabled && status(index).is_some_and(|s| s != RunStatus::Ok),
+            },
+            // 同意していない間は、まだ取り込めない成人向けのソースの名前も出さない。
+            SourceRow::Unavailable {
+                adult: restricted, ..
+            } => self == Self::All && (adult || !restricted),
+            SourceRow::Broken(_) => matches!(self, Self::All | Self::Attention),
         }
     }
 
@@ -138,6 +161,7 @@ pub struct SourcesPage {
     search: Entity<InputState>,
     query: String,
     filter: ListFilter,
+    list_scroll: UniformListScrollHandle,
     tab: DetailTab,
     /// 狭いときに詳細を出しているか。
     showing_detail: bool,
@@ -167,6 +191,7 @@ impl SourcesPage {
             search,
             query: String::new(),
             filter: ListFilter::All,
+            list_scroll: UniformListScrollHandle::new(),
             tab: DetailTab::Overview,
             showing_detail: false,
             test: None,
@@ -427,32 +452,6 @@ impl SourcesPage {
         cx.notify();
     }
 
-    /// 検索に合うか。
-    fn matches(&self, texts: &[&str]) -> bool {
-        self.query.is_empty()
-            || texts
-                .iter()
-                .any(|text| text.to_lowercase().contains(&self.query))
-    }
-
-    /// 絞り込みに合うか。
-    fn passes(&self, source: &ResolvedSource, cx: &App) -> bool {
-        match self.filter {
-            ListFilter::All => true,
-            ListFilter::Enabled => source.enabled,
-            ListFilter::Disabled => !source.enabled,
-            ListFilter::Attention => {
-                source.enabled
-                    && self
-                        .app
-                        .read(cx)
-                        .state_of(source.id())
-                        .and_then(|state| state.last_status)
-                        .is_some_and(|status| status != RunStatus::Ok)
-            }
-        }
-    }
-
     /// 一覧の行の 2 行目 (取得の状況)。
     fn status_text(&self, source: &ResolvedSource, cx: &App) -> String {
         let app = self.app.read(cx);
@@ -485,10 +484,10 @@ impl SourcesPage {
             .id(id)
             .relative()
             .w_full()
-            .min_h(px(60.))
+            // uniform_list は先頭の行で全行の高さを測る。アイコン 40px、上下 10px、境界線 1px。
+            .h(px(61.))
             .gap_3()
             .px_4()
-            .py_2p5()
             .cursor_pointer()
             .border_b_1()
             .border_color(palette.divider)
@@ -508,7 +507,7 @@ impl SourcesPage {
             })
     }
 
-    fn render_row(&self, source: &ResolvedSource, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, source: &ResolvedSource, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let app = self.app.read(cx);
         let config = &source.config;
@@ -592,11 +591,7 @@ impl SourcesPage {
         .into_any_element()
     }
 
-    fn render_unavailable_row(
-        &self,
-        entry: &UnavailableEntry,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_unavailable_row(&self, entry: &UnavailableEntry, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let selected = self.selected == Some(Selection::Unavailable(entry.id.clone()));
         let id = entry.id.clone();
@@ -628,7 +623,7 @@ impl SourcesPage {
         .into_any_element()
     }
 
-    fn render_broken_row(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn render_broken_row(&self, id: &str, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let selected = self.selected == Some(Selection::Broken(id.to_string()));
         let select_id = id.to_string();
@@ -666,68 +661,19 @@ impl SourcesPage {
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let app = self.app.read(cx);
-        let catalog = app.catalog();
-        let status = app.catalog_status().clone();
-        let sources: Vec<_> = app
-            .sources()
-            .iter()
-            .filter(|source| {
-                let group_name = source
-                    .group
-                    .as_deref()
-                    .map_or("手元", |id| catalog.group_name(id));
-                self.passes(source, cx)
-                    && self.matches(&[&source.config.name, &source.config.id, group_name])
-            })
-            .cloned()
-            .collect();
-        // 成人向けの版を使わないなら、まだ取り込めない成人向けのソースの名前も出さない。
         let adult = app.settings().adult_content();
-        let unavailable: Vec<_> = catalog
-            .unavailable()
-            .iter()
-            .filter(|entry| {
-                self.filter == ListFilter::All
-                    && (adult || !entry.adult)
-                    && self.matches(&[&entry.name, &entry.id, catalog.group_name(&entry.group)])
-            })
-            .cloned()
-            .collect();
-        let broken: Vec<_> = app
-            .local_files()
-            .iter()
-            .filter(|file| {
-                matches!(self.filter, ListFilter::All | ListFilter::Attention)
-                    && file.source.is_err()
-                    && self.matches(&[&file.id, "手元"])
-            })
-            .map(|file| file.id.clone())
-            .collect();
-
-        let mut items: Vec<_> = sources
-            .iter()
-            .map(|source| {
-                (
-                    source.config.name.to_lowercase(),
-                    self.render_row(source, cx),
-                )
+        let items: Vec<_> = app
+            .source_order()
+            .matching(&self.query)
+            .filter(|&row| {
+                self.filter.includes(row, adult, |index| {
+                    app.state_of(app.sources()[index].id())
+                        .and_then(|state| state.last_status)
+                })
             })
             .collect();
-        items.extend(unavailable.iter().map(|entry| {
-            (
-                entry.name.to_lowercase(),
-                self.render_unavailable_row(entry, cx),
-            )
-        }));
-        items.extend(broken.iter().map(|id| {
-            (
-                format!("{}.yaml", id.to_lowercase()),
-                self.render_broken_row(id, cx),
-            )
-        }));
-        items.sort_by(|(left, _), (right, _)| left.cmp(right));
-
         if items.is_empty() {
+            let status = app.catalog_status();
             if self.filter == ListFilter::All
                 && self.query.is_empty()
                 && status.checked_at.is_none()
@@ -794,14 +740,36 @@ impl SourcesPage {
         }
         div()
             .id("sources-list")
+            .relative()
             .size_full()
-            .overflow_y_scrollbar()
             .child(
-                v_flex()
-                    .w_full()
-                    .pb_4()
-                    .children(items.into_iter().map(|(_, row)| row)),
+                uniform_list(
+                    "sources-rows",
+                    items.len(),
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        let app = this.app.read(cx);
+                        range
+                            .map(|i| match items[i] {
+                                SourceRow::Source { index, .. } => {
+                                    this.render_row(&app.sources()[index], cx)
+                                }
+                                SourceRow::Unavailable { index, .. } => this
+                                    .render_unavailable_row(
+                                        &app.catalog().unavailable()[index],
+                                        cx,
+                                    ),
+                                SourceRow::Broken(index) => {
+                                    this.render_broken_row(&app.local_files()[index].id, cx)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.list_scroll)
+                .size_full()
+                .pb_4(),
             )
+            .vertical_scrollbar(&self.list_scroll)
             .into_any_element()
     }
 
@@ -1472,6 +1440,7 @@ impl Render for SourcesPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::SourceOrder;
 
     #[test]
     fn returning_to_the_list_drops_discarded_edits_but_keeps_saved_ones() {
@@ -1514,6 +1483,155 @@ mod tests {
         assert!(editor.is_none());
         assert!(subscription.is_none());
         assert!(selected.is_none());
+    }
+
+    fn source(id: &str, name: &str, enabled: bool) -> ResolvedSource {
+        let mut config = gnn_core::templates::blank(ListKind::Json, id.into());
+        config.name = name.into();
+        ResolvedSource {
+            config,
+            origin: SourceOrigin::Local,
+            group: None,
+            subscription_id: id.into(),
+            enabled,
+            allow_private_network: false,
+        }
+    }
+
+    #[test]
+    fn source_order_and_filters_follow_catalog_and_subscription_changes() {
+        use gnn_core::catalog::Catalog;
+        use gnn_core::config::LocalSourceFile;
+
+        let mut sources = [
+            source("first", "Zulu", true),
+            source("second", "alpha", false),
+            source("third", "Alpha", true),
+        ];
+        let catalog = Catalog::from_files_for(
+            [
+                (
+                    "groups.yaml",
+                    "groups:\n  - id: game\n    name: GAME Studio\n",
+                ),
+                (
+                    "sources/game/next.yaml",
+                    "schema: 2\nmin_app_version: '99.1.0'\nid: next\nname: Bravo\nadult: true\n",
+                ),
+            ],
+            None,
+            "26.11.6",
+        );
+        let local = [LocalSourceFile {
+            path: "charlie.yaml".into(),
+            id: "charlie".into(),
+            text: String::new(),
+            source: Err("読めません".into()),
+        }];
+        let index = SourceOrder::new(&sources, &catalog, &local);
+        let shown = |query: &str, filter: ListFilter, adult: bool, status| {
+            index
+                .matching(query)
+                .filter(|&row| filter.includes(row, adult, |_| status))
+                .collect::<Vec<_>>()
+        };
+        let all = shown("", ListFilter::All, true, None);
+        // 同じ表示名は元の順。使えない定義と壊れた定義も混ぜて名前順に並べる。
+        assert_eq!(
+            all,
+            [
+                SourceRow::Source {
+                    index: 1,
+                    enabled: false
+                },
+                SourceRow::Source {
+                    index: 2,
+                    enabled: true
+                },
+                SourceRow::Unavailable {
+                    index: 0,
+                    adult: true
+                },
+                SourceRow::Broken(0),
+                SourceRow::Source {
+                    index: 0,
+                    enabled: true
+                },
+            ]
+        );
+        assert_eq!(index.games, [2, 0]);
+        assert_eq!(shown("studio", ListFilter::All, true, None), [all[2]]);
+        assert!(shown("studio", ListFilter::All, false, None).is_empty());
+        assert_eq!(shown("alpha", ListFilter::Disabled, false, None), [all[0]]);
+        assert_eq!(shown("third", ListFilter::Enabled, false, None), [all[1]]);
+        assert_eq!(
+            shown(
+                "手元",
+                ListFilter::Attention,
+                false,
+                Some(RunStatus::Partial)
+            ),
+            [all[1], all[3], all[4]]
+        );
+        assert_eq!(
+            shown("", ListFilter::Attention, false, Some(RunStatus::Ok)),
+            [all[3]]
+        );
+        assert!(shown(".yaml", ListFilter::All, true, None).is_empty());
+
+        sources[0].config.name = "ABC".into();
+        sources[1].enabled = true;
+        let updated = SourceOrder::new(&sources, &Catalog::default(), &[]);
+        assert_eq!(updated.games, [0, 1, 2]);
+        assert_eq!(updated.matching("").count(), 3);
+        assert_eq!(updated.matching("abc").count(), 1);
+        assert_eq!(updated.matching("zulu").count(), 0);
+    }
+
+    #[test]
+    #[ignore = "一覧の候補を毎回複製して並べる場合と、表示順を再利用する場合を測る"]
+    fn benchmark_source_order() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for count in [24, 200, 1000] {
+            let sources: Vec<_> = (0..count)
+                .rev()
+                .map(|n| source(&format!("game_{n}"), &format!("Game {n:04}"), true))
+                .collect();
+            let order = SourceOrder::new(&sources, &Default::default(), &[]);
+            for query in ["", "00"] {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                for _ in 0..101 {
+                    let start = Instant::now();
+                    let mut previous: Vec<_> = sources
+                        .iter()
+                        .filter(|source| {
+                            query.is_empty()
+                                || [&*source.config.name, source.id(), "手元"]
+                                    .iter()
+                                    .any(|text| text.to_lowercase().contains(query))
+                        })
+                        .cloned()
+                        .collect();
+                    previous.sort_by_cached_key(|source| source.config.name.to_lowercase());
+                    old.push(start.elapsed());
+
+                    let start = Instant::now();
+                    let items: Vec<_> = order.matching(black_box(query)).collect();
+                    new.push(start.elapsed());
+                    assert_eq!(items.len(), previous.len());
+                    black_box((&previous, &items));
+                }
+                old.sort_unstable();
+                new.sort_unstable();
+                eprintln!(
+                    "{count} 件、検索 {query:?}、候補作成の中央値と 95 パーセンタイル（描画を除く） 以前 {:?} / {:?}、現在 {:?} / {:?}",
+                    old[50], old[95], new[50], new[95]
+                );
+            }
+        }
     }
 
     #[test]
