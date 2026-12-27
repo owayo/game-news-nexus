@@ -455,12 +455,10 @@ impl Engine {
             Some(DetailSpec::Html(detail)) => Some(CompiledFields::compile(&detail.fields, &vars)?),
             _ => None,
         };
-        let kinds: Vec<(String, bool)> = candidates
-            .iter()
-            .map(|candidate| (candidate.external_id.clone(), candidate.revisit))
-            .collect();
-        let results: Vec<Result<(Option<EntryDraft>, bool)>> =
-            futures::stream::iter(candidates.into_iter().map(|candidate| {
+        // 先頭の応答を待つあいだも、空いた枠で次の詳細を取る。記事と警告は一覧の順に戻し、
+        // 失敗したときも取り直しの理由を元の記事の ID に対応させる。
+        let mut results: Vec<_> = futures::stream::iter(candidates.into_iter().enumerate())
+            .map(|(index, candidate)| {
                 let Candidate {
                     external_id,
                     item,
@@ -472,30 +470,33 @@ impl Engine {
                 let signing = &signing;
                 let detail_fields = detail_fields.as_ref();
                 async move {
-                    self.build_draft(
-                        input,
-                        ctx,
-                        external_id,
-                        item,
-                        base.as_ref(),
-                        vars,
-                        body,
-                        detail_fields,
-                        cutoff,
-                        signing,
-                        revisit,
-                    )
-                    .await
+                    let result = self
+                        .build_draft(
+                            input,
+                            ctx,
+                            external_id.clone(),
+                            item,
+                            base.as_ref(),
+                            vars,
+                            body,
+                            detail_fields,
+                            cutoff,
+                            signing,
+                            revisit,
+                        )
+                        .await;
+                    (index, external_id, revisit, result)
                 }
-            }))
-            .buffered(DETAIL_CONCURRENCY)
+            })
+            .buffer_unordered(DETAIL_CONCURRENCY)
             .collect()
             .await;
+        results.sort_unstable_by_key(|(index, ..)| *index);
 
         let mut drafts = Vec::new();
         let mut fetched_details = 0;
         let mut detail_failures = 0;
-        for (result, (external_id, revisit)) in results.into_iter().zip(kinds) {
+        for (_, external_id, revisit, result) in results {
             match result {
                 Ok((draft, fetched)) => {
                     fetched_details += usize::from(fetched);
@@ -1825,6 +1826,20 @@ mod tests {
     async fn serve_changing(
         routes: Vec<(&'static str, &'static str, String)>,
     ) -> (String, Arc<parking_lot::Mutex<Vec<String>>>, Routes) {
+        serve_waiting(routes, &[]).await
+    }
+
+    /// `(応答を待たせるパス, 合図のパス)` の組ごとに、後者の要求が届くまで前者への応答を保留する。
+    async fn serve_waiting(
+        routes: Vec<(&'static str, &'static str, String)>,
+        waits: &[(&'static str, &'static str)],
+    ) -> (String, Arc<parking_lot::Mutex<Vec<String>>>, Routes) {
+        let waits = Arc::new(
+            waits
+                .iter()
+                .map(|&(held, trigger)| (held, trigger, tokio::sync::Notify::new()))
+                .collect::<Vec<_>>(),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let hits = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1837,6 +1852,7 @@ mod tests {
                     break;
                 };
                 let routes = table.clone();
+                let waits = waits.clone();
                 let log = log.clone();
                 tokio::spawn(async move {
                     let mut buffer = vec![0u8; 8192];
@@ -1844,6 +1860,14 @@ mod tests {
                     let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                     let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                     log.lock().push(path.clone());
+                    for (held, trigger, signal) in waits.iter() {
+                        if path == *trigger {
+                            signal.notify_one();
+                        }
+                        if path == *held {
+                            signal.notified().await;
+                        }
+                    }
                     let (status, content_type, body) = routes
                         .lock()
                         .iter()
@@ -1906,6 +1930,69 @@ mod tests {
             note: draft.note.clone(),
             published: draft.published,
         }
+    }
+
+    #[tokio::test]
+    async fn slow_details_do_not_block_later_requests_or_reorder_results() {
+        let items: Vec<_> = (1..=6)
+            .map(|id| serde_json::json!({"id": id, "title": format!("記事{id}")}))
+            .collect();
+        let list = serde_json::json!({"items": items}).to_string();
+        let page = "<p>本文</p>";
+        // 同一ホストの枠は 2 件。1 を待たせたまま 2 と 3 の応答を受け取り、4 を始める。
+        // 同様に 4 の本文の不足より先に 5 の 404 を受け取る。
+        let (base, hits, _) = serve_waiting(
+            vec![
+                ("/list", "application/json", list),
+                ("/1", "text/html", page.into()),
+                ("/2", "text/html", page.into()),
+                ("/3", "text/html", page.into()),
+                ("/4", "text/html", "<div>本文なし</div>".into()),
+                ("/6", "text/html", page.into()),
+            ],
+            &[("/1", "/4"), ("/4", "/6")],
+        )
+        .await;
+        let config = source(
+            r#"
+lists:
+  - kind: json
+    request: { url: '{base}/list' }
+    items: /items
+    fields: { id: /id, title: /title }
+detail:
+  kind: html
+  request: { url: '{base}/{{item.id}}' }
+  fields: { body: 'p' }
+"#,
+            &base,
+        );
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            engine().run(RunInput {
+                recheck_ids: HashSet::from(["4".to_string(), "5".to_string()]),
+                ..input(&config, &HashMap::new())
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("詳細の要求が進みません: {:?}", hits.lock()));
+        assert_eq!(output.status, RunStatus::Partial, "{:?}", output.warnings);
+        let ids: Vec<_> = output
+            .drafts
+            .iter()
+            .map(|d| d.external_id.as_str())
+            .collect();
+        assert_eq!(ids, ["1", "2", "3", "6"]);
+        assert_eq!(output.warnings.len(), 2);
+        assert!(output.warnings[0].contains("記事4"));
+        assert!(output.warnings[1].contains("記事5"));
+        assert_eq!(
+            output.recheck_misses,
+            HashMap::from([
+                ("4".to_string(), RecheckMiss::Failed),
+                ("5".to_string(), RecheckMiss::Gone),
+            ])
+        );
     }
 
     #[tokio::test]
