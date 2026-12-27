@@ -1198,15 +1198,18 @@ impl Services {
         // 動いている処理が抜けるのを待つ。待つ係は runtime の上で動かし、待つ処理には数えない。
         let (done, finished) = flume::bounded(1);
         let tasks = self.0.tasks.clone();
+        let images = self.0.images.clone();
         self.0.runtime.spawn(async move {
             tasks.wait().await;
+            // 取得を取り消しても、既に始まった画像の置き換えは同じ期限内で待つ。
+            images.shutdown_io().await;
             let _ = done.send(());
         });
         let tasks_finished = finished.recv_deadline(deadline).is_ok();
         let seconds = timeout.as_secs_f32();
         if !tasks_finished {
             tracing::warn!(
-                "{seconds} 秒たっても取得か予定の読み取りが終わらないため、待たずに終わります"
+                "{seconds} 秒たっても取得・予定の読み取り・画像の処理が終わらないため、待たずに終わります"
             );
         }
 
@@ -1853,9 +1856,15 @@ impl Services {
                         .await
                         .expect("画像の通信枠は閉じない");
                     // 待っている間に画面から取得済みなら、同じ画像をもう一度取りに行かない。
-                    if only_missing && images.contains(&key) {
-                        return (key, url, Ok(Refreshed::Unchanged));
-                    }
+                    let _missing = if only_missing {
+                        match images.reserve_missing(&key).await {
+                            Ok(Some(guard)) => Some(guard),
+                            Ok(None) => return (key, url, Ok(Refreshed::Unchanged)),
+                            Err(err) => return (key, url, Err(ImageFetchError::Cache(err))),
+                        }
+                    } else {
+                        None
+                    };
                     #[cfg(test)]
                     {
                         let probe = self.0.prefetch_probe.read().clone();
@@ -4773,6 +4782,38 @@ detail:
         assert!(events.recv_timeout(STILL_WAITING).is_err());
         // 2 回目は 1 回目の結果を返す。
         assert!(services.shutdown(LONG));
+    }
+
+    #[test]
+    fn shutdown_waits_for_image_io_after_the_fetch_was_cancelled() {
+        let (_dir, services, _events) = offline_services();
+        let images = services.images().clone();
+        let (started, ready) = flume::bounded(1);
+        let (release, wait) = flume::bounded(1);
+        let task = services.0.runtime.spawn(async move {
+            images
+                .blocking(
+                    &tokio::runtime::Handle::current(),
+                    "key",
+                    move |cache, key| {
+                        started.send(()).unwrap();
+                        wait.recv().unwrap();
+                        cache.write(key, b"saved")
+                    },
+                )
+                .await
+        });
+        ready.recv_timeout(WATCHDOG).unwrap();
+        task.abort();
+        let shutdown = spawn_shutdown(&services, LONG);
+        wait_until(|| services.stopping());
+        assert!(shutdown.recv_timeout(STILL_WAITING).is_err());
+        release.send(()).unwrap();
+        assert!(shutdown.recv_timeout(WATCHDOG).unwrap());
+        assert_eq!(
+            services.images().read("key").as_deref(),
+            Some(&b"saved"[..])
+        );
     }
 
     #[test]

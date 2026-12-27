@@ -33,6 +33,8 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use url::Url;
 
 /// 検証子のファイルの拡張子。
@@ -41,6 +43,8 @@ const META_EXTENSION: &str = "meta";
 const TEMP_EXTENSION: &str = "tmp";
 /// 書きかけのまま残ったファイル (途中で止まった書き込み) を消すまでの時間。
 const TEMP_KEEP: Duration = Duration::from_secs(3600);
+/// 同時にディスクを読み書きして照合する枚数。先読みと画面で同じ枠を使う。
+const IO_LIMIT: u32 = 4;
 
 /// 書きかけのファイルの名前を、同じプロセスの中でも重ならないようにする通し番号。
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +52,9 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone)]
 pub struct ImageCache {
     dir: PathBuf,
+    io: Arc<Semaphore>,
+    /// 先読みと画面で、未取得の同じ画像を同時に取りに行かない。
+    missing: Arc<Mutex<HashMap<PathBuf, tokio::sync::watch::Sender<()>>>>,
     /// 画像ごとの書き込みの世代 (このプロセスの中だけ)。取りに行っているあいだにほかが入れ直していたら、
     /// 遅れて届いた結果で上書きしない。画像と検証子の組の書き込みと prune の削除は、この鍵を取って行う。
     generations: Arc<Mutex<HashMap<PathBuf, u64>>>,
@@ -238,8 +245,8 @@ pub enum ImageFetchError {
     /// 接続・応答の読み込みの失敗 (タイムアウト・切断・大きすぎる応答など)。
     #[error("画像を取れません: {0:#}")]
     Transport(anyhow::Error),
-    /// キャッシュに書けない。
-    #[error("画像をキャッシュに入れられません: {0:#}")]
+    /// キャッシュを読み書きできない。
+    #[error("画像キャッシュを読み書きできません: {0:#}")]
     Cache(anyhow::Error),
     /// 取りに行かなかった (手元のネットワークの URL・解釈できない URL・取得 URL の記録がないなど)。
     #[error("{0}")]
@@ -295,18 +302,95 @@ enum Confirmed {
     Missing,
 }
 
+/// 未取得画像を取りに行く権利。失敗や取り消しでも待っている側を起こす。
+pub struct MissingImage {
+    cache: ImageCache,
+    path: PathBuf,
+}
+
+impl Drop for MissingImage {
+    fn drop(&mut self) {
+        self.cache.missing.lock().remove(&self.path);
+    }
+}
+
 impl ImageCache {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            io: Arc::new(Semaphore::new(IO_LIMIT as usize)),
+            missing: Arc::default(),
             generations: Arc::default(),
             #[cfg(test)]
             read_pause: Arc::default(),
         }
     }
 
+    /// 同じ鍵の先行要求を待ち、画面か先読みが既に保存した場合は通信を省く。
+    /// 既存の画像を確かめ直すときは使わない。
+    pub async fn reserve_missing(&self, key: &str) -> Result<Option<MissingImage>> {
+        let path = self.path_for(key);
+        loop {
+            let mut done = {
+                let mut missing = self.missing.lock();
+                if let Some(active) = missing.get(&path) {
+                    active.subscribe()
+                } else {
+                    missing.insert(path.clone(), tokio::sync::watch::Sender::new(()));
+                    break;
+                }
+            };
+            // 先行要求が終了すると送信側が破棄される。失敗なら次の要求が再試行する。
+            let _ = done.changed().await;
+        }
+        let reservation = MissingImage {
+            cache: self.clone(),
+            path,
+        };
+        let cached = self
+            .blocking(&Handle::current(), key, |images, key| {
+                Ok(images.contains(key) && images.read_checked(key).state.bytes().is_some())
+            })
+            .await?;
+        Ok((!cached).then_some(reservation))
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// 画像 1 枚の読み書きと照合を、通信や画面を進めるスレッドから外す。
+    /// gpui からも呼ぶので、処理を任せるランタイムを受け取る。通信中には枠を持たない。
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        runtime: &Handle,
+        key: &str,
+        action: impl FnOnce(&Self, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self
+            .io
+            .clone()
+            .acquire_owned()
+            .await
+            .context("画像キャッシュは終了しました")?;
+        let cache = self.clone();
+        let key = key.to_owned();
+        runtime
+            .spawn_blocking(move || {
+                // 呼び出し側が取り消されても、実際に読み書きが終わるまで枠は返さない。
+                let _permit = permit;
+                action(&cache, &key)
+            })
+            .await
+            .context("画像キャッシュの処理が中断されました")?
+    }
+
+    /// 通信を止めたあと、進行中の読み書きを待ち、すべての枠を持ったまま受付を閉じる。
+    /// セマフォは要求順に渡されるので、あとから並んだ処理は始まらない。
+    pub async fn shutdown_io(&self) {
+        if let Ok(_all) = self.io.acquire_many(IO_LIMIT).await {
+            self.io.close();
+        }
     }
 
     /// 鍵にする URL。フラグメントだけを外す (サーバーへは送られないため)。
@@ -456,8 +540,8 @@ impl ImageCache {
 
     /// 配信元から取ってきた画像を、そのときの検証子と一緒に入れる。
     pub fn store(&self, url: &str, bytes: &[u8], validators: &Validators) -> Result<()> {
-        let mut generations = self.generations.lock();
-        self.store_locked(&mut generations, url, bytes, validators)
+        self.store_image(url, None, bytes, validators, Integrity::of(bytes))?;
+        Ok(())
     }
 
     /// [`ImageCache::store`] と同じだが、`generation` (取りに行く前の世代) のあとでほかが入れ直していたら
@@ -469,41 +553,46 @@ impl ImageCache {
         bytes: &[u8],
         validators: &Validators,
     ) -> Result<bool> {
-        let mut generations = self.generations.lock();
-        let path = self.path_for(url);
-        if generations.get(&path).copied().unwrap_or(0) != generation && path.is_file() {
-            return Ok(false);
-        }
-        self.store_locked(&mut generations, url, bytes, validators)?;
-        Ok(true)
+        self.store_image(
+            url,
+            Some(generation),
+            bytes,
+            validators,
+            Integrity::of(bytes),
+        )
     }
 
-    /// 先に前の `.meta` を消してから画像を書き、最後に新しい `.meta` (検証子と、書いた長さと SHA-256) を書く。
+    /// 他の画像を待たせないよう、書きかけのファイルは世代のロックを取る前に作る。
+    /// 置き換えは前の `.meta` を消してから画像、最後に新しい `.meta` (検証子と、書いた長さと SHA-256) の順。
     /// 途中で止まっても、前の画像の検証子が新しい画像に残る (変わっていない扱いで古い画像を出し続ける) ことは
     /// ない (`.meta` のない画像は、確かめていない画像として扱う)。前の `.meta` を消せなければ、画像も書き換えない。
-    fn store_locked(
+    fn store_image(
         &self,
-        generations: &mut HashMap<PathBuf, u64>,
         url: &str,
+        expected: Option<u64>,
         bytes: &[u8],
         validators: &Validators,
-    ) -> Result<()> {
+        integrity: Integrity,
+    ) -> Result<bool> {
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("{} を作成できません", self.dir.display()))?;
         let path = self.path_for(url);
-        let meta = self.meta_path_for(url);
+        let meta = path.with_extension(META_EXTENSION);
+        let image_file = PendingFile::write(&path, bytes)?;
+        let meta_file = PendingFile::meta(&meta, validators, integrity)?;
+        // 書きかけを作る間にも、ほかの取得が同じ鍵を入れ直すことがある。
+        let mut generations = self.generations.lock();
+        if let Some(generation) = expected
+            && generations.get(&path).copied().unwrap_or(0) != generation
+            && path.is_file()
+        {
+            return Ok(false);
+        }
         remove_if_exists(&meta)?;
-        self.replace(&path, bytes)?;
+        image_file.replace(&path)?;
         *generations.entry(path).or_insert(0) += 1;
-        self.write_meta(&meta, validators, Integrity::of(bytes))
-    }
-
-    fn write_meta(&self, meta: &Path, validators: &Validators, integrity: Integrity) -> Result<()> {
-        let meta_value = CacheMeta {
-            validators: validators.clone(),
-            integrity: Some(integrity),
-        };
-        self.replace(meta, &serde_json::to_vec(&meta_value)?)
+        meta_file.replace(&meta)?;
+        Ok(true)
     }
 
     /// 入っている画像の検証子。なければ (前の版のキャッシュ・配信元が返さなかった・壊れている) 空。
@@ -546,38 +635,10 @@ impl ImageCache {
         if generations.get(&path).copied().unwrap_or(0) != generation {
             return Ok(Confirmed::Superseded);
         }
-        self.write_meta(&self.meta_path_for(url), validators, integrity)?;
+        let meta = path.with_extension(META_EXTENSION);
+        PendingFile::meta(&meta, validators, integrity)?.replace(&meta)?;
         touch(&path)?;
         Ok(Confirmed::Done)
-    }
-
-    /// 書きかけのファイルに書いて閉じてから置き換える。書きかけの名前は書き込みごとに変える (同じ画像を
-    /// 先読みと画面が同時に書いても、1 つの書きかけを分け合わない)。書くのにも置き換えるのにも失敗したら、
-    /// 書きかけを消す。
-    ///
-    /// Windows は、置き換える先をほかのプログラム (ウイルス対策の検査など) が開いていると、置き換えを断る
-    /// ことがある (`ERROR_ACCESS_DENIED`。書いた直後の画像をすぐ置き換えるときなど)。そのときは前の画像が
-    /// 残るだけなので、待ってやり直すことはしない (呼び出し元は async の中で同期のまま呼ぶ)。
-    fn replace(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let tmp = self.dir.join(format!(
-            "{name}.{}.{}.{TEMP_EXTENSION}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = fs::write(&tmp, bytes)
-            .with_context(|| format!("{} を書けません", tmp.display()))
-            .and_then(|()| {
-                fs::rename(&tmp, path)
-                    .with_context(|| format!("{} を保存できません", path.display()))
-            });
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
     }
 
     /// 古いものから消し、合計を `max_bytes` 以下にする。`older_than` より古いものも消す。消した画像の数と
@@ -658,6 +719,57 @@ impl ImageCache {
             }
         }
         Ok((removed, freed))
+    }
+}
+
+/// 同じ鍵への並行した書き込みでも、書きかけの名前は書き込みごとに変える。
+/// 書き込みや置き換えに失敗したときと、世代が進んで置き換えを見送ったときは消す。
+struct PendingFile {
+    tmp: PathBuf,
+    replaced: bool,
+}
+
+impl PendingFile {
+    fn write(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let name = path
+            .file_name()
+            .expect("画像のファイル名")
+            .to_string_lossy();
+        let tmp = path.with_file_name(format!(
+            "{name}.{}.{}.{TEMP_EXTENSION}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = Self {
+            tmp,
+            replaced: false,
+        };
+        fs::write(&file.tmp, bytes)
+            .with_context(|| format!("{} を書けません", file.tmp.display()))?;
+        Ok(file)
+    }
+
+    fn meta(path: &Path, validators: &Validators, integrity: Integrity) -> Result<Self> {
+        let meta = CacheMeta {
+            validators: validators.clone(),
+            integrity: Some(integrity),
+        };
+        Self::write(path, &serde_json::to_vec(&meta)?)
+    }
+
+    fn replace(mut self, path: &Path) -> Result<()> {
+        fs::rename(&self.tmp, path)
+            .with_context(|| format!("{} を保存できません", path.display()))?;
+        self.replaced = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.replaced {
+            let _ = fs::remove_file(&self.tmp);
+        }
     }
 }
 
@@ -757,6 +869,67 @@ pub fn looks_like_image(content_type: Option<&str>, bytes: &[u8]) -> bool {
         || (lower.starts_with("<?xml") && lower.contains("<svg"))
 }
 
+/// 通信中は、古い画像のバイト列を保持せずに照合に必要な値だけを残す。
+struct PreviousImage {
+    generation: u64,
+    cached: bool,
+    validators: Option<Validators>,
+    integrity: Option<Integrity>,
+}
+
+impl PreviousImage {
+    fn read(cache: &ImageCache, key: &str) -> Self {
+        let CacheRead { generation, state } = cache.read_checked(key);
+        let cached = !matches!(state, CacheState::Missing);
+        // 検証子を送れるのは、書いたときの長さと SHA-256 に合った画像だけ。
+        let validators = match &state {
+            CacheState::Intact { validators, .. } if !validators.is_empty() => {
+                Some(validators.clone())
+            }
+            _ => None,
+        };
+        let integrity = match state {
+            CacheState::Intact { bytes, sha256, .. } | CacheState::Unverified { bytes, sha256 } => {
+                Some(Integrity {
+                    len: bytes.len() as u64,
+                    sha256,
+                })
+            }
+            CacheState::Corrupted | CacheState::Missing => None,
+        };
+        Self {
+            generation,
+            cached,
+            validators,
+            integrity,
+        }
+    }
+
+    fn update(
+        self,
+        cache: &ImageCache,
+        key: &str,
+        bytes: &[u8],
+        fresh: &Validators,
+    ) -> Result<Refreshed> {
+        let integrity = Integrity::of(bytes);
+        if self.integrity.as_ref() == Some(&integrity)
+            && !matches!(
+                cache.confirm_if(key, self.generation, fresh, integrity.clone())?,
+                Confirmed::Missing
+            )
+        {
+            return Ok(Refreshed::Unchanged);
+        }
+        let stored = cache.store_image(key, Some(self.generation), bytes, fresh, integrity)?;
+        Ok(match (stored, self.cached) {
+            (false, _) => Refreshed::Unchanged,
+            (true, true) => Refreshed::Changed,
+            (true, false) => Refreshed::Added,
+        })
+    }
+}
+
 /// `url` の画像を取り、キャッシュの `key` (画像の参照か、`url` そのもの) に入れる。
 ///
 /// キャッシュにあり、書いたときの長さと SHA-256 に合えば、入れたときの検証子で条件付きに取る。確かめていない
@@ -773,25 +946,20 @@ pub async fn fetch_image(
     key: &str,
     max_bytes: usize,
 ) -> Result<Refreshed, ImageFetchError> {
+    let runtime = Handle::current();
     let mut conditional = true;
     loop {
-        let CacheRead { generation, state } = cache.read_checked(key);
-        let cached = !matches!(state, CacheState::Missing);
-        // 条件付きに取るのは、照らして合った画像だけ (そのときの長さと SHA-256 を、304 のあとも残す)。
-        let condition = match &state {
-            CacheState::Intact {
-                bytes,
-                sha256,
-                validators,
-            } if conditional && !validators.is_empty() => Some((
-                validators.clone(),
-                Integrity {
-                    len: bytes.len() as u64,
-                    sha256: sha256.clone(),
-                },
-            )),
-            _ => None,
-        };
+        let previous = cache
+            .blocking(&runtime, key, |cache, key| {
+                Ok(PreviousImage::read(cache, key))
+            })
+            .await
+            .map_err(ImageFetchError::Cache)?;
+        let condition = previous
+            .validators
+            .as_ref()
+            .zip(previous.integrity.as_ref())
+            .filter(|_| conditional);
         let request = match &condition {
             Some((validators, _)) => validators.apply(client.get(url)),
             None => client.get(url),
@@ -804,13 +972,13 @@ pub async fn fetch_image(
         if status == StatusCode::NOT_MODIFIED
             && let Some((validators, integrity)) = condition
         {
+            let fresh = validators.updated_by(response.headers());
+            let integrity = integrity.clone();
             match cache
-                .confirm_if(
-                    key,
-                    generation,
-                    &validators.updated_by(response.headers()),
-                    integrity,
-                )
+                .blocking(&runtime, key, move |cache, key| {
+                    cache.confirm_if(key, previous.generation, &fresh, integrity)
+                })
+                .await
                 .map_err(ImageFetchError::Cache)?
             {
                 Confirmed::Done | Confirmed::Superseded => return Ok(Refreshed::Unchanged),
@@ -840,23 +1008,12 @@ pub async fn fetch_image(
                 content_type: content_type.unwrap_or_else(|| "なし".into()),
             });
         }
-        if state.bytes().is_some_and(|old| old == &bytes[..]) {
-            match cache
-                .confirm_if(key, generation, &fresh, Integrity::of(&bytes))
-                .map_err(ImageFetchError::Cache)?
-            {
-                Confirmed::Done | Confirmed::Superseded => return Ok(Refreshed::Unchanged),
-                Confirmed::Missing => {}
-            }
-        }
-        let stored = cache
-            .store_if(key, generation, &bytes, &fresh)
-            .map_err(ImageFetchError::Cache)?;
-        return Ok(match (stored, cached) {
-            (false, _) => Refreshed::Unchanged,
-            (true, true) => Refreshed::Changed,
-            (true, false) => Refreshed::Added,
-        });
+        return cache
+            .blocking(&runtime, key, move |cache, key| {
+                previous.update(cache, key, &bytes, &fresh)
+            })
+            .await
+            .map_err(ImageFetchError::Cache);
     }
 }
 
@@ -1022,6 +1179,7 @@ mod tests {
                 .store_if(url, before, b"late", &validators("\"z\""))
                 .unwrap()
         );
+        assert_only_the_image(&cache, url);
         assert!(matches!(
             cache
                 .confirm_if(url, before, &validators("\"z\""), Integrity::of(b"old"))
@@ -1139,6 +1297,86 @@ mod tests {
     }
 
     const PNG: &str = "image/png";
+
+    #[tokio::test]
+    async fn missing_requests_share_success_and_retry_after_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImageCache::new(dir.path().join("images"));
+        let key = "https://cdn.example.com/image.png";
+        let first = cache.reserve_missing(key).await.unwrap().unwrap();
+        let other = format!("{key}#article");
+        let mut queued = std::pin::pin!(cache.reserve_missing(&other));
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        drop(first);
+        let retry = queued.await.unwrap().unwrap();
+        let mut screen = std::pin::pin!(cache.reserve_missing(key));
+        assert!(futures::poll!(screen.as_mut()).is_pending());
+        cache.write(key, b"GIF89a").unwrap();
+        drop(retry);
+        assert!(screen.await.unwrap().is_none());
+        assert!(cache.missing.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_checks_the_cache_off_the_runtime_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImageCache::new(dir.path().join("images"));
+        let (url, _requests) = serve(vec![response("200 OK", &[], "GIF89a-new")]).await;
+        let (send, read_on) = tokio::sync::oneshot::channel();
+        *cache.read_pause.0.lock() = Some(Box::new(move || {
+            send.send(std::thread::current().id()).unwrap();
+        }));
+        let client = reqwest::Client::new();
+        fetch_image(&client, &cache, &url, &url, 1024)
+            .await
+            .unwrap();
+        // このランタイムで非同期処理を進めるスレッドはテスト自身の 1 本だけ。
+        assert_ne!(read_on.await.unwrap(), std::thread::current().id());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_waiter_does_not_release_the_running_io_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImageCache::new(dir.path().join("images"));
+        let other_slots = cache.io.acquire_many(IO_LIMIT - 1).await.unwrap();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = cache.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .blocking(
+                    &tokio::runtime::Handle::current(),
+                    "key",
+                    move |cache, key| {
+                        ready.send(()).unwrap();
+                        wait.recv().unwrap();
+                        cache.write(key, b"new")
+                    },
+                )
+                .await
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(cache.io.available_permits(), 0);
+        let runtime = tokio::runtime::Handle::current();
+        {
+            let queued = cache.blocking(&runtime, "key", |cache, key| cache.write(key, b"late"));
+            tokio::pin!(queued);
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+        }
+        drop(other_slots);
+        release.send(()).unwrap();
+        cache.shutdown_io().await;
+        assert_eq!(cache.read("key").as_deref(), Some(&b"new"[..]));
+        assert_only_the_image(&cache, "key");
+        assert!(
+            cache
+                .blocking(&runtime, "key", |_, _| Ok(()))
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn revalidates_cached_images_with_their_validators() {
@@ -1442,6 +1680,93 @@ mod tests {
     fn concurrent_writes_to_one_url_leave_one_whole_image() {
         // 先読み (services) と画面 (http_client) は、同じ画像を同時に書くことがある。
         write_concurrently(5);
+    }
+
+    /// 比較用の旧経路。画像の書き込みと照合値の計算も世代のロックを持って行う。
+    fn write_under_lock(cache: &ImageCache, key: &str, bytes: &[u8]) -> Result<()> {
+        let path = cache.path_for(key);
+        let meta = cache.meta_path_for(key);
+        let mut generations = cache.generations.lock();
+        remove_if_exists(&meta)?;
+        PendingFile::write(&path, bytes)?.replace(&path)?;
+        *generations.entry(path).or_insert(0) += 1;
+        PendingFile::meta(&meta, &Validators::default(), Integrity::of(bytes))?.replace(&meta)
+    }
+
+    /// 最大メモリはテスト実行ファイルを条件ごとに別プロセスで動かして比べる。
+    /// GNN_IMAGE_IO_BASELINE を設定したときだけ、以前の同期処理を使う。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "画像の並行保存中の小さな応答の処理とロックの待ち時間を測る"]
+    async fn measure_image_io() {
+        use std::time::Instant;
+
+        let baseline = std::env::var_os("GNN_IMAGE_IO_BASELINE").is_some();
+        for (size, count) in [(32 * 1024, 4), (8 * 1024 * 1024, 4), (8 * 1024 * 1024, 8)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = ImageCache::new(dir.path().join("images"));
+            let keys: Vec<_> = (0..count).map(|i| format!("image-{i}")).collect();
+            for key in &keys {
+                cache.write(key, &vec![0; size]).unwrap();
+            }
+            let mut workers = tokio::task::JoinSet::new();
+            let start = Arc::new(tokio::sync::Barrier::new(count + 1));
+            for key in keys {
+                let cache = cache.clone();
+                let start = start.clone();
+                workers.spawn(async move {
+                    let runtime = Handle::current();
+                    start.wait().await;
+                    for value in 1..=3 {
+                        if baseline {
+                            let old = cache.read_checked(&key);
+                            tokio::task::yield_now().await;
+                            let bytes = vec![value; size];
+                            assert_ne!(old.state.bytes(), Some(bytes.as_slice()));
+                            write_under_lock(&cache, &key, &bytes).unwrap();
+                        } else {
+                            let old = cache
+                                .blocking(&runtime, &key, |cache, key| {
+                                    Ok(PreviousImage::read(cache, key))
+                                })
+                                .await
+                                .unwrap();
+                            tokio::task::yield_now().await;
+                            let bytes = vec![value; size];
+                            let result = cache
+                                .blocking(&runtime, &key, move |cache, key| {
+                                    old.update(cache, key, &bytes, &Validators::default())
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(result, Refreshed::Changed);
+                        }
+                    }
+                });
+            }
+            let mut response = Duration::ZERO;
+            let mut lock = Duration::ZERO;
+            start.wait().await;
+            while !workers.is_empty() {
+                // 通信を含めず、記事の応答が届いてから小さな JSON を読み終わるまでを測る。
+                let sent = Instant::now();
+                tokio::spawn(async {
+                    serde_json::from_str::<serde_json::Value>(r#"{"title":"新着記事"}"#).unwrap()
+                })
+                .await
+                .unwrap();
+                response = response.max(sent.elapsed());
+                let sent = Instant::now();
+                drop(cache.generations.lock());
+                lock = lock.max(sent.elapsed());
+                while let Some(done) = workers.try_join_next() {
+                    done.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            eprintln!(
+                "同期={baseline} {size} bytes × {count} 枚、最長応答 {response:?}、最長ロック待ち {lock:?}"
+            );
+        }
     }
 
     /// 重いので手で回す (`cargo test -p gnn-fetch --lib -- --ignored image_cache`)。
