@@ -19,7 +19,6 @@ struct Bundled {
 
 #[derive(Deserialize)]
 struct Dictionary {
-    file: String,
     size: u64,
     sha256: String,
 }
@@ -34,8 +33,9 @@ fn main() {
     let bundled: Bundled = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("{} の書き方が正しくありません: {e}", manifest.display()));
     let dict = bundled.dictionary;
-    let path = dir.join(&dict.file);
-    println!("cargo:rerun-if-changed=dict/{}", dict.file);
+    // 配布ファイルの名前には版が付く。hasami が保存するのは常に ipadic.hsd。
+    let path = dir.join("ipadic.hsd");
+    println!("cargo:rerun-if-changed={}", path.display());
 
     let stop = |reason: String| -> ! {
         panic!(
@@ -60,6 +60,7 @@ fn main() {
             path.display()
         ));
     }
+    println!("cargo:rustc-env=GNN_DICT_PATH={}", path.display());
     // 抽出器の識別子 (`extractor_id`) に入れる。辞書が変われば保存済みの記事を読み直す。
     println!("cargo:rustc-env=GNN_HASAMI_TAG={}", bundled.hasami_tag);
     println!("cargo:rustc-env=GNN_DICT_SHA256={}", dict.sha256);

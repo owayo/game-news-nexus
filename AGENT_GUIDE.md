@@ -557,7 +557,7 @@ Game News Nexus: ゲームのお知らせを集めて読む Windows と macOS (A
   DB と正解はリポジトリに入れない。正解の `scope` は対象 1 つの名前 (複数の対象は対象ごとに 1 件)、`ongoing` は
   実施中の時点。
 - hasami は最新のリリースのタグに固定する。上げるときは Cargo.toml の `tag`・Cargo.lock・
-  `crates/gnn-schedule/dict/bundled.json` (リリースの `dictionaries.json` の ipadic の項目) をそろえ、
+  `crates/gnn-schedule/dict/bundled.json` (リリースの `dictionaries-<版>.json` の `ipadic` の項目) をそろえ、
   `crates/gnn-app/assets/licenses/` の `LICENSE-IPADIC`・`THIRD_PARTY_LICENSES-HASAMI.md` も同じリリースのものにして、
   `mise run licenses` で一覧を作り直す (hasami の `LICENSE`・`LICENSE-APACHE-2.0`・文分割の例外表の NOTICE は一覧に
   入る。変わっていれば `packaging/licenses/about.toml` の hasami の SHA-256 を直す)。hasami の API は、Cargo.lock の

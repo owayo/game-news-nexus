@@ -4,8 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use hasami::{Analyzer, Dictionary};
 
-static IPADIC: &[u8] =
-    hasami::include_hsd!(concat!(env!("CARGO_MANIFEST_DIR"), "/dict/ipadic.hsd"));
+static IPADIC: &[u8] = hasami::include_hsd!(env!("GNN_DICT_PATH"));
 
 /// 解析器を作る。辞書はプロセスで 1 度だけ読み、解析器どうしで共有する (複製しない)。
 pub(crate) fn analyzer() -> Analyzer {

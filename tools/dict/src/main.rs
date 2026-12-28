@@ -19,7 +19,7 @@ struct Bundled {
     hasami_tag: String,
     /// 辞書の形式の版。依存の hasami が読める版と同じでなければならない。
     format_version: u32,
-    /// リリースの `dictionaries.json` の項目をそのまま写したもの。
+    /// リリースの `dictionaries-<版>.json` の項目をそのまま写したもの。
     dictionary: DistributedDict,
 }
 
@@ -43,7 +43,7 @@ fn main() -> Result<()> {
         anyhow::anyhow!("bundled.json の辞書の項目が正しくありません: {problem}")
     })?;
 
-    let target = dir.join(&dict.file);
+    let target = dir.join(dict.local_file());
     let verification = download::verify(&target, dict)
         .with_context(|| format!("{} を確かめられません", target.display()))?;
     if verification == Verification::Differs {

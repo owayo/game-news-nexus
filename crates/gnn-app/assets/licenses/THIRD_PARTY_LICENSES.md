@@ -16,7 +16,7 @@ Game News Nexus の実行ファイル (Windows 版と macOS 版) に組み込ん
 
 | ライセンス | SPDX | クレート |
 | --- | --- | ---: |
-| MIT License | MIT | 472 |
+| MIT License | MIT | 473 |
 | Apache License 2.0 | Apache-2.0 | 26 |
 | Unicode License v3 | Unicode-3.0 | 24 |
 | BSD 3-Clause "New" or "Revised" License | BSD-3-Clause | 19 |
@@ -262,7 +262,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
    END OF TERMS AND CONDITIONS
 ````
 
-- [hasami 26.12.104](https://github.com/owayo/hasami)
+- [hasami 26.12.106](https://github.com/owayo/hasami)
 
 ````text
                                  Apache License
@@ -1844,7 +1844,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ````
 
-- [hasami 26.12.104](https://github.com/owayo/hasami)
+- [hasami 26.12.106](https://github.com/owayo/hasami)
 
 ````text
 Copyright (c) 2011-2013, The UniDic Consortium
@@ -2756,14 +2756,17 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 - [windows-strings 0.101.0](https://crates.io/crates/windows-strings/0.101.0)
 - [windows-strings 0.5.1](https://crates.io/crates/windows-strings/0.5.1)
 - [windows-sys 0.48.0](https://crates.io/crates/windows-sys/0.48.0)
+- [windows-sys 0.52.0](https://crates.io/crates/windows-sys/0.52.0)
 - [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2)
 - [windows-targets 0.48.5](https://crates.io/crates/windows-targets/0.48.5)
+- [windows-targets 0.52.6](https://crates.io/crates/windows-targets/0.52.6)
 - [windows-threading 0.101.0](https://crates.io/crates/windows-threading/0.101.0)
 - [windows-threading 0.2.1](https://crates.io/crates/windows-threading/0.2.1)
 - [windows-time 0.101.0](https://crates.io/crates/windows-time/0.101.0)
 - [windows 0.101.0](https://crates.io/crates/windows/0.101.0)
 - [windows 0.62.2](https://crates.io/crates/windows/0.62.2)
 - [windows_x86_64_msvc 0.48.5](https://crates.io/crates/windows_x86_64_msvc/0.48.5)
+- [windows_x86_64_msvc 0.52.6](https://crates.io/crates/windows_x86_64_msvc/0.52.6)
 
 ````text
     MIT License
@@ -3797,7 +3800,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-- [mio 1.2.4](https://crates.io/crates/mio/1.2.4)
+- [mio 1.2.6](https://crates.io/crates/mio/1.2.6)
 
 ````text
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -5518,9 +5521,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ````
 
-- [dirs-sys 0.4.1](https://crates.io/crates/dirs-sys/0.4.1)
 - [dirs-sys 0.5.0](https://crates.io/crates/dirs-sys/0.5.0)
-- [dirs 5.0.1](https://crates.io/crates/dirs/5.0.1)
 - [dirs 6.0.0](https://crates.io/crates/dirs/6.0.0)
 
 ````text
@@ -7745,7 +7746,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-- [hasami 26.12.104](https://github.com/owayo/hasami)
+- [hasami 26.12.106](https://github.com/owayo/hasami)
 
 ````text
 MIT License
@@ -7845,7 +7846,7 @@ SOFTWARE.
 ````
 
 - [tokio-util 0.7.20](https://crates.io/crates/tokio-util/0.7.20)
-- [tokio 1.54.2](https://crates.io/crates/tokio/1.54.2)
+- [tokio 1.55.0](https://crates.io/crates/tokio/1.55.0)
 
 ````text
 MIT License
@@ -10993,7 +10994,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## Nara Institute of Science and Technology License (2003) (NAIST-2003)
 
-- [hasami 26.12.104](https://github.com/owayo/hasami)
+- [hasami 26.12.106](https://github.com/owayo/hasami)
 
 ````text
 hasami: 文分割の組み込みの例外表の NOTICE

@@ -216,7 +216,7 @@ mod tests {
         assert!(
             tags.iter().all(|tag| *tag == env!("GNN_HASAMI_TAG")),
             "Cargo.lock の hasami ({tags:?}) と dict/bundled.json の hasami_tag ({}) が違います。\
-             同じリリースの dictionaries.json の ipadic の項目で bundled.json を直し、`mise run dict` で辞書を取り直してください",
+             同じリリースの dictionaries-<版>.json の ipadic の項目で bundled.json を直し、`mise run dict` で辞書を取り直してください",
             env!("GNN_HASAMI_TAG")
         );
     }

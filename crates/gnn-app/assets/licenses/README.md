@@ -14,6 +14,6 @@
 ここに手で置きます。`THIRD_PARTY_LICENSES.md` は、依存か `packaging/licenses/` の設定を変えたら
 `mise run licenses` で作り直してコミットします (古いと CI が止まる)。
 
-hasami を上げたときは、そのリリースの `THIRD_PARTY_LICENSES.md` に合わせて `THIRD_PARTY_LICENSES-HASAMI.md` を
+hasami を上げたときは、そのリリースの `THIRD_PARTY_LICENSES-<版>.md` に合わせて `THIRD_PARTY_LICENSES-HASAMI.md` を
 更新し、`mise run licenses` で一覧を作り直します (hasami の `LICENSE`・`LICENSE-APACHE-2.0`・
 `src/sentence/builtin_exceptions.NOTICE` が変わっていれば、`packaging/licenses/about.toml` の SHA-256 も直す)。

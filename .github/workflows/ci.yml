@@ -162,8 +162,8 @@ jobs:
           fi
           cargo build --locked -p gnn-cli
 
-      # 辞書 (hasami のリリースの ipadic.hsd) を取っておく。鍵は bundled.json (固定したリリース・大きさ・
-      # SHA-256) のハッシュなので、辞書を上げると取り直す。中身は mise run dict と build.rs が SHA-256 で照らす
+      # hasami が版番号を外して保存した ipadic.hsd をキャッシュする。
+      # bundled.json のハッシュを鍵にし、mise run dict と build.rs で辞書の SHA-256 を照合する。
       - name: Cache the dictionary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
